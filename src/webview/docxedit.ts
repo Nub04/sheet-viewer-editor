@@ -11,7 +11,7 @@
 // panel keeps it, and it is stored in the webview state so a tab switch (which
 // reloads the page) does not lose it either.
 import type { Paragraph } from "../docx/edit";
-import { carryDraft, readDraft, typedEdit, type Draft, type TypedEdit } from "../docx/draft";
+import { carryDraft, contextIsUnique, readDraft, settlePosted, typedEdit, type Draft, type PostedSave, type TypedEdit } from "../docx/draft";
 import { el, getState, saveState, vscode } from "./common";
 
 export interface TextEditor {
@@ -60,6 +60,10 @@ export function installTextEditor(): TextEditor {
   let listedDigest = "";
   // Typed edits that could not be matched to a paragraph after the file changed. Shown, never saved.
   let unplaced: TypedEdit[] = [];
+  // The save waiting for its reply. The rows are read-only meanwhile, so nothing typed can be lost when it lands.
+  let posted: PostedSave | undefined;
+  // Whether each changed row's context was unique in the listing, worked out once per row.
+  let uniqueContext = new Map<number, boolean>();
 
   const changedRows = () => rows.filter((r) => !r.p.lock && r.value !== r.p.text);
 
@@ -70,10 +74,16 @@ export function installTextEditor(): TextEditor {
 
   // ---- The draft in the webview state --------------------------------------
 
+  function isUnique(i: number): boolean {
+    let unique = uniqueContext.get(i);
+    if (unique === undefined) uniqueContext.set(i, (unique = contextIsUnique(paras, i)));
+    return unique;
+  }
+
   function currentDraft(): Draft | undefined {
-    const edits = changedRows().map((r) => typedEdit(paras, r.p.i, r.value));
+    const edits = changedRows().map((r) => typedEdit(paras, r.p.i, r.value, isUnique(r.p.i)));
     if (edits.length === 0 && unplaced.length === 0) return undefined;
-    return { digest: listedDigest, edits, stray: unplaced };
+    return { digest: listedDigest, edits, stray: unplaced, ...(posted ? { posted } : {}) };
   }
 
   let persistTimer: number | undefined;
@@ -118,7 +128,7 @@ export function installTextEditor(): TextEditor {
 
   /** Turn a row's text block into a textarea, with the caret at `caret`. */
   function activate(row: Row, caret: number): void {
-    if (row.p.lock || row.box instanceof HTMLTextAreaElement) return;
+    if (row.p.lock || posted || row.box instanceof HTMLTextAreaElement) return;
     const block = row.box;
     const ta = document.createElement("textarea");
     ta.value = row.value;
@@ -215,7 +225,9 @@ export function installTextEditor(): TextEditor {
    */
   function showParagraphs(msg: Listing): void {
     const wasOpen = panel.classList.contains("open");
-    const pending = rows.length > 0 ? currentDraft() : readDraft(getState()[DRAFT_KEY]);
+    const stored = rows.length > 0 ? currentDraft() : readDraft(getState()[DRAFT_KEY]);
+    // After a reload during a save, edits that the save already wrote are not carried again.
+    const pending = stored && !posted && msg.error === undefined ? settlePosted(stored, msg.paras, msg.digest) : stored;
     panel.classList.add("open");
     if (msg.error !== undefined) {
       // A failed listing never throws typed text away: the old rows stay.
@@ -230,6 +242,7 @@ export function installTextEditor(): TextEditor {
     const carried = pending ? carryDraft(pending, msg.paras, msg.digest) : { placed: new Map<number, string>(), unplaced: [] };
     paras = msg.paras;
     listedDigest = msg.digest;
+    uniqueContext = new Map();
     unplaced = carried.unplaced;
     renderRows(carried.placed);
     renderStray();
@@ -242,8 +255,10 @@ export function installTextEditor(): TextEditor {
 
   // Result of a save. Success closes the panel; a refusal keeps it open with the reason.
   function finishSave(result: { ok: boolean; message?: string }): void {
-    save.disabled = false;
+    if (!posted) return; // no save is waiting (a reply from before a reload)
+    setSaving(undefined);
     if (!result.ok) {
+      persistNow();
       setStatus(result.message ?? "The save failed.", true);
       return;
     }
@@ -256,14 +271,22 @@ export function installTextEditor(): TextEditor {
     panel.classList.remove("open");
   }
 
+  /** Starts or ends a pending save. While one is pending, the rows are read-only and Save and Discard are off. */
+  function setSaving(pending: PostedSave | undefined): void {
+    posted = pending;
+    save.disabled = discard.disabled = !!posted;
+    for (const row of rows) if (row.box instanceof HTMLTextAreaElement) row.box.readOnly = !!posted;
+  }
+
   function saveEdits(): void {
+    if (posted) return;
     const edits: Record<string, string> = {};
     for (const row of changedRows()) edits[row.p.i] = row.value;
     if (Object.keys(edits).length === 0) {
       closePanel();
       return;
     }
-    save.disabled = true;
+    setSaving({ digest: listedDigest, edits });
     setStatus("Saving…");
     persistNow();
     vscode.postMessage({ type: "docxSave", edits, digest: listedDigest });
@@ -275,6 +298,7 @@ export function installTextEditor(): TextEditor {
   }
 
   function discardChanges(): void {
+    if (posted) return;
     unplaced = [];
     renderRows(new Map());
     renderStray();

@@ -123,9 +123,11 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
       write: async (bytes) => vscode.workspace.fs.writeFile(uri, bytes),
     });
     // One session per open document: listing, saving and undo run one at a time,
-    // and it remembers the latest save, the only one that can be undone.
+    // and it keeps the previous bytes of the latest save, the only one that can be
+    // undone. Undo offers hold a ticket, not bytes; closing the preview releases them.
     let docxSession: DocxEdit.EditSession | undefined;
     const editSession = () => (docxSession ??= new (docxEditor().EditSession)(documentFile()));
+    panel.onDidDispose(() => docxSession?.dispose());
 
     /** Sends the paragraphs to the edit panel. Returns the listing error, if there was one. */
     const sendParagraphs = async (): Promise<string | undefined> => {
@@ -141,15 +143,21 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
       }
     };
 
-    const restoreSave = async (version: DocxEdit.SavedVersion) => {
+    const restoreSave = async (ticket: DocxEdit.SaveTicket) => {
       try {
-        const result = await editSession().restore(version);
+        const result = await editSession().restore(ticket);
         if (result === "superseded") {
           void vscode.window.showInformationMessage("Only the most recent save can be undone.");
           return;
         }
+        if (result === "closed") {
+          void vscode.window.showInformationMessage(`The preview of ${name} was closed, so its save can no longer be undone here.`);
+          return;
+        }
         if (result === "changed") {
-          void vscode.window.showWarningMessage(`${name} has changed on disk since then, so it was not overwritten.`);
+          void vscode.window.showWarningMessage(
+            `${name} no longer holds what this save wrote (another program or save has changed it since), so it was not overwritten.`,
+          );
           return;
         }
         await load();
@@ -157,7 +165,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
         void vscode.window
           .showErrorMessage(`Could not restore ${name}: ${err instanceof Error ? err.message : String(err)}`, "Try again")
           .then((choice) => {
-            if (choice === "Try again") return restoreSave(version);
+            if (choice === "Try again") return restoreSave(ticket);
           });
       }
     };
@@ -177,28 +185,28 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
               ok: false,
               message:
                 listError === undefined
-                  ? `${stale} The list has been reloaded, and your typed text is kept where its paragraph could be found again.`
+                  ? `${stale} The list has been reloaded. Your typed text is back where its paragraph could be found for certain; any other typed text is shown above the list.`
                   : `${stale} It could not be listed again: ${listError}`,
             });
             return;
           }
           case "saved": {
-            const { version } = result;
+            const { ticket } = result;
             await post({ type: "docxSaved", ok: true });
             // Not awaited: the save is complete, and the offer to undo stays up while the user keeps working.
             void vscode.window.showInformationMessage(`Saved ${name}.`, "Undo save").then((choice) => {
-              if (choice === "Undo save") return restoreSave(version);
+              if (choice === "Undo save") return restoreSave(ticket);
             });
             return;
           }
           case "failed": {
-            const { version } = result;
-            if (version) {
+            const { ticket } = result;
+            if (ticket) {
               // The write failed part way and the previous bytes could not be put back: offer to restore them.
               void vscode.window
                 .showErrorMessage(`Saving ${name} failed partway: ${result.message}`, "Restore previous version")
                 .then((choice) => {
-                  if (choice === "Restore previous version") return restoreSave(version);
+                  if (choice === "Restore previous version") return restoreSave(ticket);
                 });
             }
             await post({ type: "docxSaved", ok: false, message: result.message });

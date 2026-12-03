@@ -65,9 +65,9 @@ test("a locked-file failure does not cancel the undo of the previous good save",
   locked = true;
   const b = await session.save({ 0: "Version two" }, (await session.list()).digest);
   assert.equal(b.status, "failed");
-  assert.equal(b.version, undefined);
+  assert.equal(b.ticket, undefined);
   locked = false;
-  assert.equal(await session.restore(a.version), "restored");
+  assert.equal(await session.restore(a.ticket), "restored");
   assert.deepEqual(await textsOf(state.content), ["Version zero"]);
 });
 
@@ -91,7 +91,33 @@ test("after a write and its undo both fail, a restore refuses to overwrite a lat
   assert.ok(sameBytes(state.content, colleague));
 });
 
-test("when the file cannot be read back after a failed write, a restore needs the file to hold the new bytes", async () => {
+test("when the file cannot be read back after a failed write, a restore still replaces our own partial write", async () => {
+  const original = buildDocx(para(run("Version zero")));
+  const edited = await edit.applyEdits(original, { 0: "Version one" });
+  let unreadable = false;
+  const { state, file } = memoryFile(original, {
+    onWrite: (bytes, s) => {
+      if (s.writes <= 2) {
+        // The save's own write leaves the end of the new file cut off; the write-back fails before writing anything.
+        if (s.writes === 1) s.content = bytes.slice(0, bytes.length - 40);
+        unreadable = true;
+        throw new Error("network drive lost");
+      }
+    },
+    readFails: () => unreadable,
+  });
+  const result = await edit.saveParagraphEdits(file, { 0: "Version one" }, edit.documentDigest(original));
+  assert.equal(result.status, "failed");
+  assert.ok(result.version);
+  assert.equal(result.version.unseen, true);
+  assert.ok(sameBytes(state.content, edited.slice(0, edited.length - 40)));
+  unreadable = false;
+  // The file is not a complete zip, so it is our own cut-short write, and the restore goes ahead.
+  assert.equal(await edit.restoreVersion(file, result.version), "restored");
+  assert.ok(sameBytes(state.content, original));
+});
+
+test("when the file cannot be read back after a failed write, a restore still refuses a complete file saved by someone else", async () => {
   const original = buildDocx(para(run("Version zero")));
   let unreadable = false;
   const { state, file } = memoryFile(original, {
@@ -106,11 +132,63 @@ test("when the file cannot be read back after a failed write, a restore needs th
   });
   const result = await edit.saveParagraphEdits(file, { 0: "Version one" }, edit.documentDigest(original));
   assert.equal(result.status, "failed");
-  assert.ok(result.version);
   unreadable = false;
-  // The file holds 50 partial bytes, which do not match what was saved: the restore is refused, never unchecked.
+  const colleague = buildDocx(para(run("Colleague's version three")));
+  state.content = colleague;
   assert.equal(await edit.restoreVersion(file, result.version), "changed");
-  assert.equal(state.content.length, 50);
+  assert.ok(sameBytes(state.content, colleague));
+});
+
+test("an undo whose write is cut short (disk full) can be tried again and restores the file", async () => {
+  const original = buildDocx(para(run("Version zero")));
+  let full = false;
+  const { state, file } = memoryFile(original, {
+    onWrite: (bytes, s) => {
+      if (full) {
+        s.content = bytes.slice(0, Math.floor(bytes.length / 2));
+        throw new Error("ENOSPC: no space left on device");
+      }
+    },
+  });
+  const session = new edit.EditSession(file);
+  const saved = await session.save({ 0: "Version one" }, (await session.list()).digest);
+  assert.equal(saved.status, "saved");
+  full = true;
+  await assert.rejects(session.restore(saved.ticket), /ENOSPC/);
+  assert.equal(state.content.length, Math.floor(original.length / 2), "the failed undo left a cut-short file");
+  full = false; // the user frees some space and clicks "Try again"
+  assert.equal(await session.restore(saved.ticket), "restored");
+  assert.ok(sameBytes(state.content, original));
+});
+
+test("a save whose write and write-back are both cut short can be restored even when the file could not be read in between", async () => {
+  const original = buildDocx(para(run("Version zero")));
+  let reads = 0;
+  let failReads = 0;
+  const { state, file } = memoryFile(original, {
+    onWrite: (bytes, s) => {
+      if (s.writes === 1) {
+        s.content = bytes.slice(0, Math.floor(bytes.length / 2));
+        failReads = 2; // the next two reads fail
+        throw new Error("ENOSPC");
+      }
+      if (s.writes === 2) {
+        s.content = bytes.slice(0, 30);
+        throw new Error("ENOSPC");
+      }
+      if (s.writes === 3) {
+        s.content = bytes.slice(0, 70);
+        throw new Error("ENOSPC");
+      }
+    },
+    readFails: () => (reads++, failReads > 0 ? failReads-- > 0 : false),
+  });
+  const result = await edit.saveParagraphEdits(file, { 0: "Version one" }, edit.documentDigest(original));
+  assert.equal(result.status, "failed");
+  assert.ok(result.version);
+  await assert.rejects(edit.restoreVersion(file, result.version), /ENOSPC/);
+  assert.equal(await edit.restoreVersion(file, result.version), "restored");
+  assert.ok(sameBytes(state.content, original));
 });
 
 test("saves and undos of one document run in order: an undo clicked during a later save is refused", async () => {
@@ -121,16 +199,37 @@ test("saves and undos of one document run in order: an undo clicked during a lat
   const listedB = (await session.list()).digest;
   const savingB = session.save({ 0: "Version two" }, listedB);
   await new Promise((r) => setTimeout(r, 5)); // the user clicks "Undo save" on A while B is being written
-  const undoA = session.restore(a.version);
+  const undoA = session.restore(a.ticket);
   const b = await savingB;
   assert.equal(b.status, "saved");
   assert.equal(await undoA, "superseded");
   assert.deepEqual(await textsOf(state.content), ["Version two"]);
   // B's own undo still works.
-  assert.equal(await session.restore(b.version), "restored");
+  assert.equal(await session.restore(b.ticket), "restored");
   assert.deepEqual(await textsOf(state.content), ["Version one"]);
   // And an undo can be used only once.
-  assert.equal(await session.restore(b.version), "superseded");
+  assert.equal(await session.restore(b.ticket), "superseded");
+});
+
+test("an undo offer holds no file bytes; the session keeps only the latest save's and drops them on dispose", async () => {
+  const original = buildDocx(para(run("Version zero")));
+  const { file } = memoryFile(original);
+  const session = new edit.EditSession(file);
+  const tickets = [];
+  for (let k = 1; k <= 3; k++) {
+    const r = await session.save({ 0: `Version ${k}` }, (await session.list()).digest);
+    assert.equal(r.status, "saved");
+    tickets.push(r.ticket);
+  }
+  // What the notifications capture: a plain id, no bytes.
+  for (const t of tickets) assert.deepEqual(Object.keys(t), ["id"]);
+  // Only the latest save's previous bytes are held.
+  const held = (s) => Object.values(s).filter((v) => v && typeof v === "object" && "version" in v);
+  assert.equal(held(session).length, 1);
+  assert.equal(await session.restore(tickets[0]), "superseded");
+  session.dispose();
+  assert.equal(held(session).length, 0, "closing the preview releases the kept bytes");
+  assert.equal(await session.restore(tickets[2]), "closed");
 });
 
 // ---------------------------------------------------------------------------

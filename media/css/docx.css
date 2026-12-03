@@ -129,6 +129,10 @@
   resize: vertical;
   overflow: hidden;
 }
+/* While a save is running the rows are read-only, so nothing typed can be lost when it lands. */
+.dx-row textarea[readonly] {
+  opacity: 0.7;
+}
 .dx-main > .changed {
   border-color: var(--vscode-focusBorder, #007fd4);
 }

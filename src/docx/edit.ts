@@ -8,13 +8,14 @@
 // lock: true and a reason instead.
 import { createHash } from "crypto";
 import { unzipSync, zipSync } from "fflate";
-import { replaceEntries } from "./zip";
+import { isCompleteZip, replaceEntries } from "./zip";
 
 export { crc32 } from "./zip";
 
 // The panel's draft logic lives in its own import-free module so the webview
 // can bundle it; it is re-exported here so the tests reach it.
 export * from "./draft";
+import { normalizeNewText } from "./draft";
 
 const DOCUMENT_PATH = "word/document.xml";
 const SETTINGS_PATH = "word/settings.xml";
@@ -211,12 +212,6 @@ const decodeXml = (text: string) =>
   });
 
 const escapeXml = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-
-/** Characters XML 1.0 forbids. Text pasted from Word can carry them (for example vertical tabs). */
-const ILLEGAL_XML_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g;
-
-/** Line endings become "\n" (the model's line break) and illegal characters are dropped. */
-const normalizeNewText = (text: string) => text.replace(/\r\n?/g, "\n").replace(ILLEGAL_XML_CHARS, "");
 
 /** Attribute names written on a start tag, e.g. ["w:type", "w:clear"]. */
 const attributeNames = (tag: string): string[] => [...tag.matchAll(/([\w:.-]+)\s*=/g)].map((m) => m[1]);
@@ -545,28 +540,6 @@ const replaceRun = (seg: Segment, text: string): Splice => ({
 });
 
 /**
- * Replace the model characters [from, to) with `middle`. The first and last
- * overlapping runs keep their outer characters with their own formatting; the
- * runs in between are removed; the middle text takes the first run's formatting.
- */
-function replaceSpan(segments: Segment[], from: number, to: number, middle: string): Splice[] {
-  const overlapping = segments.filter((s) => s.start < to && s.start + s.text.length > from);
-  const first = overlapping[0];
-  const last = overlapping[overlapping.length - 1];
-  // Every changed character comes from a text run, so there is always a first run.
-  if (!first) throw new Error("Internal error: the changed text does not belong to any run.");
-  if (first === last) {
-    return [replaceRun(first, first.text.slice(0, from - first.start) + middle + first.text.slice(to - first.start))];
-  }
-  const splices = [
-    replaceRun(first, first.text.slice(0, from - first.start) + middle),
-    replaceRun(last, last.text.slice(to - last.start)),
-  ];
-  for (const seg of overlapping.slice(1, -1)) splices.push({ start: seg.run.start, end: seg.run.end, text: "" });
-  return splices;
-}
-
-/**
  * Insert `middle` at model offset `at`. Inside a run it splits that run. At a
  * boundary the new run goes after the run before it (so it takes that run's
  * formatting, and a link keeps the link), or before the run after it.
@@ -606,19 +579,255 @@ function commonAffixes(a: string, b: string): { prefix: number; suffix: number }
 
 const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
 const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+/** True when offset `at` falls between the two halves of a surrogate pair. */
+const splitsPair = (s: string, at: number) => at > 0 && at < s.length && isHighSurrogate(s.charCodeAt(at - 1)) && isLowSurrogate(s.charCodeAt(at));
+
+/** One change to a paragraph's text: old characters [from, to) become `text`. */
+interface Hunk {
+  from: number;
+  to: number;
+  text: string;
+}
+
+/**
+ * Most edit operations a paragraph diff looks for. An edit with more (a
+ * paragraph largely retyped) becomes one change from the first to the last
+ * changed character, so a long paragraph never costs more than
+ * O(length × MAX_DIFF_EDITS) to compare.
+ */
+const MAX_DIFF_EDITS = 64;
+
+/**
+ * The changes that turn `a` into `b`, as separate hunks with unchanged text
+ * between them, so the characters between two edits are never rewritten.
+ */
+function diffHunks(a: string, b: string): Hunk[] {
+  const { prefix, suffix } = commonAffixes(a, b);
+  const aEnd = a.length - suffix;
+  const bEnd = b.length - suffix;
+  const whole: Hunk[] = [{ from: prefix, to: aEnd, text: b.slice(prefix, bEnd) }];
+  if (prefix === aEnd || prefix === bEnd) return whole; // a plain insertion or deletion
+  const inner = myersHunks(a, prefix, aEnd, b, prefix, bEnd, MAX_DIFF_EDITS);
+  if (!inner) return whole;
+  // A hunk edge between the halves of a surrogate pair moves outwards (the text
+  // beside it is equal in both strings), and hunks that then touch are merged.
+  const hunks: { aFrom: number; aTo: number; bFrom: number; bTo: number }[] = [];
+  for (const h of inner) {
+    if (splitsPair(a, h.aFrom) || splitsPair(b, h.bFrom)) {
+      h.aFrom--;
+      h.bFrom--;
+    }
+    if (splitsPair(a, h.aTo) || splitsPair(b, h.bTo)) {
+      h.aTo++;
+      h.bTo++;
+    }
+    const last = hunks[hunks.length - 1];
+    if (last && h.aFrom <= last.aTo) {
+      last.aTo = h.aTo;
+      last.bTo = h.bTo;
+    } else hunks.push(h);
+  }
+  return hunks.map((h) => ({ from: h.aFrom, to: h.aTo, text: b.slice(h.bFrom, h.bTo) }));
+}
+
+/**
+ * Myers' O(ND) difference of a[aStart, aEnd) and b[bStart, bEnd), as the
+ * changed ranges between the runs of equal characters, in order. Undefined
+ * when more than `maxEdits` single-character edits are needed.
+ */
+function myersHunks(
+  a: string,
+  aStart: number,
+  aEnd: number,
+  b: string,
+  bStart: number,
+  bEnd: number,
+  maxEdits: number,
+): { aFrom: number; aTo: number; bFrom: number; bTo: number }[] | undefined {
+  const n = aEnd - aStart;
+  const m = bEnd - bStart;
+  const max = Math.min(n + m, maxEdits);
+  const offset = max + 1;
+  const v = new Int32Array(2 * max + 3);
+  const trace: Int32Array[] = [];
+  for (let d = 0; d <= max; d++) {
+    trace.push(v.slice());
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1]) ? v[offset + k + 1] : v[offset + k - 1] + 1;
+      let y = x - k;
+      while (x < n && y < m && a.charCodeAt(aStart + x) === b.charCodeAt(bStart + y)) {
+        x++;
+        y++;
+      }
+      v[offset + k] = x;
+      if (x >= n && y >= m) return hunksFromTrace(trace, d, n, m, offset, aStart, bStart);
+    }
+  }
+  return undefined;
+}
+
+/** Walks the Myers trace back from the end and returns the gaps between the equal runs. */
+function hunksFromTrace(
+  trace: Int32Array[],
+  edits: number,
+  n: number,
+  m: number,
+  offset: number,
+  aStart: number,
+  bStart: number,
+): { aFrom: number; aTo: number; bFrom: number; bTo: number }[] {
+  const equal: [number, number, number][] = []; // [a offset, b offset, length], last first
+  let x = n;
+  let y = m;
+  for (let d = edits; d > 0; d--) {
+    const v = trace[d];
+    const k = x - y;
+    const prevK = k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1]) ? k + 1 : k - 1;
+    const prevX = v[offset + prevK];
+    const snakeX = prevK === k + 1 ? prevX : prevX + 1; // where the equal run after this edit starts
+    if (x > snakeX) equal.push([snakeX, snakeX - k, x - snakeX]);
+    x = prevX;
+    y = prevX - prevK;
+  }
+  if (x > 0) equal.push([0, 0, x]);
+  equal.reverse();
+  const hunks: { aFrom: number; aTo: number; bFrom: number; bTo: number }[] = [];
+  let ax = 0;
+  let by = 0;
+  for (const [ea, eb, len] of [...equal, [n, m, 0] as [number, number, number]]) {
+    if (ea > ax || eb > by) hunks.push({ aFrom: aStart + ax, aTo: aStart + ea, bFrom: bStart + by, bTo: bStart + eb });
+    ax = ea + len;
+    by = eb + len;
+  }
+  return hunks;
+}
+
+/** How far a hunk may slide while describing the same change; bounds the work on long runs of one character. */
+const MAX_SLIDE = 256;
+
+/**
+ * The same change one character to the left: old [from-1, to-1) becomes the
+ * character before plus the text minus its last character. Valid when the last
+ * character of the change equals the old character at to-1 (for a deletion,
+ * when the old characters at from-1 and to-1 are equal).
+ */
+function slideLeft(s: string, h: Hunk, lo: number): Hunk | undefined {
+  if (h.from - 1 < lo) return undefined;
+  const last = h.text === "" ? s.charCodeAt(h.from - 1) : h.text.charCodeAt(h.text.length - 1);
+  if (last !== s.charCodeAt(h.to - 1)) return undefined;
+  return { from: h.from - 1, to: h.to - 1, text: h.text === "" ? "" : s[h.from - 1] + h.text.slice(0, -1) };
+}
+
+/** The same change one character to the right (the mirror of slideLeft). */
+function slideRight(s: string, h: Hunk, hi: number): Hunk | undefined {
+  if (h.to + 1 > hi) return undefined;
+  const first = h.text === "" ? s.charCodeAt(h.to) : h.text.charCodeAt(0);
+  if (first !== s.charCodeAt(h.from)) return undefined;
+  return { from: h.from + 1, to: h.to + 1, text: h.text === "" ? "" : h.text.slice(1) + s[h.to] };
+}
+
+/**
+ * Where to put a change that could equally sit a few characters to the left or
+ * right (typing " and" after "here" next to " continues" can be read as an
+ * insertion on either side of the space). The text view does not show
+ * pictures, footnote marks or bookmarks, so the change is moved to end right
+ * at such an anchor when it can: it then attaches to the text before the
+ * anchor, which is the panel's documented rule. Otherwise it stays where the
+ * diff put it, or moves to the nearest place that does not cross an anchor.
+ */
+function placeHunk(s: string, h: Hunk, lo: number, hi: number, anchors: readonly number[]): Hunk {
+  if (anchors.length === 0) return h;
+  const candidates: Hunk[] = [h];
+  for (let c: Hunk | undefined = h, i = 0; i < MAX_SLIDE && (c = slideLeft(s, c, lo)); i++) candidates.push(c);
+  for (let c: Hunk | undefined = h, i = 0; i < MAX_SLIDE && (c = slideRight(s, c, hi)); i++) candidates.push(c);
+  if (candidates.length === 1) return h;
+  const usable = candidates.filter(
+    (c) =>
+      !anchors.some((at) => c.from < at && at < c.to) &&
+      !splitsPair(s, c.from) &&
+      !splitsPair(s, c.to) &&
+      !isLowSurrogate(c.text.charCodeAt(0)) &&
+      !isHighSurrogate(c.text.charCodeAt(c.text.length - 1)),
+  );
+  if (usable.length === 0) return h;
+  const atAnchor = usable.filter((c) => anchors.includes(c.to));
+  const pool = atAnchor.length > 0 ? atAnchor : usable.includes(h) ? [h] : usable;
+  return pool.reduce((best, c) => (Math.abs(c.from - h.from) < Math.abs(best.from - h.from) ? c : best));
+}
+
+/**
+ * Merges hunks split by a short run of equal characters, as diff tools do for
+ * readability: when the equal run is no longer than the changes on both sides
+ * of it, the two changes and the run become one. Retyping a phrase then counts
+ * as one change instead of a scatter of letters that happen to match (which
+ * could leave a comment or bookmark around an arbitrary few of them), while
+ * two separate edits with real text between them stay separate.
+ */
+function mergeCloseHunks(old: string, hunks: Hunk[]): Hunk[] {
+  const size = (h: Hunk) => Math.max(h.to - h.from, h.text.length);
+  const out: Hunk[] = [];
+  for (const hunk of hunks) {
+    let h = hunk;
+    while (out.length > 0) {
+      const last = out[out.length - 1];
+      const gap = h.from - last.to;
+      if (gap > size(last) || gap > size(h)) break;
+      out.pop();
+      h = { from: last.from, to: h.to, text: last.text + old.slice(last.to, h.from) + h.text };
+    }
+    out.push(h);
+  }
+  return out;
+}
+
+/** The hunks of an edit, each moved next to an anchor where the text allows (see placeHunk). */
+function planHunks(old: string, next: string, anchors: readonly number[]): Hunk[] {
+  const hunks = mergeCloseHunks(old, diffHunks(old, next));
+  for (let i = 0; i < hunks.length; i++) {
+    const lo = i > 0 ? hunks[i - 1].to + 1 : 0;
+    const hi = i + 1 < hunks.length ? hunks[i + 1].from - 1 : old.length;
+    hunks[i] = placeHunk(old, hunks[i], lo, hi, anchors);
+  }
+  return hunks;
+}
 
 function planParagraphEdit(xml: string, para: ParagraphNode, model: ParagraphModel, next: string, number: number): Splice[] {
-  const { prefix, suffix } = commonAffixes(model.text, next);
-  const oldEnd = model.text.length - suffix;
-  // Content strictly inside the changed text would be lost or moved, so the edit is refused.
-  if (model.anchors.some((at) => prefix < at && at < oldEnd)) {
-    throw new Error(
-      `Paragraph ${number} can't be edited across a picture, equation, footnote mark, comment, bookmark or tracked deletion. Edit the text on each side of it separately.`,
-    );
+  const { segments } = model;
+  const splices: Splice[] = [];
+  // Every change to one run is collected first, so the run is rewritten once.
+  const runEdits = new Map<Segment, Hunk[]>();
+  const editRun = (seg: Segment, from: number, to: number, text: string) => {
+    const list = runEdits.get(seg) ?? [];
+    list.push({ from: from - seg.start, to: to - seg.start, text });
+    runEdits.set(seg, list);
+  };
+  for (const h of planHunks(model.text, next, model.anchors)) {
+    // Content strictly inside the changed text would be lost or moved, so the edit is refused.
+    if (model.anchors.some((at) => h.from < at && at < h.to)) {
+      throw new Error(
+        `Paragraph ${number} can't be edited across a picture, equation, footnote mark, comment, bookmark or tracked deletion. Edit the text on each side of it separately.`,
+      );
+    }
+    if (h.from < h.to) {
+      // The first overlapping run keeps its outer characters and takes the new
+      // text with its own formatting; the other runs lose the changed characters.
+      const overlapping = segments.filter((s) => s.start < h.to && s.start + s.text.length > h.from);
+      // Every changed character comes from a text run, so there is always a first run.
+      if (overlapping.length === 0) throw new Error("Internal error: the changed text does not belong to any run.");
+      overlapping.forEach((s, j) => editRun(s, Math.max(h.from, s.start), Math.min(h.to, s.start + s.text.length), j === 0 ? h.text : ""));
+      continue;
+    }
+    const inside = segments.find((s) => s.start < h.from && h.from < s.start + s.text.length);
+    if (inside) editRun(inside, h.from, h.from, h.text);
+    else splices.push(...insertAt(xml, para, segments, h.from, h.text));
   }
-  const middle = next.slice(prefix, next.length - suffix);
-  if (prefix < oldEnd) return replaceSpan(model.segments, prefix, oldEnd, middle);
-  return insertAt(xml, para, model.segments, prefix, middle);
+  for (const [seg, edits] of runEdits) {
+    let text = seg.text;
+    // Right to left, so the offsets of the edits not yet applied stay valid.
+    for (const e of edits.sort((p, q) => q.from - p.from)) text = text.slice(0, e.from) + e.text + text.slice(e.to);
+    splices.push(replaceRun(seg, text));
+  }
+  return splices;
 }
 
 /** Apply non-overlapping splices of the original string, in one pass. */
@@ -676,6 +885,8 @@ export interface Paragraph {
   lock: boolean;
   /** Why the paragraph is locked. */
   reason?: string;
+  /** Word's paragraph id (w14:paraId), when the file has one, so typed text can follow its paragraph. */
+  id?: string;
 }
 
 export interface DocumentListing {
@@ -731,13 +942,17 @@ export async function listDocument(bytes: Uint8Array): Promise<DocumentListing> 
   const files = readParts(bytes);
   const xml = documentXmlOf(files);
   const { lock, warning } = restrictionsOf(files);
-  const paras = analyseParagraphs(xml, lock).map(({ para, model }, i) => ({
-    i,
-    text: model.text,
-    style: styleOf(xml, para.node),
-    lock: model.lock !== undefined,
-    ...(model.lock !== undefined ? { reason: model.lock } : {}),
-  }));
+  const paras = analyseParagraphs(xml, lock).map(({ para, model }, i) => {
+    const id = attr(xml.slice(para.node.start, para.node.openEnd), "w14:paraId");
+    return {
+      i,
+      text: model.text,
+      style: styleOf(xml, para.node),
+      lock: model.lock !== undefined,
+      ...(model.lock !== undefined ? { reason: model.lock } : {}),
+      ...(id ? { id } : {}),
+    };
+  });
   return warning ? { paras, warning } : { paras };
 }
 
@@ -775,10 +990,20 @@ export interface DocumentFile {
   write(bytes: Uint8Array): Promise<void>;
 }
 
-/** The bytes a save replaced, and the digest the file must still have for them to be written back. */
+/**
+ * The bytes a save replaced, and how to tell that the file still holds what
+ * our own writes left there (so writing them back overwrites nobody's work).
+ */
 export interface SavedVersion {
   previous: Uint8Array;
-  savedDigest: string;
+  /** Digests of the file states our own writes left: the saved bytes, and what was found after a write of ours failed. */
+  ours: string[];
+  /**
+   * Set when a write of ours failed and the file could not be read back, so
+   * what that write left is unknown. A file that is not a complete zip is then
+   * taken to be that partial write: a save by anyone else leaves a complete one.
+   */
+  unseen: boolean;
 }
 
 export type SaveResult =
@@ -798,13 +1023,40 @@ function asSentence(message: string): string {
   return /[.!?]$/.test(text) ? text : `${text}.`;
 }
 
-/** Digest of the file as it is now, or undefined when it cannot be read. */
-async function digestOnDisk(file: DocumentFile): Promise<string | undefined> {
+/** The file as it is now, or undefined when it cannot be read. */
+async function readOrUndefined(file: DocumentFile): Promise<Uint8Array | undefined> {
   try {
-    return documentDigest(await file.read());
+    return await file.read();
   } catch {
     return undefined;
   }
+}
+
+const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && isStartOf(a, b);
+
+/** True when `bytes` is `whole` or the start of it: what a write of `whole` cut short leaves. */
+function isStartOf(bytes: Uint8Array, whole: Uint8Array): boolean {
+  if (bytes.length > whole.length) return false;
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).equals(Buffer.from(whole.buffer, whole.byteOffset, bytes.length));
+}
+
+/**
+ * True when the file holds what our own writes left there: the saved bytes, a
+ * state recorded after a failed write, or the previous bytes in full or in part
+ * (a restore that was cut short). Anything else is someone else's change.
+ */
+function holdsOurWrite(bytes: Uint8Array, version: SavedVersion): boolean {
+  if (isStartOf(bytes, version.previous)) return true;
+  if (version.ours.includes(documentDigest(bytes))) return true;
+  return version.unseen && !isCompleteZip(bytes);
+}
+
+/** After a write of ours threw: remember what it left on disk, so a later restore accepts it. Returns the file as read. */
+async function noteFailedWrite(file: DocumentFile, version: SavedVersion): Promise<Uint8Array | undefined> {
+  const now = await readOrUndefined(file);
+  if (now === undefined) version.unseen = true;
+  else if (!holdsOurWrite(now, version)) version.ours.push(documentDigest(now));
+  return now;
 }
 
 /**
@@ -813,8 +1065,9 @@ async function digestOnDisk(file: DocumentFile): Promise<string | undefined> {
  * When the write fails, the file is read back first: a locked or read-only
  * file is usually left exactly as it was, and then nothing more is done. If
  * the file did change, the previous bytes are written back. Only when that
- * also fails is a version returned, carrying the digest of what is on disk
- * now, so a later restore never overwrites a file that changed again.
+ * also fails is a version returned, which knows every state our writes left
+ * (or that one could not be seen), so a later restore puts the previous bytes
+ * back over our own partial write but never over a file someone else changed.
  */
 export async function saveParagraphEdits(file: DocumentFile, edits: Record<string, unknown>, listedDigest: unknown): Promise<SaveResult> {
   const before = await file.read();
@@ -822,46 +1075,72 @@ export async function saveParagraphEdits(file: DocumentFile, edits: Record<strin
   if (listedDigest !== beforeDigest) return { status: "stale" };
   const after = await applyEdits(before, edits);
   if (after === before) return { status: "unchanged" };
+  const version: SavedVersion = { previous: before, ours: [documentDigest(after)], unseen: false };
   try {
     await file.write(after);
   } catch (err) {
     const reason = asSentence(errorMessage(err));
-    if ((await digestOnDisk(file)) === beforeDigest) return { status: "failed", message: `${reason} The file was not changed.` };
+    const left = await noteFailedWrite(file, version);
+    if (left !== undefined && sameBytes(left, before)) return { status: "failed", message: `${reason} The file was not changed.` };
     try {
       await file.write(before);
       return { status: "failed", message: `${reason} The previous contents were written back.` };
     } catch {
-      const onDisk = await digestOnDisk(file);
-      if (onDisk === beforeDigest) return { status: "failed", message: `${reason} The file was not changed.` };
+      const now = await noteFailedWrite(file, version);
+      if (now !== undefined && sameBytes(now, before)) return { status: "failed", message: `${reason} The file was not changed.` };
       return {
         status: "failed",
         message: `${reason} The file may be incomplete. Use "Restore previous version" to bring back its earlier contents.`,
-        // When the file cannot even be read, a restore is allowed only if it turns out to hold the new bytes in full.
-        version: { previous: before, savedDigest: onDisk ?? documentDigest(after) },
+        version,
       };
     }
   }
-  return { status: "saved", version: { previous: before, savedDigest: documentDigest(after) } };
+  return { status: "saved", version };
 }
 
 /**
- * Write a saved version's previous bytes back. Refused when the file no longer
- * holds what the save left there, so a later change by someone else is not overwritten.
+ * Write a saved version's previous bytes back. Refused ("changed") when the
+ * file holds something our own writes did not leave, so a later change by
+ * someone else is not overwritten. A restore whose write fails records what it
+ * left, so trying again works.
  */
 export async function restoreVersion(file: DocumentFile, version: SavedVersion): Promise<"restored" | "changed"> {
-  if (documentDigest(await file.read()) !== version.savedDigest) return "changed";
-  await file.write(version.previous);
+  if (!holdsOurWrite(await file.read(), version)) return "changed";
+  try {
+    await file.write(version.previous);
+  } catch (err) {
+    await noteFailedWrite(file, version);
+    throw err;
+  }
   return "restored";
 }
 
 /**
+ * A save that can be undone, as the editing session hands it out. It holds no
+ * file bytes: the session keeps those for the latest save only, so an undo
+ * offer that is never answered pins nothing.
+ */
+export interface SaveTicket {
+  readonly id: number;
+}
+
+export type SessionSaveResult =
+  | { status: "unchanged" }
+  | { status: "stale" }
+  | { status: "saved"; ticket: SaveTicket }
+  | { status: "failed"; message: string; ticket?: SaveTicket };
+
+/**
  * The editing session of one open document. Listing, saving and undoing run
  * one at a time, in order, so an undo cannot interleave with a save, and the
- * session remembers which save is the latest (the only one that can be undone).
+ * session keeps the previous bytes of the latest save only (the only one that
+ * can be undone). Older saves answer "superseded"; after dispose(), "closed".
  */
 export class EditSession {
   private tail: Promise<unknown> = Promise.resolve();
-  private latest: SavedVersion | undefined;
+  private latest: { id: number; version: SavedVersion } | undefined;
+  private nextId = 1;
+  private closed = false;
 
   constructor(private readonly file: DocumentFile) {}
 
@@ -879,22 +1158,37 @@ export class EditSession {
     });
   }
 
-  save(edits: Record<string, unknown>, listedDigest: unknown): Promise<SaveResult> {
-    return this.serial(async () => {
+  save(edits: Record<string, unknown>, listedDigest: unknown): Promise<SessionSaveResult> {
+    return this.serial(async (): Promise<SessionSaveResult> => {
       const result = await saveParagraphEdits(this.file, edits, listedDigest);
-      if (result.status === "saved") this.latest = result.version;
-      else if (result.status === "failed" && result.version) this.latest = result.version;
+      if (result.status === "unchanged" || result.status === "stale") return result;
+      if (result.status === "failed" && !result.version) return { status: "failed", message: result.message };
+      // A newer save replaces the latest one, and with it the bytes the older one kept.
+      const ticket = this.keep(result.version!);
+      return result.status === "saved" ? { status: "saved", ticket } : { status: "failed", message: result.message, ticket };
+    });
+  }
+
+  private keep(version: SavedVersion): SaveTicket {
+    const id = this.nextId++;
+    if (!this.closed) this.latest = { id, version };
+    return { id };
+  }
+
+  /** Undo the save `ticket` stands for. Only the latest save can be undone, and only once. */
+  restore(ticket: SaveTicket): Promise<"restored" | "changed" | "superseded" | "closed"> {
+    return this.serial(async () => {
+      if (this.closed) return "closed";
+      if (this.latest?.id !== ticket.id) return "superseded";
+      const result = await restoreVersion(this.file, this.latest.version);
+      if (result === "restored") this.latest = undefined;
       return result;
     });
   }
 
-  /** Undo `version`. "superseded" when a later save has replaced it, so only the latest can be undone. */
-  restore(version: SavedVersion): Promise<"restored" | "changed" | "superseded"> {
-    return this.serial(async () => {
-      if (this.latest !== version) return "superseded";
-      const result = await restoreVersion(this.file, version);
-      if (result === "restored") this.latest = undefined;
-      return result;
-    });
+  /** The preview closed: release the kept bytes. Pending undo offers then answer "closed". */
+  dispose(): void {
+    this.closed = true;
+    this.latest = undefined;
   }
 }

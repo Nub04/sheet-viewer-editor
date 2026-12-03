@@ -537,8 +537,8 @@ test("when the write and the restore both fail, the previous bytes stay in memor
   assert.match(result.message, /Restore previous version/);
   assert.equal(state.content.length, 100, "the file is left partly written");
   assert.ok(sameBytes(result.version.previous, original));
-  // The version carries the digest of the partly written file, so a restore checks it like any other.
-  assert.equal(typeof result.version.savedDigest, "string");
+  // The file holds the start of the write-back, which the version recognises as our own partial write.
+  assert.ok(sameBytes(state.content, original.slice(0, 100)));
   assert.equal(await edit.restoreVersion(file, result.version), "restored");
   assert.ok(sameBytes(state.content, original));
 });

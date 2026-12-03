@@ -52,6 +52,15 @@ function findEnd(bytes: Uint8Array, view: DataView): number {
 }
 
 /**
+ * True when the bytes end with a zip end-of-central-directory record. A file
+ * that a write cut short does not, so this tells a partial write from a
+ * complete package.
+ */
+export function isCompleteZip(bytes: Uint8Array): boolean {
+  return bytes.length >= 22 && findEnd(bytes, new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)) >= 0;
+}
+
+/**
  * The archive with each named entry's content replaced, or undefined when the
  * archive is not one this function handles (the caller then rebuilds it).
  * Every replaced name must already exist in the archive.
