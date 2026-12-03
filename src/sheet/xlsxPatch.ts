@@ -375,6 +375,11 @@ function decodeXml(bytes: Uint8Array, part: string): string {
   return text;
 }
 
+/** Whether `bytes` contain the ASCII string `text`. */
+function hasAscii(bytes: Uint8Array, text: string): boolean {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).indexOf(text, 0, "latin1") !== -1;
+}
+
 function encodeXml(text: string): Uint8Array {
   return new TextEncoder().encode(text);
 }
@@ -546,8 +551,10 @@ export function sharedFormulaTexts(bytes: Uint8Array, parts: (string | null)[]):
     const data = part === null ? undefined : files[part];
     if (!data) return out;
     try {
+      // Most sheets have no shared formulas: look at the bytes first, so their XML is
+      // never turned into a string. (UTF-8 keeps ASCII as is, so this is the same test.)
+      if (!hasAscii(data, "shared")) return out;
       const xml = decodeXml(data, part!);
-      if (!xml.includes("shared")) return out;
       const scanned = xml.includes("<!--") || xml.includes("<![CDATA[") ? sharedCellsByTree(xml) : sharedCellsByScan(xml);
       const masters = new Map<string, { row: number; col: number; text: string }>();
       for (const cell of scanned) if (cell.master !== undefined) masters.set(cell.si, { row: cell.row, col: cell.col, text: cell.master });
