@@ -1,12 +1,16 @@
 // Writes cell edits back into an existing .xlsx or .xlsm package. Only the
 // sheet XML that holds a changed cell is rewritten, and inside it only the
-// changed <c> elements (and the <row> elements that contain them) are
-// regenerated. Every other part of the package is copied unchanged.
+// rows that hold a changed cell are parsed and regenerated. Every other part
+// of the package keeps its compressed bytes.
 //
 // Anything the patcher does not understand throws XlsxPatchError. The caller
 // then falls back to a full rewrite, so a structure we cannot patch safely
 // never produces a corrupt file.
 import { unzipSync, zipSync } from "fflate";
+import { expandThisRow, shiftFormula, storedFormula } from "./formulaText";
+import { ZipFormatError, ZipPackage } from "./zipPackage";
+
+export { formulaProblem, shiftFormula, storedFormula, MAX_FORMULA_CHARS } from "./formulaText";
 
 export class XlsxPatchError extends Error {
   constructor(message: string) {
@@ -34,6 +38,12 @@ export interface CellUpdate {
   row: number;
   col: number;
   content: CellContent;
+  /**
+   * The text the grid holds for the cell. A number or boolean written into a
+   * cell formatted as Text is kept as this text, and an ISO date typed into a
+   * date-formatted cell becomes a date serial.
+   */
+  text?: string;
 }
 
 export interface PatchInput {
@@ -60,6 +70,12 @@ const WORKBOOK_PART = "xl/workbook.xml";
 const MAX_ROWS = 1048576;
 const MAX_COLUMNS = 16384;
 const CALC_CHAIN_PART = "xl/calcChain.xml";
+const CONTENT_TYPES_PART = "[Content_Types].xml";
+/**
+ * Deflate level for rewritten parts. Node's zlib at level 4 is about three
+ * times faster than level 6 on sheet XML and the part is under 1% larger.
+ */
+const DEFLATE_LEVEL = 4;
 const CALC_PR_SUCCESSORS = new Set([
   "oleSize",
   "customWorkbookViews",
@@ -119,6 +135,10 @@ function attrValue(el: Elem, name: string): string | undefined {
   return el.attrs.find((a) => a.name === name)?.value;
 }
 
+function attrIn(attrs: Attr[], name: string): string | undefined {
+  return attrs.find((a) => a.name === name)?.value;
+}
+
 function skipPast(xml: string, from: number, token: string): number {
   const end = xml.indexOf(token, from);
   if (end < 0) throw new XlsxPatchError("unterminated markup in XML");
@@ -127,22 +147,36 @@ function skipPast(xml: string, from: number, token: string): number {
 
 /** Offset of the ">" that ends the tag starting at `lt`, skipping quoted attribute values. */
 function tagEnd(xml: string, lt: number): number {
-  let quote = "";
+  let quote = 0;
   for (let j = lt + 1; j < xml.length; j++) {
-    const ch = xml[j];
+    const ch = xml.charCodeAt(j);
     if (quote) {
-      if (ch === quote) quote = "";
-    } else if (ch === '"' || ch === "'") {
+      if (ch === quote) quote = 0;
+    } else if (ch === 34 || ch === 39) {
       quote = ch;
-    } else if (ch === ">") {
+    } else if (ch === 62) {
       return j;
     }
   }
   throw new XlsxPatchError("unterminated tag in XML");
 }
 
-/** Build an element tree with offsets. Throws if the markup is not balanced. */
-function parseTree(xml: string): Tree {
+/** Offset of the end tag `</qname>` at or after `from`. */
+function findEndTag(xml: string, from: number, qname: string): number {
+  const token = "</" + qname;
+  for (let at = xml.indexOf(token, from); at >= 0; at = xml.indexOf(token, at + 1)) {
+    const next = xml.charCodeAt(at + token.length);
+    if (next === 62 || next === 32 || next === 9 || next === 10 || next === 13) return at;
+  }
+  throw new XlsxPatchError("XML is incomplete");
+}
+
+/**
+ * Build an element tree with offsets. Throws if the markup is not balanced.
+ * The content of a direct child of the root named `skip` is not parsed: the
+ * element gets no children, so a huge sheetData costs one search.
+ */
+function parseTree(xml: string, skip?: string): Tree {
   const stack: Elem[] = [];
   const specials: number[] = [];
   let root: Elem | undefined;
@@ -198,6 +232,18 @@ function parseTree(xml: string): Tree {
       if (stack.length > 0) stack[stack.length - 1].children.push(el);
       else if (root) throw new XlsxPatchError("XML has more than one root element");
       else root = el;
+      if (!selfClosing && skip !== undefined && name === skip && stack.length === 1) {
+        const close = findEndTag(xml, end, el.qname);
+        el.closeStart = close;
+        el.end = tagEnd(xml, close) + 1;
+        // Comments and CDATA inside the skipped element still count.
+        const comment = xml.indexOf("<!--", end);
+        if (comment >= 0 && comment < close) specials.push(comment);
+        const cdata = xml.indexOf("<![CDATA[", end);
+        if (cdata >= 0 && cdata < close) specials.push(cdata);
+        i = el.end;
+        continue;
+      }
       if (!selfClosing) stack.push(el);
     }
     i = end;
@@ -213,6 +259,8 @@ function child(el: Elem, name: string): Elem | undefined {
 // ------------------------------------------------------------ text helpers
 
 const INVALID_XML_CHAR = /[^\t\n\r\x20-퟿-�\u{10000}-\u{10FFFF}]/u;
+/** Characters XML 1.0 cannot hold but Excel's _xHHHH_ escape can. */
+const ESCAPABLE_CONTROL = /[\x00-\x08\x0B\x0C\x0E-\x1F￾￿]/g;
 
 /** Escape text for an element body. Refuses characters XML 1.0 cannot store. */
 function escapeText(text: string): string {
@@ -223,10 +271,14 @@ function escapeText(text: string): string {
 /**
  * Escape text that readers will take as string content. Excel decodes
  * "_xHHHH_" escapes in strings, so a literal underscore before one is written
- * as "_x005F_" to keep the text unchanged.
+ * as "_x005F_" to keep the text unchanged, and control characters (a Word
+ * line break pasted into a cell, say) are written as their own escape.
  */
 function escapeStringValue(text: string): string {
-  return escapeText(text).replace(/_(?=x[0-9A-Fa-f]{4}_)/g, "_x005F_");
+  const marked = text
+    .replace(/_(?=x[0-9A-Fa-f]{4}_)/g, "_x005F_")
+    .replace(ESCAPABLE_CONTROL, (ch) => `_x${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}_`);
+  return escapeText(marked);
 }
 
 /** Decode the predefined and numeric XML entities in an attribute value. */
@@ -238,6 +290,11 @@ function decodeEntities(text: string): string {
     }
     return { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" }[body] ?? "";
   });
+}
+
+/** Decode Excel's _xHHHH_ escapes, as SheetJS does for sheet names. */
+function decodeExcelEscapes(text: string): string {
+  return text.replace(/_x([0-9A-Fa-f]{4})_/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)));
 }
 
 function columnNumber(letters: string): number {
@@ -288,6 +345,22 @@ function qualify(prefix: string, name: string): string {
   return prefix ? `${prefix}:${name}` : name;
 }
 
+/** First index in a sorted array whose value is >= `value`. */
+function lowerBound(sorted: number[], value: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid] < value) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 // ------------------------------------------------------------- part access
 
 function decodeXml(bytes: Uint8Array, part: string): string {
@@ -324,26 +397,105 @@ function relsPartFor(part: string): { dir: string; rels: string } {
   return { dir, rels: `${dir ? dir + "/" : ""}_rels/${file}.rels` };
 }
 
+/** The parts of a package being patched: read on demand, written once at the end. */
+interface Parts {
+  read(name: string): Uint8Array | undefined;
+  set(name: string, data: Uint8Array | null): void;
+  finish(): Uint8Array;
+}
+
+const unreadable = () => new XlsxPatchError("the file is not a readable zip package");
+
+/**
+ * Open a package for patching. The fast path inflates only the parts that are
+ * read and copies every other entry's compressed bytes; a zip it does not
+ * handle (zip64, say) goes through fflate, which inflates and deflates all.
+ */
+function openParts(bytes: Uint8Array): Parts {
+  let zip: ZipPackage | undefined;
+  try {
+    zip = ZipPackage.open(bytes);
+  } catch (err) {
+    if (!(err instanceof ZipFormatError)) throw err;
+  }
+  if (zip) {
+    const pkg = zip;
+    const changed = new Map<string, Uint8Array | null>();
+    return {
+      read(name) {
+        if (changed.has(name)) return changed.get(name) ?? undefined;
+        try {
+          return pkg.read(name);
+        } catch (err) {
+          if (err instanceof ZipFormatError) throw unreadable();
+          throw err;
+        }
+      },
+      set: (name, data) => void changed.set(name, data),
+      finish: () => pkg.write(changed, DEFLATE_LEVEL),
+    };
+  }
+  let files: Record<string, Uint8Array>;
+  try {
+    files = unzipSync(bytes);
+  } catch {
+    throw unreadable();
+  }
+  return {
+    read: (name) => files[name],
+    set(name, data) {
+      if (data === null) delete files[name];
+      else files[name] = data;
+    },
+    finish: () => zipSync(files, { level: 6 }),
+  };
+}
+
+/** Inflate just the named parts. */
+function readSome(bytes: Uint8Array, names: string[]): Record<string, Uint8Array> {
+  try {
+    const zip = ZipPackage.open(bytes);
+    const out: Record<string, Uint8Array> = {};
+    for (const name of names) {
+      const data = zip.read(name);
+      if (data) out[name] = data;
+    }
+    return out;
+  } catch (err) {
+    if (!(err instanceof ZipFormatError)) throw err;
+  }
+  const wanted = new Set(names);
+  try {
+    return unzipSync(bytes, { filter: (f) => wanted.has(f.name) });
+  } catch {
+    throw unreadable();
+  }
+}
+
+/** The relationships of a part, as their attribute lists. */
+function relationshipsOf(read: (name: string) => Uint8Array | undefined, part: string): { dir: string; rels: Attr[][] } {
+  const { dir, rels } = relsPartFor(part);
+  const data = read(rels);
+  if (!data) return { dir, rels: [] };
+  const out: Attr[][] = [];
+  for (const rel of parseTree(decodeXml(data, rels)).root.children) {
+    if (rel.name === "Relationship") out.push(rel.attrs);
+  }
+  return { dir, rels: out };
+}
+
 /**
  * Read the workbook's sheet list and the XML part behind each sheet, using
  * xl/workbook.xml and its relationships. Only these two parts are inflated.
  */
 export function readSheetLayout(bytes: Uint8Array): SheetLayout {
-  const wanted = new Set([WORKBOOK_PART, relsPartFor(WORKBOOK_PART).rels]);
-  let files: Record<string, Uint8Array>;
-  try {
-    files = unzipSync(bytes, { filter: (f) => wanted.has(f.name) });
-  } catch {
-    throw new XlsxPatchError("the file is not a readable zip package");
-  }
+  const relsName = relsPartFor(WORKBOOK_PART).rels;
+  const files = readSome(bytes, [WORKBOOK_PART, relsName]);
   const workbookXml = files[WORKBOOK_PART];
-  const relsXml = files[relsPartFor(WORKBOOK_PART).rels];
-  if (!workbookXml || !relsXml) throw new XlsxPatchError("the package has no workbook relationships");
+  if (!workbookXml || !files[relsName]) throw new XlsxPatchError("the package has no workbook relationships");
 
   const relationships = new Map<string, Attr[]>();
-  for (const rel of parseTree(decodeXml(relsXml, "workbook relationships")).root.children) {
-    if (rel.name === "Relationship") relationships.set(attrValue(rel, "Id") ?? "", rel.attrs);
-  }
+  for (const rel of relationshipsOf((n) => files[n], WORKBOOK_PART).rels) relationships.set(attrIn(rel, "Id") ?? "", rel);
 
   const sheetsEl = child(parseTree(decodeXml(workbookXml, WORKBOOK_PART)).root, "sheets");
   if (!sheetsEl) throw new XlsxPatchError("the workbook lists no sheets");
@@ -352,218 +504,19 @@ export function readSheetLayout(bytes: Uint8Array): SheetLayout {
   const baseDir = relsPartFor(WORKBOOK_PART).dir;
   for (const sheet of sheetsEl.children) {
     if (sheet.name !== "sheet") continue;
-    const name = decodeEntities(attrValue(sheet, "name") ?? "");
+    const name = decodeExcelEscapes(decodeEntities(attrValue(sheet, "name") ?? ""));
     const rid = sheet.attrs.find((a) => a.name === "r:id" || a.name.endsWith(":id"))?.value;
     const rel = rid === undefined ? undefined : relationships.get(rid);
-    const type = rel?.find((a) => a.name === "Type")?.value ?? "";
-    const mode = rel?.find((a) => a.name === "TargetMode")?.value;
-    const target = rel?.find((a) => a.name === "Target")?.value;
+    const type = (rel && attrIn(rel, "Type")) ?? "";
+    const mode = rel && attrIn(rel, "TargetMode");
+    const target = rel && attrIn(rel, "Target");
     sheetNames.push(name);
     sheetParts.push(target && mode !== "External" && /\/worksheet$/.test(type) ? resolveTarget(baseDir, target) : null);
   }
   return { sheetNames, sheetParts, workbookPart: WORKBOOK_PART };
 }
 
-// ------------------------------------------------------------ sheet patching
-
-/** Rows and cells of a sheet, indexed for lookups while patching. */
-interface SheetIndex {
-  rows: Map<number, Elem>;
-  cells: Map<string, Elem>;
-  /** Shared-formula masters (with ref) and their dependents, keyed "row:col" (one-based). */
-  /** Ranges covered by array and data-table formulas. */
-  arrayRanges: Range[];
-}
-
-function indexSheet(sheetData: Elem, prefix: string): SheetIndex {
-  const rows = new Map<number, Elem>();
-  const cells = new Map<string, Elem>();
-  const arrayRanges: Range[] = [];
-  let lastRow = 0;
-  for (const row of sheetData.children) {
-    if (row.name !== "row" || row.prefix !== prefix) throw new XlsxPatchError("sheetData holds an unexpected element");
-    const rowNum = Number(attrValue(row, "r"));
-    if (!Number.isInteger(rowNum) || rowNum < 1 || rowNum > MAX_ROWS) throw new XlsxPatchError("a row has no valid r");
-    if (rowNum <= lastRow) throw new XlsxPatchError("rows are out of order");
-    lastRow = rowNum;
-    rows.set(rowNum, row);
-    let lastCol = 0;
-    for (const cell of row.children) {
-      if (cell.name !== "c" || cell.prefix !== prefix) throw new XlsxPatchError("a row holds an unexpected element");
-      const ref = parseCellRef(attrValue(cell, "r"));
-      if (!ref || ref.row !== rowNum) throw new XlsxPatchError("a cell has no valid r");
-      if (ref.col <= lastCol) throw new XlsxPatchError("cells are out of order");
-      lastCol = ref.col;
-      cells.set(`${ref.row}:${ref.col}`, cell);
-      const f = child(cell, "f");
-      const type = f && attrValue(f, "t");
-      if (f && (type === "array" || type === "dataTable")) {
-        const range = parseRange(attrValue(f, "ref"));
-        if (!range) throw new XlsxPatchError("an array formula has no valid ref");
-        arrayRanges.push(range);
-      }
-    }
-  }
-  return { rows, cells, arrayRanges };
-}
-
-interface SheetPatch {
-  xml: string;
-  /** True when a formula was added, removed or replaced (calcChain must go). */
-  formulaChanged: boolean;
-}
-
-// ------------------------------------------------------------ formula text
-
-/**
- * Functions added after Excel 2007. Excel stores them with an "_xlfn." prefix;
- * without it the file shows #NAME? until the formula is re-entered. FILTER and
- * SORT take "_xlfn._xlws." instead. LET and LAMBDA are left out on purpose:
- * their parameter names need a second prefix that this writer does not add.
- */
-const XLFN_FUNCTIONS = new Set([
-  "AGGREGATE", "BETA.DIST", "BETA.INV", "BINOM.DIST", "BINOM.DIST.RANGE", "BINOM.INV", "BITAND", "BITLSHIFT",
-  "BITOR", "BITRSHIFT", "BITXOR", "CEILING.MATH", "CEILING.PRECISE", "CHISQ.DIST", "CHISQ.DIST.RT", "CHISQ.INV",
-  "CHISQ.INV.RT", "CHISQ.TEST", "CONCAT", "CONFIDENCE.NORM", "CONFIDENCE.T", "COT", "COTH", "COVARIANCE.P",
-  "COVARIANCE.S", "CSC", "CSCH", "DAYS", "DECIMAL", "ECMA.CEILING", "ENCODEURL", "ERF.PRECISE", "ERFC.PRECISE",
-  "EXPON.DIST", "F.DIST", "F.DIST.RT", "F.INV", "F.INV.RT", "F.TEST", "FILTERXML", "FLOOR.MATH", "FLOOR.PRECISE",
-  "FORECAST.ETS", "FORECAST.ETS.CONFINT", "FORECAST.ETS.SEASONALITY", "FORECAST.ETS.STAT", "FORECAST.LINEAR",
-  "FORMULATEXT", "GAMMA", "GAMMA.DIST", "GAMMA.INV", "GAMMALN.PRECISE", "GAUSS", "HYPGEOM.DIST", "IFNA", "IFS",
-  "IMCOSH", "IMCOT", "IMCSC", "IMCSCH", "IMSEC", "IMSECH", "IMSINH", "IMTAN", "ISFORMULA", "ISO.CEILING",
-  "ISOWEEKNUM", "LOGNORM.DIST", "LOGNORM.INV", "MAXIFS", "MINIFS", "MODE.MULT", "MODE.SNGL", "MUNIT",
-  "NEGBINOM.DIST", "NETWORKDAYS.INTL", "NORM.DIST", "NORM.INV", "NORM.S.DIST", "NORM.S.INV", "NUMBERVALUE",
-  "PDURATION", "PERCENTILE.EXC", "PERCENTILE.INC", "PERCENTRANK.EXC", "PERCENTRANK.INC", "PERMUTATIONA", "PHI",
-  "POISSON.DIST", "QUARTILE.EXC", "QUARTILE.INC", "RANDARRAY", "RANK.AVG", "RANK.EQ", "RRI", "SEC", "SECH",
-  "SEQUENCE", "SHEET", "SHEETS", "SKEW.P", "STDEV.P", "STDEV.S", "SWITCH", "SORTBY", "T.DIST", "T.DIST.2T",
-  "T.DIST.RT", "T.INV", "T.INV.2T", "T.TEST", "TEXTJOIN", "UNICHAR", "UNICODE", "UNIQUE", "VAR.P", "VAR.S",
-  "WEBSERVICE", "WEIBULL.DIST", "WORKDAY.INTL", "XLOOKUP", "XMATCH", "XOR", "Z.TEST",
-]);
-const XLWS_FUNCTIONS = new Set(["FILTER", "SORT"]);
-
-type FormulaTokenKind = "text" | "sheet" | "func" | "cell" | "name" | "number" | "space" | "char";
-interface FormulaToken {
-  kind: FormulaTokenKind;
-  text: string;
-}
-
-/**
- * One alternative per kind of formula token, tried in order. Identifiers are
- * consumed whole, so "LOG10(" is a function and "A1" inside a name is not a
- * reference. Anything else is taken one character at a time.
- */
-const FORMULA_TOKEN = new RegExp(
-  [
-    String.raw`"(?:[^"]|"")*"`, // string literal
-    String.raw`\[[^[\]]*\]`, // part of a structured reference
-    String.raw`'(?:[^']|'')*'!`, // quoted sheet name
-    String.raw`[A-Za-z_][\w.]*!`, // sheet name
-    String.raw`\$?[A-Za-z]{1,3}\$?\d+(?![\w.(!])`, // cell reference
-    String.raw`\$?[A-Za-z_][\w.]*\(`, // function name
-    String.raw`\$?[A-Za-z_][\w.]*`, // other name, or a column in A:B
-    String.raw`\$?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?|\.\d+(?:[Ee][+-]?\d+)?`, // number, or a row in 1:2
-    String.raw`\s+`,
-    String.raw`[\s\S]`,
-  ].join("|"),
-  "g",
-);
-
-function classifyToken(text: string): FormulaTokenKind {
-  if (text.length > 1 && text[0] === '"') return "text";
-  if (text.length > 1 && text[0] === "[") return "text";
-  if (/^'(?:[^']|'')*'!$/.test(text) || /^[A-Za-z_][\w.]*!$/.test(text)) return "sheet";
-  if (/^\$?[A-Za-z_]/.test(text) && text.endsWith("(")) return "func";
-  if (/^\$?[A-Za-z]{1,3}\$?\d+$/.test(text)) return "cell";
-  if (/^\s+$/.test(text)) return "space";
-  if (/^\$?[A-Za-z_][\w.]*$/.test(text)) return "name";
-  if (/^(?:\$?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?|\.\d+(?:[Ee][+-]?\d+)?)$/.test(text)) return "number";
-  return "char";
-}
-
-function tokenizeFormula(formula: string): FormulaToken[] {
-  return [...formula.matchAll(FORMULA_TOKEN)].map((m) => ({ kind: classifyToken(m[0]), text: m[0] }));
-}
-
-/**
- * Formula text as Excel stores it: post-2007 function names get their
- * "_xlfn." prefix. Only function calls are touched, so a sheet called
- * 'Days (2024)' keeps its name. SheetJS drops the prefix when it reads, so
- * formulas taken from it need it back.
- */
-export function storedFormula(formula: string): string {
-  return tokenizeFormula(formula)
-    .map((tok) => {
-      if (tok.kind !== "func") return tok.text;
-      const name = tok.text.slice(0, -1).toUpperCase();
-      if (XLWS_FUNCTIONS.has(name)) return `_xlfn._xlws.${name}(`;
-      if (XLFN_FUNCTIONS.has(name)) return `_xlfn.${name}(`;
-      return tok.text;
-    })
-    .join("");
-}
-
-/** A cell reference such as "$B7" or "C$3", moved by the given offset where it is relative. */
-function shiftedCell(text: string, dRow: number, dCol: number): string {
-  const m = /^(\$?)([A-Za-z]{1,3})(\$?)(\d+)$/.exec(text);
-  if (!m || (dRow === 0 && dCol === 0)) return text;
-  const col = m[1] ? columnNumber(m[2].toUpperCase()) : columnNumber(m[2].toUpperCase()) + dCol;
-  const row = m[3] ? Number(m[4]) : Number(m[4]) + dRow;
-  if (row < 1 || row > MAX_ROWS || col < 1 || col > MAX_COLUMNS) return "#REF!";
-  return `${m[1]}${columnLetters(col)}${m[3]}${row}`;
-}
-
-/**
- * The formula for a shared-formula dependent: every relative reference moves
- * by the dependent's offset from the master. Text in string literals, sheet
- * names, structured references and function names is left alone.
- */
-export function shiftFormula(formula: string, dRow: number, dCol: number): string {
-  const tokens = tokenizeFormula(formula);
-  const adjacentToColon = (i: number, step: number): boolean => {
-    for (let j = i + step; j >= 0 && j < tokens.length; j += step) {
-      if (tokens[j].kind === "space") continue;
-      return tokens[j].text === ":";
-    }
-    return false;
-  };
-  return tokens
-    .map((tok, i) => {
-      if (tok.kind === "cell") return shiftedCell(tok.text, dRow, dCol);
-      const isRangeEnd = adjacentToColon(i, -1) || adjacentToColon(i, 1);
-      if (!isRangeEnd) return tok.text;
-      if (tok.kind === "name" && /^\$?[A-Za-z]{1,3}$/.test(tok.text)) {
-        const m = /^(\$?)([A-Za-z]{1,3})$/.exec(tok.text)!;
-        const col = m[1] ? columnNumber(m[2].toUpperCase()) : columnNumber(m[2].toUpperCase()) + dCol;
-        return col < 1 || col > MAX_COLUMNS ? "#REF!" : `${m[1]}${columnLetters(col)}`;
-      }
-      if (tok.kind === "number" && /^\$?\d+$/.test(tok.text)) {
-        const m = /^(\$?)(\d+)$/.exec(tok.text)!;
-        const row = m[1] ? Number(m[2]) : Number(m[2]) + dRow;
-        return row < 1 || row > MAX_ROWS ? "#REF!" : `${m[1]}${row}`;
-      }
-      return tok.text;
-    })
-    .join("");
-}
-
-/**
- * Why formula text (without its "=") cannot be stored as a formula, or null.
- * Only mistakes Excel refuses to open are reported. Anything else is trusted.
- */
-export function formulaProblem(formula: string): string | null {
-  const tokens = tokenizeFormula(formula);
-  let depth = 0;
-  for (const tok of tokens) {
-    if (tok.kind === "char" && tok.text === '"') return "it has an unterminated string";
-    if (tok.kind === "func" || tok.text === "(") depth++;
-    else if (tok.text === ")") depth--;
-    if (depth < 0) return "it has an unmatched )";
-  }
-  if (depth !== 0) return "it has unmatched parentheses";
-  const last = [...tokens].reverse().find((tok) => tok.kind !== "space");
-  if (!last) return "it is empty";
-  if (last.kind === "char" && "+-*/^&=<>,:".includes(last.text)) return "it ends with an operator";
-  return null;
-}
+// ------------------------------------------------------- shared formulas
 
 /**
  * Formula text for every shared-formula dependent of the given sheet parts,
@@ -572,10 +525,9 @@ export function formulaProblem(formula: string): string | null {
  * depend on how SheetJS reads shared formulas.
  */
 export function sharedFormulaTexts(bytes: Uint8Array, parts: (string | null)[]): Map<string, string>[] {
-  const wanted = new Set(parts.filter((p): p is string => p !== null));
   let files: Record<string, Uint8Array>;
   try {
-    files = unzipSync(bytes, { filter: (f) => wanted.has(f.name) });
+    files = readSome(bytes, parts.filter((p): p is string => p !== null));
   } catch {
     return parts.map(() => new Map());
   }
@@ -586,24 +538,11 @@ export function sharedFormulaTexts(bytes: Uint8Array, parts: (string | null)[]):
     try {
       const xml = decodeXml(data, part!);
       if (!xml.includes("shared")) return out;
-      const sheetData = child(parseTree(xml).root, "sheetData");
+      const scanned = xml.includes("<!--") || xml.includes("<![CDATA[") ? sharedCellsByTree(xml) : sharedCellsByScan(xml);
       const masters = new Map<string, { row: number; col: number; text: string }>();
-      const dependents: { row: number; col: number; si: string }[] = [];
-      for (const row of sheetData?.children ?? []) {
-        for (const cell of row.children) {
-          const f = child(cell, "f");
-          const si = f && attrValue(f, "si");
-          if (!f || attrValue(f, "t") !== "shared" || si === undefined) continue;
-          const ref = parseCellRef(attrValue(cell, "r"));
-          if (!ref) continue;
-          if (attrValue(f, "ref") !== undefined) {
-            masters.set(si, { ...ref, text: decodeEntities(xml.slice(f.openEnd, f.closeStart)) });
-          } else {
-            dependents.push({ ...ref, si });
-          }
-        }
-      }
-      for (const dep of dependents) {
+      for (const cell of scanned) if (cell.master !== undefined) masters.set(cell.si, { row: cell.row, col: cell.col, text: cell.master });
+      for (const dep of scanned) {
+        if (dep.master !== undefined) continue;
         const master = masters.get(dep.si);
         if (!master) continue;
         out.set(`${dep.row - 1}:${dep.col - 1}`, shiftFormula(master.text, dep.row - master.row, dep.col - master.col));
@@ -615,6 +554,136 @@ export function sharedFormulaTexts(bytes: Uint8Array, parts: (string | null)[]):
     return out;
   });
 }
+
+interface SharedCell {
+  row: number;
+  col: number;
+  si: string;
+  /** The master's formula text; undefined for a dependent. */
+  master?: string;
+}
+
+const SHARED_F_RE = /<((?:[\w.-]+:)?)f\b([^>]*?)(?:\/>|>([^<]*)<\/\1f\s*>)/g;
+
+/** Shared-formula cells found by scanning the XML text, without building a tree. */
+function sharedCellsByScan(xml: string): SharedCell[] {
+  const out: SharedCell[] = [];
+  SHARED_F_RE.lastIndex = 0;
+  for (let m = SHARED_F_RE.exec(xml); m; m = SHARED_F_RE.exec(xml)) {
+    if (!m[2].includes("shared")) continue;
+    const attrs = parseAttributes(m[2]);
+    const si = attrIn(attrs, "si");
+    if (attrIn(attrs, "t") !== "shared" || si === undefined) continue;
+    // The <c> that holds this <f> is the nearest cell start before it.
+    const cellOpen = "<" + m[1] + "c";
+    let start = xml.lastIndexOf(cellOpen, m.index);
+    while (start >= 0 && !/[\s>/]/.test(xml[start + cellOpen.length])) start = xml.lastIndexOf(cellOpen, start - 1);
+    if (start < 0) continue;
+    const ref = parseCellRef(attrIn(parseAttributes(xml.slice(start + cellOpen.length, tagEnd(xml, start))), "r"));
+    if (!ref) continue;
+    const isMaster = attrIn(attrs, "ref") !== undefined;
+    out.push({ ...ref, si, master: isMaster ? decodeEntities(m[3] ?? "") : undefined });
+  }
+  return out;
+}
+
+/** The same, from an element tree; used when comments or CDATA make a text scan unsafe. */
+function sharedCellsByTree(xml: string): SharedCell[] {
+  const out: SharedCell[] = [];
+  const sheetData = child(parseTree(xml).root, "sheetData");
+  for (const row of sheetData?.children ?? []) {
+    for (const cell of row.children) {
+      const f = child(cell, "f");
+      const si = f && attrValue(f, "si");
+      if (!f || attrValue(f, "t") !== "shared" || si === undefined) continue;
+      const ref = parseCellRef(attrValue(cell, "r"));
+      if (!ref) continue;
+      const isMaster = attrValue(f, "ref") !== undefined;
+      out.push({ ...ref, si, master: isMaster ? decodeEntities(xml.slice(f.openEnd, f.closeStart)) : undefined });
+    }
+  }
+  return out;
+}
+
+// ------------------------------------------------------------- styles
+
+/** What the patcher needs to know about cell styles to type an edited value. */
+interface StyleInfo {
+  /** Style indexes whose number format is Text (@). */
+  text: Set<string>;
+  /** Style indexes whose number format shows a date. */
+  date: Set<string>;
+  date1904: boolean;
+}
+
+const BUILTIN_DATE_FORMATS = new Set([14, 15, 16, 17, 22, 27, 28, 29, 30, 31, 34, 35, 36, 50, 51, 52, 53, 54, 57, 58]);
+
+/** True when a number format code shows a calendar date (not just a time). */
+function isDateFormatCode(code: string): boolean {
+  const bare = code
+    .replace(/"[^"]*"/g, "")
+    .replace(/\\./g, "")
+    .replace(/\[[^\]]*\]/g, "")
+    .split(";")[0];
+  return /[dy]/i.test(bare) && !/^general$/i.test(bare.trim());
+}
+
+function readStyles(parts: Parts, workbookPart: string, workbookXml: string): StyleInfo {
+  const info: StyleInfo = { text: new Set(), date: new Set(), date1904: false };
+  const workbookPr = child(parseTree(workbookXml).root, "workbookPr");
+  info.date1904 = ["1", "true"].includes((workbookPr && attrValue(workbookPr, "date1904")) ?? "");
+  const { dir, rels } = relationshipsOf((n) => parts.read(n), workbookPart);
+  const rel = rels.find((r) => (attrIn(r, "Type") ?? "").endsWith("/styles"));
+  const part = rel && resolveTarget(dir, attrIn(rel, "Target") ?? "");
+  const data = part ? parts.read(part) : undefined;
+  if (!data) return info;
+  const root = parseTree(decodeXml(data, part!)).root;
+  const codes = new Map<number, string>();
+  for (const fmt of child(root, "numFmts")?.children ?? []) {
+    if (fmt.name === "numFmt") codes.set(Number(attrValue(fmt, "numFmtId")), decodeEntities(attrValue(fmt, "formatCode") ?? ""));
+  }
+  (child(root, "cellXfs")?.children ?? [])
+    .filter((xf) => xf.name === "xf")
+    .forEach((xf, index) => {
+      const id = Number(attrValue(xf, "numFmtId") ?? "0");
+      const code = codes.get(id);
+      if (id === 49 || code === "@") info.text.add(String(index));
+      else if (code !== undefined ? isDateFormatCode(code) : BUILTIN_DATE_FORMATS.has(id)) info.date.add(String(index));
+    });
+  return info;
+}
+
+/** The date serial for an ISO date, in the workbook's date system, or null. */
+function dateSerial(text: string, date1904: boolean): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+  if (!m) return null;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const ms = Date.UTC(y, mo - 1, d);
+  const back = new Date(ms);
+  if (back.getUTCFullYear() !== y || back.getUTCMonth() !== mo - 1 || back.getUTCDate() !== d) return null;
+  // Before March 1900 the 1900 system counts a day that never was; leave those as text.
+  const epoch = date1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, 30);
+  if (!date1904 && ms < Date.UTC(1900, 2, 1)) return null;
+  const serial = Math.round((ms - epoch) / 864e5);
+  return serial >= 0 ? serial : null;
+}
+
+/** The content to write for a cell with style `s`: Text-formatted cells keep the text, date cells take a serial. */
+function styledContent(content: CellContent, text: string | undefined, style: string | undefined, styles: () => StyleInfo): CellContent {
+  if (style === undefined || text === undefined) return content;
+  if (content.kind === "number" || content.kind === "boolean") {
+    return styles().text.has(style) ? { kind: "text", value: text } : content;
+  }
+  if (content.kind === "text" && /^\d{4}-\d{2}-\d{2}$/.test(text)) {
+    const info = styles();
+    if (!info.date.has(style)) return content;
+    const serial = dateSerial(text, info.date1904);
+    return serial === null ? content : { kind: "number", value: serial };
+  }
+  return content;
+}
+
+// ------------------------------------------------------------ sheet patching
 
 /** A column's default style from the <cols> element. */
 interface ColumnStyle {
@@ -739,12 +808,128 @@ function expandDependent(xml: string, cell: Elem, formulaEl: Elem, text: string)
   return xml.slice(cell.start, formulaEl.start) + replacement + xml.slice(formulaEl.end, cell.end);
 }
 
+/** Where each <row> of a sheetData sits, found by a text scan; rows are in ascending order. */
+interface RowSpans {
+  nums: number[];
+  starts: number[];
+  ends: number[];
+}
+
+const ROW_NUMBER_RE = /\sr\s*=\s*(?:"(\d+)"|'(\d+)')/;
+
+function isXmlSpace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+/**
+ * Find every row of the sheetData without parsing its cells. Anything other
+ * than rows and white space between the rows, rows out of order, or rows
+ * without a valid number throw, as a full parse would.
+ */
+function scanRows(xml: string, sheetData: Elem, prefix: string): RowSpans {
+  const spans: RowSpans = { nums: [], starts: [], ends: [] };
+  if (sheetData.selfClosing) return spans;
+  const p = prefix ? prefix + ":" : "";
+  const open = `<${p}row`;
+  const close = `</${p}row>`;
+  const limit = sheetData.closeStart;
+  const isRowStart = (at: number) => xml.startsWith(open, at) && /[\s/>]/.test(xml[at + open.length]);
+  let pos = sheetData.openEnd;
+  let last = 0;
+  for (;;) {
+    while (pos < limit && isXmlSpace(xml.charCodeAt(pos))) pos++;
+    if (pos >= limit) break;
+    if (!isRowStart(pos)) throw new XlsxPatchError("sheetData holds an unexpected element");
+    const gt = tagEnd(xml, pos);
+    const m = ROW_NUMBER_RE.exec(xml.slice(pos + open.length, gt));
+    const rowNum = m ? Number(m[1] ?? m[2]) : NaN;
+    if (!Number.isInteger(rowNum) || rowNum < 1 || rowNum > MAX_ROWS) throw new XlsxPatchError("a row has no valid r");
+    if (rowNum <= last) throw new XlsxPatchError("rows are out of order");
+    last = rowNum;
+    let end: number;
+    if (xml.charCodeAt(gt - 1) === 47) {
+      end = gt + 1;
+    } else {
+      const closeAt = xml.indexOf(close, gt + 1);
+      if (closeAt < 0 || closeAt >= limit) throw new XlsxPatchError("unbalanced tags in XML");
+      const nested = xml.indexOf(open, gt + 1);
+      if (nested >= 0 && nested < closeAt && isRowStart(nested)) throw new XlsxPatchError("unbalanced tags in XML");
+      end = closeAt + close.length;
+    }
+    spans.nums.push(rowNum);
+    spans.starts.push(pos);
+    spans.ends.push(end);
+    pos = end;
+  }
+  return spans;
+}
+
+/** Ranges covered by array and data-table formulas, found by a text scan of the sheetData. */
+function scanArrayRanges(xml: string, sheetData: Elem): Range[] {
+  const out: Range[] = [];
+  const re = /\bt\s*=\s*(["'])(?:array|dataTable)\1/g;
+  re.lastIndex = sheetData.openEnd;
+  for (let m = re.exec(xml); m && m.index < sheetData.closeStart; m = re.exec(xml)) {
+    const lt = xml.lastIndexOf("<", m.index);
+    const gt = tagEnd(xml, lt);
+    const tag = /^<(?:[\w.-]+:)?f\b/.exec(xml.slice(lt, gt));
+    if (!tag) continue;
+    const range = parseRange(attrIn(parseAttributes(xml.slice(lt + tag[0].length, gt)), "ref"));
+    if (!range) throw new XlsxPatchError("an array formula has no valid ref");
+    out.push(range);
+    re.lastIndex = gt;
+  }
+  return out;
+}
+
+/** How many <f> elements in the sheetData carry the shared index `si`. */
+function countSharedIndex(xml: string, sheetData: Elem, si: string): number {
+  const re = new RegExp(`<(?:[\\w.-]+:)?f\\b[^>]*\\bsi\\s*=\\s*(["'])${escapeRegExp(si)}\\1`, "g");
+  re.lastIndex = sheetData.openEnd;
+  let count = 0;
+  for (let m = re.exec(xml); m && m.index < sheetData.closeStart; m = re.exec(xml)) count++;
+  return count;
+}
+
+/** One row taken out of the sheet and parsed on its own; offsets are relative to `text`. */
+interface ParsedRow {
+  text: string;
+  el: Elem;
+  /** Cells by one-based column. */
+  cells: Map<number, Elem>;
+}
+
+function parseRow(text: string, rowNum: number, prefix: string): ParsedRow {
+  const { root, specials } = parseTree(text);
+  if (specials.length > 0) throw new XlsxPatchError("sheetData contains a comment or CDATA section");
+  if (root.name !== "row" || root.prefix !== prefix) throw new XlsxPatchError("sheetData holds an unexpected element");
+  const cells = new Map<number, Elem>();
+  let lastCol = 0;
+  for (const cell of root.children) {
+    if (cell.name !== "c" || cell.prefix !== prefix) throw new XlsxPatchError("a row holds an unexpected element");
+    const ref = parseCellRef(attrValue(cell, "r"));
+    if (!ref || ref.row !== rowNum) throw new XlsxPatchError("a cell has no valid r");
+    if (ref.col <= lastCol) throw new XlsxPatchError("cells are out of order");
+    lastCol = ref.col;
+    cells.set(ref.col, cell);
+  }
+  return { text, el: root, cells };
+}
+
+interface SheetPatch {
+  xml: string;
+  /** True when a formula was added, removed or replaced (calcChain must go). */
+  formulaChanged: boolean;
+}
+
 function patchSheetXml(
   xml: string,
   updates: CellUpdate[],
   formulas: Map<string, string> | undefined,
+  styles: () => StyleInfo,
+  tables: SheetTable[],
 ): SheetPatch {
-  const { root, specials } = parseTree(xml);
+  const { root, specials } = parseTree(xml, "sheetData");
   if (root.name !== "worksheet") throw new XlsxPatchError("sheet part is not a worksheet");
   const sheetDataEls = root.children.filter((c) => c.name === "sheetData");
   if (sheetDataEls.length !== 1) throw new XlsxPatchError("sheet part has no single sheetData");
@@ -753,33 +938,43 @@ function patchSheetXml(
   if (specials.some((pos) => pos > sheetData.start && pos < sheetData.end)) {
     throw new XlsxPatchError("sheetData contains a comment or CDATA section");
   }
-  const index = indexSheet(sheetData, prefix);
+  const rows = scanRows(xml, sheetData, prefix);
+  const parsedRows = new Map<number, ParsedRow>();
+  const rowAt = (rowNum: number): ParsedRow | undefined => {
+    const cached = parsedRows.get(rowNum);
+    if (cached) return cached;
+    const k = lowerBound(rows.nums, rowNum);
+    if (rows.nums[k] !== rowNum) return undefined;
+    const parsed = parseRow(xml.slice(rows.starts[k], rows.ends[k]), rowNum, prefix);
+    parsedRows.set(rowNum, parsed);
+    return parsed;
+  };
   const columns: ColumnStyle[] = (child(root, "cols")?.children ?? [])
     .filter((c) => c.name === "col" && attrValue(c, "style") !== undefined)
     .map((c) => ({ min: Number(attrValue(c, "min")), max: Number(attrValue(c, "max")), style: attrValue(c, "style")! }));
 
   // Last write wins when the same cell appears twice in one batch.
-  const wanted = new Map<string, { row: number; col: number; content: CellContent }>();
+  const wanted = new Map<string, { row: number; col: number; content: CellContent; text?: string }>();
   for (const u of updates) {
     const row = u.row + 1;
     const col = u.col + 1;
     if (row > MAX_ROWS || col > MAX_COLUMNS) throw new XlsxPatchError("a cell is outside the sheet grid");
-    wanted.set(`${row}:${col}`, { row, col, content: u.content });
+    wanted.set(`${row}:${col}`, { row, col, content: u.content, text: u.text });
   }
 
+  const arrayRanges = scanArrayRanges(xml, sheetData);
   for (const { row, col, content } of wanted.values()) {
-    if (content.kind === "empty" && !index.cells.has(`${row}:${col}`)) continue;
-    if (index.arrayRanges.some((range) => inRange(range, row, col))) {
+    if (content.kind === "empty" && !rowAt(row)?.cells.has(col)) continue;
+    if (arrayRanges.some((range) => inRange(range, row, col))) {
       throw new XlsxPatchError(`cell ${cellRef(row, col)} is part of an array formula`);
     }
   }
 
-  const replace = new Map<string, Map<number, string | null>>();
-  const inserts = new Map<string, Map<number, string>>();
-  const setIn = <V>(map: Map<string, Map<number, V>>, row: number, col: number, value: V) => {
-    const key = String(row);
-    if (!map.has(key)) map.set(key, new Map());
-    map.get(key)!.set(col, value);
+  const replace = new Map<number, Map<number, string | null>>();
+  const inserts = new Map<number, Map<number, string>>();
+  const setIn = <V>(map: Map<number, Map<number, V>>, row: number, col: number, value: V) => {
+    if (!map.has(row)) map.set(row, new Map());
+    map.get(row)!.set(col, value);
   };
   let formulaChanged = false;
   // Extent of the cells that hold content after the patch.
@@ -790,38 +985,57 @@ function patchSheetXml(
 
   // Shared formulas: a master that is overwritten takes its dependents with it,
   // so every dependent of that group is written out as its own formula first.
-  const overwrittenMasters = new Set<string>();
+  const overwrittenMasters = new Map<string, Range>();
   for (const { row, col } of wanted.values()) {
-    const cell = index.cells.get(`${row}:${col}`);
+    const cell = rowAt(row)?.cells.get(col);
     if (!cell) continue;
     // Dynamic-array and rich-value metadata describe the old value; do not guess.
     if (cell.attrs.some((a) => a.name === "cm" || a.name === "vm")) {
       throw new XlsxPatchError(`cell ${cellRef(row, col)} carries dynamic array or rich value metadata`);
     }
     const f = child(cell, "f");
-    if (f && attrValue(f, "t") === "shared" && attrValue(f, "ref") !== undefined) {
+    const ref = f && attrValue(f, "ref");
+    if (f && attrValue(f, "t") === "shared" && ref !== undefined) {
       const si = attrValue(f, "si");
-      if (si !== undefined) overwrittenMasters.add(si);
+      const range = parseRange(ref);
+      if (si === undefined || !range) throw new XlsxPatchError(`shared formula at ${cellRef(row, col)} has no valid range`);
+      overwrittenMasters.set(si, range);
     }
   }
-  if (overwrittenMasters.size > 0) {
-    for (const [key, cell] of index.cells) {
-      const f = child(cell, "f");
-      if (!f || attrValue(f, "t") !== "shared" || attrValue(f, "ref") !== undefined) continue;
-      const si = attrValue(f, "si");
-      if (si === undefined || !overwrittenMasters.has(si)) continue;
-      if (wanted.has(key)) continue;
-      const [row, col] = key.split(":").map(Number);
-      const text = formulas?.get(`${row - 1}:${col - 1}`);
-      if (text === undefined) throw new XlsxPatchError(`no formula text is known for shared formula at ${cellRef(row, col)}`);
-      setIn(replace, row, col, expandDependent(xml, cell, f, text));
+  for (const [si, range] of overwrittenMasters) {
+    // Dependents lie inside the master's range; only those rows are parsed.
+    let found = 0;
+    for (let k = lowerBound(rows.nums, range.r1); k < rows.nums.length && rows.nums[k] <= range.r2; k++) {
+      const rowNum = rows.nums[k];
+      const parsed = rowAt(rowNum)!;
+      for (const [col, cell] of parsed.cells) {
+        if (col < range.c1 || col > range.c2) continue;
+        const f = child(cell, "f");
+        if (!f || attrValue(f, "t") !== "shared" || attrValue(f, "si") !== si) continue;
+        found++;
+        if (attrValue(f, "ref") !== undefined || wanted.has(`${rowNum}:${col}`)) continue;
+        const text = formulas?.get(`${rowNum - 1}:${col - 1}`);
+        if (text === undefined) throw new XlsxPatchError(`no formula text is known for shared formula at ${cellRef(rowNum, col)}`);
+        setIn(replace, rowNum, col, expandDependent(parsed.text, cell, f, text));
+      }
+    }
+    if (found !== countSharedIndex(xml, sheetData, si)) {
+      throw new XlsxPatchError("a shared formula has cells outside its range");
     }
   }
 
-  for (const { row, col, content } of wanted.values()) {
+  for (const { row, col, content: typed, text } of wanted.values()) {
     const ref = cellRef(row, col);
-    const existing = index.cells.get(`${row}:${col}`);
+    const parsedRow = rowAt(row);
+    const existing = parsedRow?.cells.get(col);
     const f = existing && child(existing, "f");
+    const style = existing ? attrValue(existing, "s") : inheritedStyle(parsedRow?.el, col, columns);
+    let content = styledContent(typed, text, style, styles);
+    if (content.kind === "formula" && content.formula.includes("[@")) {
+      // Excel stores [@Column] as Table[[#This Row],[Column]]; written as typed it opens as #REF!.
+      const table = tables.find((t) => inRange(t.range, row, col))?.name;
+      content = { ...content, formula: expandThisRow(content.formula, table) };
+    }
     if (f || content.kind === "formula") formulaChanged = true;
     if (content.kind !== "empty") {
       minRow = Math.min(minRow, row);
@@ -833,32 +1047,43 @@ function patchSheetXml(
       const kept = existing.attrs.filter((a) => a.name !== "r" && a.name !== "t");
       setIn(replace, row, col, cellElement(prefix, ref, kept, content));
     } else if (content.kind !== "empty") {
-      const style = inheritedStyle(index.rows.get(row), col, columns);
       const kept = style === undefined ? [] : [{ name: "s", value: style, text: `s="${style}"` }];
       setIn(inserts, row, col, cellElement(prefix, ref, kept, content) ?? "");
     }
   }
 
-  // Build the rows that change, and the rows that do not exist yet.
-  const rowReplace = new Map<number, string | null>();
-  const rowInserts = new Map<number, string>();
-  const touchedRows = new Set<number>([...replace.keys(), ...inserts.keys()].map(Number));
-  for (const rowNum of touchedRows) {
-    const cellReplace = new Map<number, string | null>(replace.get(String(rowNum)) ?? []);
-    const cellInsert = new Map<number, string>(inserts.get(String(rowNum)) ?? []);
-    const row = index.rows.get(rowNum);
-    const colOf = (el: Elem) => parseCellRef(attrValue(el, "r"))?.col ?? Number.NaN;
-    if (row) {
-      rowReplace.set(rowNum, rebuildElement(xml, row, colOf, cellReplace, cellInsert, true));
-    } else {
-      const p = prefix ? prefix + ":" : "";
+  // Each touched row is rebuilt from its own text; new rows go before the next larger row.
+  const edits: { start: number; end: number; text: string; order: number }[] = [];
+  const p = prefix ? prefix + ":" : "";
+  const colOf = (el: Elem) => parseCellRef(attrValue(el, "r"))?.col ?? Number.NaN;
+  const newRows: { rowNum: number; text: string }[] = [];
+  for (const rowNum of new Set([...replace.keys(), ...inserts.keys()])) {
+    const cellReplace = replace.get(rowNum) ?? new Map<number, string | null>();
+    const cellInsert = inserts.get(rowNum) ?? new Map<number, string>();
+    const parsed = rowAt(rowNum);
+    if (parsed) {
+      const k = lowerBound(rows.nums, rowNum);
+      const text = rebuildElement(parsed.text, parsed.el, colOf, cellReplace, cellInsert, true);
+      edits.push({ start: rows.starts[k], end: rows.ends[k], text, order: rowNum });
+    } else if (cellInsert.size > 0) {
       const body = [...cellInsert.keys()].sort((a, b) => a - b).map((k) => cellInsert.get(k));
-      rowInserts.set(rowNum, `<${p}row r="${rowNum}">${body.join("")}</${p}row>`);
+      newRows.push({ rowNum, text: `<${p}row r="${rowNum}">${body.join("")}</${p}row>` });
+    }
+  }
+  if (newRows.length > 0 && sheetData.selfClosing) {
+    // An empty sheetData that gains rows needs a real end tag.
+    const open = xml.slice(sheetData.start, sheetData.openEnd).replace(/\/>$/, ">");
+    const body = newRows.sort((a, b) => a.rowNum - b.rowNum).map((r) => r.text).join("");
+    edits.push({ start: sheetData.start, end: sheetData.end, text: open + body + `</${sheetData.qname}>`, order: 0 });
+  } else {
+    for (const { rowNum, text } of newRows) {
+      const k = lowerBound(rows.nums, rowNum);
+      const at = k < rows.nums.length ? rows.starts[k] : sheetData.closeStart;
+      edits.push({ start: at, end: at, text, order: rowNum });
     }
   }
 
   // Dimension: grow the reported extent to cover content added above, left of, or beyond it.
-  const edits: { start: number; end: number; text: string }[] = [];
   const dimension = root.children.find((c) => c.name === "dimension");
   const dim = dimension && parseRange(attrValue(dimension, "ref"));
   if (dimension && dim && (minRow < dim.r1 || minCol < dim.c1 || maxRow > dim.r2 || maxCol > dim.c2)) {
@@ -866,56 +1091,65 @@ function patchSheetXml(
     const text = xml
       .slice(dimension.start, dimension.end)
       .replace(/(\bref\s*=\s*)("[^"]*"|'[^']*')/, (_m, lead: string) => `${lead}"${ref}"`);
-    edits.push({ start: dimension.start, end: dimension.end, text });
+    edits.push({ start: dimension.start, end: dimension.end, text, order: 0 });
   }
 
-  if (rowReplace.size > 0 || rowInserts.size > 0) {
-    const rowKey = (el: Elem) => {
-      const r = Number(attrValue(el, "r"));
-      return el.name === "row" && Number.isInteger(r) ? r : Number.NaN;
-    };
-    const replaceRows = new Map<number, string | null>(rowReplace);
-    const insertRows = new Map<number, string>(rowInserts);
-    const text = rebuildElement(xml, sheetData, rowKey, replaceRows, insertRows, false);
-    edits.push({ start: sheetData.start, end: sheetData.end, text });
+  if (edits.length === 0) return { xml, formulaChanged };
+  // Insertions at a row's start come before that row's replacement; new rows keep their order.
+  edits.sort((a, b) => a.start - b.start || (a.end === a.start ? 0 : 1) - (b.end === b.start ? 0 : 1) || a.order - b.order);
+  const chunks: string[] = [];
+  let pos = 0;
+  for (const edit of edits) {
+    chunks.push(xml.slice(pos, edit.start), edit.text);
+    pos = edit.end;
   }
-
-  let out = xml;
-  for (const edit of edits.sort((a, b) => b.start - a.start)) {
-    out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
-  }
-  return { xml: out, formulaChanged };
+  chunks.push(xml.slice(pos));
+  return { xml: chunks.join(""), formulaChanged };
 }
 
 // ------------------------------------------------------------- package level
 
-/**
- * Header rows of the tables on a sheet. Their cells must match the table's
- * column names, so edits there cannot be patched in place.
- */
-function tableHeaderRanges(files: Record<string, Uint8Array>, sheetPart: string): Range[] {
-  const { dir, rels } = relsPartFor(sheetPart);
-  if (!files[rels]) return [];
-  const ranges: Range[] = [];
-  for (const rel of parseTree(decodeXml(files[rels], rels)).root.children) {
-    if (rel.name !== "Relationship" || !(attrValue(rel, "Type") ?? "").endsWith("/table")) continue;
-    const target = resolveTarget(dir, attrValue(rel, "Target") ?? "");
-    if (!files[target]) continue;
-    const table = parseTree(decodeXml(files[target], target)).root;
+interface SheetTable {
+  name: string;
+  range: Range;
+}
+
+interface TableGuards {
+  /** Header rows: their cells must match the table's column names. */
+  headers: Range[];
+  /** Totals rows: Excel refuses a file whose totals row was edited behind the table's back. */
+  totals: Range[];
+  tables: SheetTable[];
+}
+
+function tableGuards(parts: Parts, sheetPart: string): TableGuards {
+  const guards: TableGuards = { headers: [], totals: [], tables: [] };
+  const { dir, rels } = relationshipsOf((n) => parts.read(n), sheetPart);
+  for (const rel of rels) {
+    if (!(attrIn(rel, "Type") ?? "").endsWith("/table")) continue;
+    const target = resolveTarget(dir, attrIn(rel, "Target") ?? "");
+    const data = parts.read(target);
+    if (!data) continue;
+    const table = parseTree(decodeXml(data, target)).root;
     const range = parseRange(attrValue(table, "ref"));
+    if (!range) continue;
+    const name = decodeEntities(attrValue(table, "displayName") ?? attrValue(table, "name") ?? "");
+    if (name) guards.tables.push({ name, range });
     const headerRows = Number(attrValue(table, "headerRowCount") ?? "1");
-    if (!range || !(headerRows >= 1)) continue;
-    ranges.push({ r1: range.r1, c1: range.c1, r2: range.r1 + headerRows - 1, c2: range.c2 });
+    if (headerRows >= 1) guards.headers.push({ r1: range.r1, c1: range.c1, r2: range.r1 + headerRows - 1, c2: range.c2 });
+    const totalsRows = Number(attrValue(table, "totalsRowCount") ?? "0");
+    if (totalsRows >= 1) guards.totals.push({ r1: range.r2 - totalsRows + 1, c1: range.c1, r2: range.r2, c2: range.c2 });
   }
-  return ranges;
+  return guards;
 }
 
 /** Make calcChain.xml, its content type and its relationship disappear. */
-function removeCalcChain(files: Record<string, Uint8Array>, workbookPart: string): void {
+function removeCalcChain(parts: Parts, workbookPart: string): void {
   const rels = relsPartFor(workbookPart).rels;
   const removed = new Set<string>([CALC_CHAIN_PART]);
-  if (files[rels]) {
-    const xml = decodeXml(files[rels], rels);
+  const relsData = parts.read(rels);
+  if (relsData) {
+    const xml = decodeXml(relsData, rels);
     const root = parseTree(xml).root;
     const isChain = (el: Elem) => (attrValue(el, "Type") ?? "").endsWith("/calcChain");
     for (const el of root.children) {
@@ -923,18 +1157,21 @@ function removeCalcChain(files: Record<string, Uint8Array>, workbookPart: string
         removed.add(resolveTarget(relsPartFor(workbookPart).dir, attrValue(el, "Target") ?? ""));
       }
     }
-    files[rels] = encodeXml(withoutChildren(xml, root, (el) => el.name === "Relationship" && isChain(el)));
+    if (root.children.some((el) => el.name === "Relationship" && isChain(el))) {
+      parts.set(rels, encodeXml(withoutChildren(xml, root, (el) => el.name === "Relationship" && isChain(el))));
+    }
   }
-  if (files["[Content_Types].xml"]) {
-    const xml = decodeXml(files["[Content_Types].xml"], "[Content_Types].xml");
+  const typesData = parts.read(CONTENT_TYPES_PART);
+  if (typesData) {
+    const xml = decodeXml(typesData, CONTENT_TYPES_PART);
     const root = parseTree(xml).root;
     const isChainOverride = (el: Elem) => {
       const name = (attrValue(el, "PartName") ?? "").replace(/^\//, "");
       return el.name === "Override" && removed.has(name);
     };
-    files["[Content_Types].xml"] = encodeXml(withoutChildren(xml, root, isChainOverride));
+    if (root.children.some(isChainOverride)) parts.set(CONTENT_TYPES_PART, encodeXml(withoutChildren(xml, root, isChainOverride)));
   }
-  for (const part of removed) delete files[part];
+  for (const part of removed) parts.set(part, null);
 }
 
 function withoutChildren(xml: string, parent: Elem, drop: (el: Elem) => boolean): string {
@@ -967,16 +1204,10 @@ function requestFullCalcOnLoad(xml: string): string {
 
 /**
  * Write the updates into a copy of the package. Parts that are not touched
- * are passed through as the same bytes. Throws XlsxPatchError when a change
- * cannot be made safely.
+ * keep their compressed bytes. Throws XlsxPatchError when a change cannot be
+ * made safely.
  */
 export function patchXlsx(input: PatchInput): Uint8Array {
-  let files: Record<string, Uint8Array>;
-  try {
-    files = unzipSync(input.bytes);
-  } catch {
-    throw new XlsxPatchError("the file is not a readable zip package");
-  }
   const bySheet = new Map<number, CellUpdate[]>();
   for (const u of input.updates) {
     if (!bySheet.has(u.sheet)) bySheet.set(u.sheet, []);
@@ -984,28 +1215,36 @@ export function patchXlsx(input: PatchInput): Uint8Array {
   }
   if (bySheet.size === 0) return input.bytes;
 
+  const parts = openParts(input.bytes);
+  const workbook = parts.read(input.workbookPart);
+  if (!workbook) throw new XlsxPatchError("the workbook part is missing");
+  const workbookXml = decodeXml(workbook, input.workbookPart);
+  let styles: StyleInfo | undefined;
+  const stylesOf = () => (styles ??= readStyles(parts, input.workbookPart, workbookXml));
+
   let calcChainStale = false;
   for (const [sheet, updates] of bySheet) {
     const part = input.sheetParts[sheet];
     if (!part) throw new XlsxPatchError(`sheet ${sheet + 1} is not a worksheet part`);
-    const data = files[part];
+    const data = parts.read(part);
     if (!data) throw new XlsxPatchError(`sheet part ${part} is missing`);
-    const headers = tableHeaderRanges(files, part);
+    const guards = tableGuards(parts, part);
     for (const u of updates) {
-      if (headers.some((range) => inRange(range, u.row + 1, u.col + 1))) {
-        throw new XlsxPatchError(`cell ${cellRef(u.row + 1, u.col + 1)} is a table header, and table column names would no longer match`);
+      const row = u.row + 1;
+      const col = u.col + 1;
+      if (guards.headers.some((range) => inRange(range, row, col))) {
+        throw new XlsxPatchError(`cell ${cellRef(row, col)} is a table header, and table column names would no longer match`);
+      }
+      if (u.content.kind !== "empty" && guards.totals.some((range) => inRange(range, row, col))) {
+        throw new XlsxPatchError(`cell ${cellRef(row, col)} is in a table's totals row, which Excel keeps itself`);
       }
     }
-    const patch = patchSheetXml(decodeXml(data, part), updates, input.formulas[sheet]);
-    files[part] = encodeXml(patch.xml);
+    const patch = patchSheetXml(decodeXml(data, part), updates, input.formulas[sheet], stylesOf, guards.tables);
+    parts.set(part, encodeXml(patch.xml));
     calcChainStale ||= patch.formulaChanged;
   }
 
-  const workbook = files[input.workbookPart];
-  if (!workbook) throw new XlsxPatchError("the workbook part is missing");
-  files[input.workbookPart] = encodeXml(requestFullCalcOnLoad(decodeXml(workbook, input.workbookPart)));
-  if (calcChainStale) removeCalcChain(files, input.workbookPart);
-
-  // Keep the original entry order; [Content_Types].xml stays first.
-  return zipSync(files, { level: 6 });
+  parts.set(input.workbookPart, encodeXml(requestFullCalcOnLoad(workbookXml)));
+  if (calcChainStale) removeCalcChain(parts, input.workbookPart);
+  return parts.finish();
 }

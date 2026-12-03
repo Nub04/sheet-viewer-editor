@@ -59,6 +59,9 @@ function saveWithEdits(bytes, edits, fileType = "xlsx") {
   return wb.serializeModel(model);
 }
 
+/** Text that no XML escape can store: any save holding it falls back to the full rewrite. */
+const FORCE_REWRITE = "x\uD800y";
+
 // ------------------------------------------------------------------ basics
 
 test("an untouched save returns the opened bytes", () => {
@@ -314,12 +317,15 @@ test("the calcPr element is created in schema order when the workbook has none",
   assert.match(workbook, /<\/definedNames>\s*<calcPr fullCalcOnLoad="1"\/>\s*<\/workbook>/);
 });
 
-test("a Save As to another format rewrites the workbook without a warning", () => {
+test("a Save As to another workbook type warns that the rewrite drops formatting", () => {
   const model = modelOf(fx.buildWorkbook());
-  const target = wb.retarget(model, "xlsm");
-  const result = wb.serializeModel(target);
-  assert.equal(result.warning, undefined);
-  assert.equal(readBack(result.bytes).Sheets.Sheet1.A2.v, 2);
+  for (const type of ["xlsm", "ods", "xls"]) {
+    const result = wb.serializeModel(wb.retarget(model, type));
+    assert.match(result.warning, /rewrites it from its cell values/, type);
+    assert.equal(readBack(result.bytes).Sheets.Sheet1.A2.v, 2, type);
+  }
+  // Delimited text has no formatting to lose.
+  assert.equal(wb.serializeModel(wb.retarget(model, "csv")).warning, undefined);
 });
 
 test("a backup restores with its formatting for later saves", () => {
@@ -341,7 +347,7 @@ test("a backup restores with its formatting for later saves", () => {
 test("a changed cell inside an array formula range falls back to a rewrite with a warning", () => {
   const bytes = packageWithSheet1((xml) => xml.replace('<c r="C2" s="2"><f>A2*B2</f><v>3</v></c>', '<c r="C2" s="2"><f t="array" ref="C2:C3">A2:A3*2</f><v>3</v></c>'));
   const { bytes: out, warning } = saveWithEdits(bytes, [[0, 2, 2, "5"]]);
-  assert.match(warning, /could not keep the original formatting/);
+  assert.match(warning, /cannot keep the original formatting/);
   assert.match(warning, /array formula/);
   // The rewritten file still holds every value, including the edit.
   const read = readBack(out).Sheets.Sheet1;
@@ -367,10 +373,17 @@ test("sheet XML that declares a non-UTF-8 encoding falls back with a warning", (
   assert.match(warning, /not UTF-8/);
 });
 
-test("text that XML 1.0 cannot store falls back with a warning and the rewrite still holds it", () => {
-  const { bytes, warning } = saveWithEdits(fx.buildWorkbook(), [[0, 1, 0, "bad\u0001char"]]);
+test("control characters such as a pasted Word line break are written as _xHHHH_ escapes and patch", () => {
+  const { bytes, warning } = saveWithEdits(fx.buildWorkbook(), [[0, 1, 0, "line1\u000bline2\u0001\ufffe"]]);
+  assert.equal(warning, undefined);
+  assert.match(sheetOf(bytes), /line1_x000B_line2_x0001__xFFFE_/);
+  assert.ok(entries(bytes)["xl/charts/chart1.xml"], "the chart survives");
+  assert.equal(modelOf(bytes).sheets[0].cells[1][0], "line1\u000bline2\u0001\ufffe");
+});
+
+test("text XML cannot store even escaped (a lone surrogate) falls back with a warning", () => {
+  const { warning } = saveWithEdits(fx.buildWorkbook(), [[0, 1, 0, FORCE_REWRITE]]);
   assert.match(warning, /characters XML cannot store/);
-  assert.equal(modelOf(bytes).sheets[0].cells[1][0], "bad\u0001char");
 });
 
 test("a typed post-2007 function gets the _xlfn prefix, but not inside a string literal", () => {
@@ -472,7 +485,7 @@ test("storedFormula prefixes post-2007 functions only, never text in quotes or s
   assert.equal(stored("CEILING.PRECISE(2.1)"), "_xlfn.CEILING.PRECISE(2.1)");
   assert.equal(stored("FILTER(A1:A5,B1:B5)"), "_xlfn._xlws.FILTER(A1:A5,B1:B5)");
   assert.equal(stored("sort(A1:A3)"), "_xlfn._xlws.SORT(A1:A3)");
-  for (const unchanged of ["LET(x,1,x)", "_xlfn.DAYS(1)", "MYIFS(1)", "LOG10(A1)"]) {
+  for (const unchanged of ["_xlfn.DAYS(1)", "MYIFS(1)", "LOG10(A1)", "NETWORKDAYS.INTL(A1,B1)", "WORKDAY.INTL(A1,2)", "ISO.CEILING(2)", "ECMA.CEILING(2,1)"]) {
     assert.equal(stored(unchanged), unchanged);
   }
 });
@@ -515,10 +528,10 @@ test("a formula Excel cannot read is saved as text with a warning, and valid for
 
 test("a formula Excel cannot read is also kept as text by the full rewrite", () => {
   const result = saveWithEdits(fx.buildWorkbook(), [
-    [0, 1, 1, "x\u0001y"],
+    [0, 1, 1, FORCE_REWRITE],
     [0, 7, 0, "=SUM("],
   ]);
-  assert.match(result.warning, /could not keep the original formatting/);
+  assert.match(result.warning, /cannot keep the original formatting/);
   assert.match(result.formulaWarning, /plain text.*Sheet1!A8/);
   assert.equal(readBack(result.bytes).Sheets.Sheet1.A8.v, "=SUM(");
 });
@@ -530,7 +543,7 @@ test("a post-2007 function typed into a patched cell is written with its _xlfn p
 
 test("the full rewrite keeps the _xlfn prefix of a typed post-2007 function", () => {
   const result = saveWithEdits(fx.buildWorkbook(), [
-    [0, 1, 1, "x\u0001y"],
+    [0, 1, 1, FORCE_REWRITE],
     [0, 5, 2, '=CONCAT("a","b")'],
   ]);
   assert.match(sheetOf(result.bytes), /_xlfn\.CONCAT\(/);
@@ -580,7 +593,7 @@ test("a literal _x0041_ is escaped so Excel shows it unchanged, in a patch and i
   assert.match(sheetOf(patched.bytes), /<t xml:space="preserve">a_x005F_x0041_b<\/t>/);
   const rewritten = saveWithEdits(fx.buildWorkbook(), [
     [0, 0, 0, "a_x0041_b"],
-    [0, 1, 1, "x\u0001y"],
+    [0, 1, 1, FORCE_REWRITE],
   ]);
   assert.match(sheetOf(rewritten.bytes), /a_x005F_x0041_b/);
   assert.equal(readBack(patched.bytes).Sheets.Sheet1.A1.v, "a_x0041_b");

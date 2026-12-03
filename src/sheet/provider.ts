@@ -14,10 +14,17 @@ function workbook(): typeof WorkbookModule {
   return (workbookModule ??= require(path.join(__dirname, "workbook.js")));
 }
 
+/** Cells one undo or redo step changed, so the webview can patch its copy instead of reloading. */
+export interface CellsDiff {
+  sheet: number;
+  updates: [number, number, string][];
+}
+
 interface Edit {
   label: string;
-  redo(): void;
-  undo(): void;
+  /** Returns the changed cells when they are few; otherwise the whole model is sent again. */
+  redo(): CellsDiff | void;
+  undo(): CellsDiff | void;
 }
 
 /** Most cells one paste may carry, to bound the work a webview can trigger. */
@@ -26,12 +33,22 @@ const MAX_PASTE_CELLS = 1_000_000;
 export class SheetDocument implements vscode.CustomDocument {
   private readonly _onDidChange = new vscode.EventEmitter<vscode.CustomDocumentEditEvent<SheetDocument>>();
   readonly onDidChangeCustomDocument = this._onDidChange.event;
-  private readonly _onModelChanged = new vscode.EventEmitter<void>();
-  /** Fires when the model changed outside the webview (undo, redo, revert, paste, structure). */
+  private readonly _onModelChanged = new vscode.EventEmitter<CellsDiff | undefined>();
+  /**
+   * Fires when the model changed outside the webview (undo, redo, revert, paste, structure).
+   * Carries the changed cells when only a few changed; undefined means "send everything".
+   */
   readonly onModelChanged = this._onModelChanged.event;
 
   /** Each kind of warning is shown at most once per document, so one cannot hide the other. */
   private readonly shownWarnings = new Set<string>();
+  /**
+   * Losses the user agreed to, so each is asked about once per document:
+   * "rewrite" (this file rebuilt from its cell values, after a row or column
+   * move or an edit the original package cannot take) and "convert:<type>"
+   * (Save As another workbook type).
+   */
+  private readonly accepted = new Set<string>();
 
   private constructor(
     readonly uri: vscode.Uri,
@@ -56,18 +73,33 @@ export class SheetDocument implements vscode.CustomDocument {
       document: this,
       label: edit.label,
       undo: () => {
-        edit.undo();
-        this._onModelChanged.fire();
+        this._onModelChanged.fire(edit.undo() || undefined);
       },
       redo: () => {
-        edit.redo();
-        this._onModelChanged.fire();
+        this._onModelChanged.fire(edit.redo() || undefined);
       },
     });
   }
 
   notifyModelChanged(): void {
-    this._onModelChanged.fire();
+    this._onModelChanged.fire(undefined);
+  }
+
+  /** True when saving this document in place patches its original .xlsx/.xlsm package. */
+  get keepsPackage(): boolean {
+    return !!this.model.xlsx && this.model.xlsx.fileType === this.model.fileType;
+  }
+
+  /**
+   * Ask once per document before something makes a save rebuild the workbook
+   * from its cell values. Resolves true when the user agreed (now or before).
+   */
+  async confirmRewrite(kind: string, message: string, action: string): Promise<boolean> {
+    if (this.accepted.has(kind)) return true;
+    const choice = await vscode.window.showWarningMessage(message, { modal: true }, action);
+    if (choice !== action) return false;
+    this.accepted.add(kind);
+    return true;
   }
 
   async save(): Promise<void> {
@@ -79,9 +111,14 @@ export class SheetDocument implements vscode.CustomDocument {
     const type = wb.fileTypeOf(target.path);
     const model = wb.FILE_TYPES.has(type) ? wb.retarget(this.model, type) : this.model;
     const result = wb.serializeModel(model);
+    // A save that loses formatting asks first; nothing is written if the user says no.
+    const kind = model.convertedFrom ? `convert:${model.fileType}` : "rewrite";
+    if (result.warning && !(await this.confirmRewrite(kind, `${result.warning} Save anyway?`, "Save anyway"))) {
+      throw new Error("Save cancelled: the workbook was left unchanged.");
+    }
     await vscode.workspace.fs.writeFile(target, result.bytes);
-    if (result.warning) this.warnOnce("formatting", result.warning);
     if (result.formulaWarning) this.warnOnce("formula", result.formulaWarning);
+    if (result.textWarning) this.warnOnce("text", result.textWarning);
   }
 
   private warnOnce(kind: string, message: string): void {
@@ -94,7 +131,7 @@ export class SheetDocument implements vscode.CustomDocument {
   async revert(): Promise<void> {
     const bytes = await vscode.workspace.fs.readFile(this.uri);
     this.model = workbook().parseModel(bytes, workbook().fileTypeOf(this.uri.path));
-    this._onModelChanged.fire();
+    this._onModelChanged.fire(undefined);
   }
 
   async backup(destination: vscode.Uri): Promise<vscode.CustomDocumentBackup> {
@@ -156,7 +193,10 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         })),
       });
 
-    const modelSub = doc.onModelChanged(() => sendModel());
+    const modelSub = doc.onModelChanged((diff) => {
+      if (diff) panel.webview.postMessage({ type: "cells", sheet: diff.sheet, updates: diff.updates });
+      else sendModel();
+    });
     const messageSub = panel.webview.onDidReceiveMessage((msg) => {
       if (!isObject(msg) || typeof msg.type !== "string") return;
       switch (msg.type) {
@@ -175,7 +215,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
           break;
         case "structural":
           if (isIndex(msg.sheet) && typeof msg.op === "string") {
-            this.structural(doc, msg.sheet, msg.op, isIndex(msg.index) ? msg.index : undefined);
+            void this.structural(doc, msg.sheet, msg.op, isIndex(msg.index) ? msg.index : undefined);
           }
           break;
         case "openInMatlab":
@@ -215,9 +255,11 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       label: "Edit cell",
       redo: () => {
         sheet.cells[row][col] = value;
+        return { sheet: si, updates: [[row, col, value]] };
       },
       undo: () => {
         sheet.cells[row][col] = before;
+        return { sheet: si, updates: [[row, col, before]] };
       },
     });
   }
@@ -241,50 +283,46 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     if (block.length === 0) return;
 
     // A .mat variable keeps its size: paste is clipped to it.
-    const clip = doc.model.fileType === "mat";
-    const before = sheet.cells.map((r) => r.slice());
-    const after = sheet.cells.map((r) => r.slice());
-    const width = after[0]?.length || 1;
-    for (let i = 0; i < block.length; i++) {
-      const r = row + i;
-      if (clip && r >= after.length) break;
-      while (after.length <= r) after.push(new Array(width).fill(""));
-      for (let j = 0; j < block[i].length; j++) {
-        const c = col + j;
-        if (clip && c >= after[r].length) break;
-        while (after[r].length <= c) after[r].push("");
-        after[r][c] = block[i][j];
-      }
-    }
+    // The undo step keeps only the overwritten block, not copies of the sheet.
+    const step = workbook().pasteStep(sheet.cells, row, col, block, doc.model.fileType === "mat");
     doc.applyEdit({
       label: "Paste",
-      redo: () => {
-        sheet.cells = after.map((r) => r.slice());
-      },
-      undo: () => {
-        sheet.cells = before.map((r) => r.slice());
-      },
+      redo: () => step.redo(sheet.cells),
+      undo: () => step.undo(sheet.cells),
     });
     doc.notifyModelChanged();
   }
 
-  private structural(doc: SheetDocument, si: number, op: string, index: number | undefined): void {
+  private async structural(doc: SheetDocument, si: number, op: string, index: number | undefined): Promise<void> {
     const sheet = doc.model.sheets[si];
     if (!sheet || !sheet.editable) return;
     if (op !== "addRow" && op !== "addCol" && op !== "delRow" && op !== "delCol") return;
     if ((op === "delRow" || op === "delCol") && index === undefined) return;
-    const before = sheet.cells.map((r) => r.slice());
-    const { cells: after, movesCells } = workbook().structuralEdit(before, op as StructuralOp, index);
+    const probe = workbook().structuralStep(sheet.cells, op as StructuralOp, index);
+    if (!probe) return;
+    // The original package cannot follow cells that move, so ask before the op, not after the save.
+    if (probe.movesCells && doc.keepsPackage) {
+      const what = op === "addRow" ? "Inserting a row" : op === "addCol" ? "Inserting a column" : op === "delRow" ? "Deleting a row" : "Deleting a column";
+      const message =
+        `${what} here moves cells that the original workbook cannot follow. Saving will then rebuild ` +
+        `"${path.basename(doc.uri.path)}" from its cell values and drop its formatting, tables, charts, ` +
+        "pivot tables, comments and macros. Continue?";
+      if (!(await doc.confirmRewrite("rewrite", message, "Continue"))) return;
+    }
+    // The sheet may have changed while the question was open; plan the step on what is there now.
+    if (doc.model.sheets[si] !== sheet) return;
+    const step = workbook().structuralStep(sheet.cells, op as StructuralOp, index);
+    if (!step) return;
     // Cells that moved are counted, so the next save rewrites this sheet instead of patching it.
-    const shift = movesCells ? 1 : 0;
+    const shift = step.movesCells ? 1 : 0;
     doc.applyEdit({
       label: op,
       redo: () => {
-        sheet.cells = after.map((r) => r.slice());
+        step.redo(sheet.cells);
         sheet.shifts = (sheet.shifts ?? 0) + shift;
       },
       undo: () => {
-        sheet.cells = before.map((r) => r.slice());
+        step.undo(sheet.cells);
         sheet.shifts = (sheet.shifts ?? 0) - shift;
       },
     });

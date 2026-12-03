@@ -82,6 +82,8 @@ export interface Model {
   mat?: { file: MatFile; sheetVars: MatVariable[]; original: string[] };
   delimited?: { delimiter: string; format: DelimitedFormat };
   xlsx?: XlsxSource;
+  /** Set by retarget() when an opened .xlsx/.xlsm is saved as another workbook type. */
+  convertedFrom?: FileType;
 }
 
 /** The bytes to write, plus warnings for formatting that was dropped and formulas saved as text. */
@@ -91,7 +93,12 @@ export interface SerializeResult {
   warning?: string;
   /** Set when some formulas were saved as plain text because Excel cannot read them. */
   formulaWarning?: string;
+  /** Set when cell text was cut to the length Excel can hold. */
+  textWarning?: string;
 }
+
+/** Longest text Excel keeps in one cell. */
+const MAX_CELL_CHARS = 32767;
 
 export { formulaProblem, shiftFormula, storedFormula } from "./xlsxPatch";
 
@@ -173,9 +180,13 @@ function startsWith(bytes: Uint8Array, prefix: Uint8Array): boolean {
   return bytes.length >= prefix.length && prefix.every((b, i) => bytes[i] === b);
 }
 
-/** Excel writes newer functions with a prefix (`_xlfn.CONCAT`); the grid shows the plain name. */
+/**
+ * Excel writes newer functions with a prefix (`_xlfn.CONCAT`) and LET/LAMBDA
+ * parameters with `_xlpm.`; the grid shows the plain names. storedFormula()
+ * puts the prefixes back when a formula is saved.
+ */
 function cleanFormula(f: unknown): string {
-  return String(f).replace(/_xlfn\.|_xlws\./g, "");
+  return String(f).replace(/_xlfn\.|_xlws\.|_xlpm\./g, "");
 }
 
 /** Read the sheet layout of an .xlsx/.xlsm, or say why it cannot be read. */
@@ -204,7 +215,8 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
   }
 
   // xlfn keeps the _xlfn. prefix on formulas, so they can be written back as Excel stores them.
-  const wb = XLSX.read(bytes, { type: "array", cellDates: true, xlfn: true } as XLSX.ParsingOptions);
+  // Dense sheets (rows of cell arrays) read faster and use less memory than one key per cell.
+  const wb = XLSX.read(bytes, { type: "array", cellDates: true, xlfn: true, dense: true } as XLSX.ParsingOptions);
   const { layout, error: layoutError } = readLayout(bytes, fileType);
   // SheetJS shifts shared-formula text wrongly when it contains string literals or
   // sheet names that look like cell references, so dependents are read from the XML.
@@ -227,18 +239,18 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
       const stored = cell?.t === "e" ? cell.w || "#VALUE!" : cell?.v instanceof Date ? cellText(cell.v) : cell?.v;
       fc[`${r}:${c}`] = [formula, stored];
     };
-    for (const addr of Object.keys(ws)) {
-      if (addr[0] === "!") continue;
-      const cell = ws[addr] as XLSX.CellObject;
-      if (!cell || cell.f == null || cell.f === "") continue;
-      const { r, c } = XLSX.utils.decode_cell(addr);
-      if (!cells[r] || c >= cells[r].length) continue;
-      setFormula(r, c, String(cell.f), cell);
-    }
+    const data = denseRows(ws);
+    data.forEach((row, r) => {
+      if (!row || !cells[r]) return;
+      row.forEach((cell, c) => {
+        if (!cell || cell.f == null || cell.f === "" || c >= cells[r].length) return;
+        setFormula(r, c, String(cell.f), cell);
+      });
+    });
     for (const [key, text] of sharedTexts[si] ?? []) {
       const [r, c] = key.split(":").map(Number);
       if (!cells[r] || c >= cells[r].length) continue;
-      setFormula(r, c, text, ws[XLSX.utils.encode_cell({ r, c })] as XLSX.CellObject | undefined);
+      setFormula(r, c, text, data[r]?.[c]);
     }
     formulas.push(rawFormulas);
     return { name, cells, editable: true, fc };
@@ -249,6 +261,19 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
     model.xlsx = openedPackage(bytes, fileType, sheets, formulas, layout, layoutError);
   }
   return model;
+}
+
+/** The rows of a sheet read with `dense: true`; older sheets keyed by address are converted. */
+function denseRows(ws: XLSX.WorkSheet): (XLSX.CellObject | undefined)[][] {
+  const data = (ws as { "!data"?: (XLSX.CellObject | undefined)[][] })["!data"];
+  if (Array.isArray(data)) return data;
+  const rows: (XLSX.CellObject | undefined)[][] = [];
+  for (const addr of Object.keys(ws)) {
+    if (addr[0] === "!") continue;
+    const { r, c } = XLSX.utils.decode_cell(addr);
+    (rows[r] ??= [])[c] = ws[addr] as XLSX.CellObject;
+  }
+  return rows;
 }
 
 /** Record what the package looked like when it was opened, for patching on save. */
@@ -325,6 +350,76 @@ function isGrid(value: unknown): value is string[][] {
 export type StructuralOp = "addRow" | "addCol" | "delRow" | "delCol";
 
 /**
+ * One undoable change to a grid that remembers only what it touches, so an
+ * undo stack of many steps on a large sheet holds no copies of the sheet.
+ * `redo` and `undo` change `cells` in place and must be called in turn.
+ */
+export interface GridStep {
+  /** True when cells that held content move to another row or column. */
+  movesCells: boolean;
+  redo(cells: string[][]): void;
+  undo(cells: string[][]): void;
+}
+
+/**
+ * A row or column insert or delete at `index` (an insert with no index
+ * appends). Returns null when the op changes nothing. Appending, or deleting
+ * the last row or column, moves no cells.
+ */
+export function structuralStep(cells: string[][], op: StructuralOp, index: number | undefined): GridStep | null {
+  const rows = cells.length;
+  const width = cells.reduce((m, r) => Math.max(m, r.length), 1);
+  switch (op) {
+    case "addRow": {
+      const at = Math.min(index ?? rows, rows);
+      const rowWidth = cells[0]?.length || width;
+      return {
+        movesCells: at < rows,
+        redo: (g) => void g.splice(at, 0, new Array(rowWidth).fill("")),
+        undo: (g) => void g.splice(at, 1),
+      };
+    }
+    case "addCol": {
+      const at = Math.min(index ?? width, width);
+      // Rows shorter than the insert point (ragged CSV rows) are left alone, then and on undo.
+      const skipped = new Set<number>();
+      cells.forEach((r, i) => {
+        if (at > r.length) skipped.add(i);
+      });
+      return {
+        movesCells: at < width,
+        redo: (g) => g.forEach((r, i) => void (skipped.has(i) || r.splice(at, 0, ""))),
+        undo: (g) => g.forEach((r, i) => void (skipped.has(i) || r.splice(at, 1))),
+      };
+    }
+    case "delRow": {
+      if (index === undefined || rows <= 1 || index >= rows) return null;
+      let removed: string[] = [];
+      return {
+        movesCells: index < rows - 1,
+        redo: (g) => void (removed = g.splice(index, 1)[0]),
+        undo: (g) => void g.splice(index, 0, removed),
+      };
+    }
+    case "delCol": {
+      if (index === undefined || width <= 1 || index >= width) return null;
+      // The removed value of each row; rows too short to have the column keep a hole.
+      let removed: (string | undefined)[] = [];
+      return {
+        movesCells: index < width - 1,
+        redo: (g) => {
+          removed = g.map((r) => (index < r.length ? r.splice(index, 1)[0] : undefined));
+        },
+        undo: (g) =>
+          g.forEach((r, i) => {
+            if (removed[i] !== undefined) r.splice(index, 0, removed[i]!);
+          }),
+      };
+    }
+  }
+}
+
+/**
  * The grid after a row or column insert or delete at `index` (an insert with
  * no index appends). `movesCells` is true when cells that held content shift
  * position: appending or deleting the last row or column moves nothing.
@@ -335,30 +430,48 @@ export function structuralEdit(
   index: number | undefined,
 ): { cells: string[][]; movesCells: boolean } {
   const after = cells.map((r) => r.slice());
-  const rows = cells.length;
-  const width = cells.reduce((m, r) => Math.max(m, r.length), 1);
-  switch (op) {
-    case "addRow": {
-      const at = Math.min(index ?? rows, rows);
-      after.splice(at, 0, new Array(cells[0]?.length || width).fill(""));
-      return { cells: after, movesCells: at < rows };
-    }
-    case "addCol": {
-      const at = Math.min(index ?? width, width);
-      for (const r of after) if (at <= r.length) r.splice(at, 0, "");
-      return { cells: after, movesCells: at < width };
-    }
-    case "delRow": {
-      if (index === undefined || rows <= 1 || index >= rows) return { cells: after, movesCells: false };
-      after.splice(index, 1);
-      return { cells: after, movesCells: index < rows - 1 };
-    }
-    case "delCol": {
-      if (index === undefined || width <= 1 || index >= width) return { cells: after, movesCells: false };
-      for (const r of after) if (index < r.length) r.splice(index, 1);
-      return { cells: after, movesCells: index < width - 1 };
-    }
-  }
+  const step = structuralStep(after, op, index);
+  step?.redo(after);
+  return { cells: after, movesCells: step?.movesCells ?? false };
+}
+
+/**
+ * Paste `block` with its top-left cell at (row, col). Rows and columns grow
+ * to fit, unless `clip` keeps the grid its size (a .mat variable). The step
+ * remembers only the values it overwrote and how long each row was.
+ */
+export function pasteStep(cells: string[][], row: number, col: number, block: string[][], clip: boolean): GridStep {
+  const rowCount = cells.length;
+  const width = cells[0]?.length || 1;
+  /** Per pasted row that existed: its length before, and the values the paste replaced. */
+  let before: { length: number; values: string[] }[] = [];
+  return {
+    movesCells: false,
+    redo(g) {
+      before = [];
+      for (let i = 0; i < block.length; i++) {
+        const r = row + i;
+        if (clip && r >= g.length) break;
+        while (g.length <= r) g.push(new Array(width).fill(""));
+        const line = g[r];
+        if (r < rowCount) before.push({ length: line.length, values: line.slice(col, col + block[i].length) });
+        for (let j = 0; j < block[i].length; j++) {
+          const c = col + j;
+          if (clip && c >= line.length) break;
+          while (line.length <= c) line.push("");
+          line[c] = block[i][j];
+        }
+      }
+    },
+    undo(g) {
+      before.forEach(({ length, values }, i) => {
+        const line = g[row + i];
+        for (let j = 0; j < values.length; j++) line[col + j] = values[j];
+        line.length = length;
+      });
+      g.length = rowCount;
+    },
+  };
 }
 
 function parseMatModel(bytes: Uint8Array): Model {
@@ -416,13 +529,14 @@ function applyFormulas(
   invalid: string[],
 ) {
   const keepsFormula = fileType === "xlsx" || fileType === "xlsm" || fileType === "ods";
+  // Formulas read from the file are written back even where the syntax check would doubt them.
+  const trusted = lazy(() => fileFormulas(sheet));
   for (let r = 0; r < sheet.cells.length; r++) {
     const row = sheet.cells[r];
     for (let c = 0; c < row.length; c++) {
       const raw = row[c];
       if (!Formula.isFormula(raw)) continue;
-      const problem = formulaProblem(raw.slice(1));
-      if (problem) {
+      if (refusedFormula(raw, trusted)) {
         invalid.push(`${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`);
         continue;
       }
@@ -469,21 +583,44 @@ export function serializeModel(model: Model): SerializeResult {
   // Same format as opened: patch the original package so only edited cells change.
   // `invalid` collects the cells whose formulas Excel cannot read; they are saved as text.
   const invalid: string[] = [];
+  const truncated: string[] = [];
+  const notes = () => ({ formulaWarning: invalidFormulaNote(invalid), textWarning: truncatedNote(truncated) });
   const source = model.xlsx;
   if (source && source.fileType === model.fileType) {
     try {
-      return { bytes: patchPackage(model, source, invalid), formulaWarning: invalidFormulaNote(invalid) };
+      return { bytes: patchPackage(model, source, invalid, truncated), ...notes() };
     } catch (err) {
       if (!(err instanceof XlsxPatchError)) throw err;
       invalid.length = 0;
+      truncated.length = 0;
       const warning =
-        `Sheet Editor could not keep the original formatting when saving (${err.message}). ` +
-        "The file was rewritten from its cell values, so styles, charts, comments and macros may be lost. " +
-        "Keep a backup of the original file.";
-      return { bytes: rewriteWorkbook(model, invalid), warning, formulaWarning: invalidFormulaNote(invalid) };
+        `Sheet Editor cannot keep the original formatting of this workbook (${err.message}), ` +
+        "so saving rewrites it from its cell values: styles, tables, charts, pivot tables, comments and macros are lost.";
+      return { bytes: rewriteWorkbook(model, invalid, truncated), warning, ...notes() };
     }
   }
-  return { bytes: rewriteWorkbook(model, invalid), formulaWarning: invalidFormulaNote(invalid) };
+  const bytes = rewriteWorkbook(model, invalid, truncated);
+  const warning = model.convertedFrom
+    ? `Saving the .${model.convertedFrom} workbook as .${model.fileType} rewrites it from its cell values, ` +
+      "so styles, tables, charts, pivot tables, comments and macros are not carried over."
+    : undefined;
+  return { bytes, warning, ...notes() };
+}
+
+/** Warning text for cell text that was cut to Excel's limit. */
+function truncatedNote(refs: string[]): string | undefined {
+  if (refs.length === 0) return undefined;
+  const shown = refs.slice(0, 5).join(", ");
+  const more = refs.length > 5 ? ` and ${refs.length - 5} more` : "";
+  return `Sheet Editor cut ${refs.length} cell(s) to Excel's limit of 32,767 characters: ${shown}${more}.`;
+}
+
+/** Text cut to the length Excel holds in a cell, without splitting a surrogate pair. */
+function clampText(text: string, ref: () => string, truncated: string[]): string {
+  if (text.length <= MAX_CELL_CHARS) return text;
+  truncated.push(ref());
+  const cut = text.slice(0, MAX_CELL_CHARS);
+  return /[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut;
 }
 
 /** Warning text for formulas that were saved as plain text because Excel cannot read them. */
@@ -499,13 +636,15 @@ function invalidFormulaNote(refs: string[]): string | undefined {
  * original bytes when nothing changed. Throws XlsxPatchError when the
  * original package cannot be patched safely.
  */
-function patchPackage(model: Model, source: XlsxSource, invalid: string[]): Uint8Array {
+function patchPackage(model: Model, source: XlsxSource, invalid: string[], truncated: string[]): Uint8Array {
   const sameSheets =
     model.sheets.length === source.sheetNames.length &&
     model.sheets.every((sheet, i) => sheet.name === source.sheetNames[i]);
   if (!sameSheets) throw new XlsxPatchError("the sheet list changed");
-  // A moved cell keeps its formatting in the original package, so a shifted sheet must be rewritten.
+  // A moved cell keeps its formatting in the original package, so a shifted sheet is rewritten,
+  // unless the grid is back as it was opened (an insert deleted again): then nothing changed.
   if (model.sheets.some((sheet) => (sheet.shifts ?? 0) > 0)) {
+    if (model.sheets.every((sheet, si) => sameGrid(sheet.cells, source.snapshot[si] ?? []))) return source.bytes;
     throw new XlsxPatchError("rows or columns were inserted or deleted, and the formatting cannot follow them");
   }
 
@@ -515,16 +654,18 @@ function patchPackage(model: Model, source: XlsxSource, invalid: string[]): Uint
   for (let si = 0; si < sheetCount; si++) {
     const before = source.snapshot[si] ?? [];
     const after = model.sheets[si]?.cells ?? [];
+    const trusted = lazy(() => fileFormulas(model.sheets[si]));
     const rows = Math.max(before.length, after.length);
     for (let r = 0; r < rows; r++) {
       const cols = Math.max(before[r]?.length ?? 0, after[r]?.length ?? 0);
       for (let c = 0; c < cols; c++) {
         const text = after[r]?.[c] ?? "";
         if (text === (before[r]?.[c] ?? "")) continue;
-        if (Formula.isFormula(text) && formulaProblem(text.slice(1)) !== null) {
-          invalid.push(`${model.sheets[si].name}!${XLSX.utils.encode_cell({ r, c })}`);
-        }
-        updates.push({ sheet: si, row: r, col: c, content: cellContent(text, si, r, c, engine) });
+        const ref = () => `${model.sheets[si].name}!${XLSX.utils.encode_cell({ r, c })}`;
+        const refused = refusedFormula(text, trusted);
+        if (refused) invalid.push(ref());
+        const kept = clampText(text, ref, truncated);
+        updates.push({ sheet: si, row: r, col: c, content: cellContent(kept, si, r, c, engine, refused), text: kept });
       }
     }
   }
@@ -553,9 +694,38 @@ function lazy<T>(make: () => T): () => T {
 }
 
 /** The XML content for one edited cell. Formulas carry their computed result. */
-function cellContent(text: string, si: number, r: number, c: number, engine: () => FormulaEngine): CellContent {
+/** True when every cell of two grids holds the same text (missing cells count as empty). */
+function sameGrid(a: string[][], b: string[][]): boolean {
+  const rows = Math.max(a.length, b.length);
+  for (let r = 0; r < rows; r++) {
+    const x = a[r] ?? [];
+    const y = b[r] ?? [];
+    const cols = Math.max(x.length, y.length);
+    for (let c = 0; c < cols; c++) if ((x[c] ?? "") !== (y[c] ?? "")) return false;
+  }
+  return true;
+}
+
+/** The formula texts a sheet held when it was read; these are never refused by the syntax check. */
+function fileFormulas(sheet: Sheet | undefined): Set<string> {
+  return new Set(Object.values(sheet?.fc ?? {}).map(([formula]) => formula));
+}
+
+/** True for a typed formula Excel would refuse; it is then saved as its text. */
+function refusedFormula(text: string, trusted: () => Set<string>): boolean {
+  return Formula.isFormula(text) && formulaProblem(text.slice(1)) !== null && !trusted().has(text);
+}
+
+function cellContent(
+  text: string,
+  si: number,
+  r: number,
+  c: number,
+  engine: () => FormulaEngine,
+  refused: boolean,
+): CellContent {
   // A formula Excel cannot read is written as its text, so the file still opens.
-  if (Formula.isFormula(text) && formulaProblem(text.slice(1)) === null) {
+  if (Formula.isFormula(text) && !refused) {
     return { kind: "formula", formula: text.slice(1), result: formulaResult(engine().value(si, r, c)) };
   }
   if (text === "") return { kind: "empty" };
@@ -584,21 +754,21 @@ function escapeEncodedUnderscores(text: string): string {
 }
 
 /** Write the whole workbook from cell values with SheetJS. Loses formatting. */
-function rewriteWorkbook(model: Model, invalid: string[]): Uint8Array {
+function rewriteWorkbook(model: Model, invalid: string[], truncated: string[]): Uint8Array {
   const wb = XLSX.utils.book_new();
   const used = new Set<string>();
   const engine = Formula.createEngine(model.sheets, { fallback: storedFallback(model) });
   const packaged = model.fileType === "xlsx" || model.fileType === "xlsm";
-  const cellValue = (raw: string) => {
-    const v = typedValue(raw);
-    return packaged && typeof v === "string" ? escapeEncodedUnderscores(v) : v;
-  };
   model.sheets.forEach((sheet, si) => {
     // Sheet names are limited to 31 characters and must be unique.
     let name = sheet.name.slice(0, 31) || "Sheet";
     for (let n = 2; used.has(name); n++) name = `${sheet.name.slice(0, 28)} ${n}`;
     used.add(name);
-    const ws = XLSX.utils.aoa_to_sheet(sheet.cells.map((r) => r.map(cellValue)));
+    const cellValue = (raw: string, r: number, c: number) => {
+      const v = typedValue(clampText(raw, () => `${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`, truncated));
+      return packaged && typeof v === "string" ? escapeEncodedUnderscores(v) : v;
+    };
+    const ws = XLSX.utils.aoa_to_sheet(sheet.cells.map((row, r) => row.map((raw, c) => cellValue(raw, r, c))));
     applyFormulas(ws, sheet, si, engine, model.fileType, invalid);
     XLSX.utils.book_append_sheet(wb, ws, name);
   });
@@ -629,6 +799,7 @@ export function retarget(model: Model, target: string): Model {
       })),
     };
   }
-  // Another format never patches the original package.
-  return { ...model, fileType: target as FileType, mat: undefined, xlsx: undefined };
+  // Another format never patches the original package; the save warns that the rewrite drops formatting.
+  const convertedFrom = model.xlsx ? model.xlsx.fileType : model.convertedFrom;
+  return { ...model, fileType: target as FileType, mat: undefined, xlsx: undefined, convertedFrom };
 }

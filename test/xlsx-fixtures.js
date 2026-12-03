@@ -177,7 +177,7 @@ const ROOT_RELS = `${XML_DECL}<Relationships xmlns="${PKG_RELS}"><Relationship I
  * The parts of a sample workbook, keyed by package path. Entry order is the
  * order of the keys, with [Content_Types].xml first.
  */
-function workbookParts({ macro = false, table = false } = {}) {
+function workbookParts({ macro = false, table = false, totals = false } = {}) {
   const parts = {
     "[Content_Types].xml": CONTENT_TYPES(macro, table),
     "_rels/.rels": ROOT_RELS,
@@ -197,7 +197,10 @@ function workbookParts({ macro = false, table = false } = {}) {
   };
   if (macro) parts["xl/vbaProject.bin"] = vbaBytes();
   if (table) {
-    parts["xl/tables/table1.xml"] = TABLE;
+    // With totals, row 5 (the "Sum" row) is the table's totals row.
+    parts["xl/tables/table1.xml"] = totals
+      ? TABLE.replace('totalsRowShown="0"', 'totalsRowCount="1"').replace('<autoFilter ref="A1:C5"/>', '<autoFilter ref="A1:C4"/>').replace('name="Item"/>', 'name="Item" totalsRowLabel="Sum"/>').replace('name="Total"/>', 'name="Total" totalsRowFunction="sum"/>')
+      : TABLE;
     parts["xl/worksheets/_rels/sheet1.xml.rels"] = SHEET1_RELS.replace(
       "</Relationships>",
       `<Relationship Id="rId4" Type="${REL_TYPE}table" Target="../tables/table1.xml"/></Relationships>`,
@@ -220,7 +223,7 @@ function packageOf(parts) {
 /**
  * A sample .xlsx (or .xlsm with `macro: true`) with styles, a chart, a drawing,
  * comments and a VBA part when macro. With `table: true`, Sheet1 also holds a
- * table whose header row is row 1.
+ * table whose header row is row 1; `totals: true` makes row 5 its totals row.
  */
 function buildWorkbook(options) {
   return packageOf(workbookParts(options));
