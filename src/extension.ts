@@ -3,13 +3,16 @@ import { SheetEditorProvider } from "./sheet/provider";
 import { PreviewProvider } from "./preview/provider";
 import { loadInMatlab } from "./matlab";
 
+let preview: PreviewProvider | undefined;
+
 export function activate(context: vscode.ExtensionContext): void {
+  preview = new PreviewProvider(context);
   context.subscriptions.push(
     vscode.window.registerCustomEditorProvider(SheetEditorProvider.viewType, new SheetEditorProvider(context), {
       webviewOptions: { retainContextWhenHidden: false },
       supportsMultipleEditorsPerDocument: false,
     }),
-    vscode.window.registerCustomEditorProvider(PreviewProvider.viewType, new PreviewProvider(context), {
+    vscode.window.registerCustomEditorProvider(PreviewProvider.viewType, preview, {
       webviewOptions: { retainContextWhenHidden: false },
       supportsMultipleEditorsPerDocument: true,
     }),
@@ -19,7 +22,13 @@ export function activate(context: vscode.ExtensionContext): void {
       if (target) vscode.commands.executeCommand("vscode.openWith", target, SheetEditorProvider.viewType);
     }),
   );
-  PreviewProvider.clearCache(context);
+  // Leftovers of extension hosts that were killed. In the background: activation never waits for it.
+  void PreviewProvider.sweep(context);
 }
 
-export function deactivate(): void {}
+/** Deletes this session's slide and archive caches. VS Code waits for the returned promise. */
+export function deactivate(): Promise<void> | undefined {
+  const p = preview;
+  preview = undefined;
+  return p?.shutdown();
+}

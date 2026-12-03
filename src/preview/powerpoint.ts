@@ -1,4 +1,4 @@
-// PowerPoint slide export and the text outline fallback, host side.
+// PowerPoint slide export, the per-session slide cache and the text outline fallback, host side.
 //
 // Deliberately free of any `vscode` import: ./pptx.ts wires this to the
 // extension host and the webview, and the tests load the bundled build directly.
@@ -9,10 +9,14 @@ import * as os from "os";
 import * as path from "path";
 import { strFromU8, unzipSync } from "fflate";
 
+export { isProcessAlive, sessionDir, sweepSessions } from "./sessionCache";
+
 export const EXPORT_TIMEOUT_MS = 120_000;
+/** Thumbnail width: 60 decoded 1920 px slides cost about 500 MB in the webview, 60 at 320 px about 15 MB. */
+export const THUMB_WIDTH = 320;
 export const PER_SLIDE_MS = 2_000;
-const CANCEL_GRACE_MS = 4_000;
 const KILL_SETTLE_MS = 5_000;
+const CLEANUP_TIMEOUT_MS = 30_000;
 const STDERR_LIMIT = 4_000;
 
 // ---------------------------------------------------------------------------
@@ -22,6 +26,8 @@ const STDERR_LIMIT = 4_000;
 export type ExportEvent =
   | { type: "info"; count: number; width: number; height: number }
   | { type: "slide"; index: number; file: string; hidden: boolean; notes: string }
+  /** The small copy of slide `index` for the thumbnail strip. Sent right before its "slide" line. */
+  | { type: "thumb"; index: number; file: string }
   | { type: "cancelled" }
   | { type: "error"; code: string; message: string };
 
@@ -53,6 +59,11 @@ export function parseExportLine(line: string): ExportEvent | undefined {
           hidden: obj.hidden === true,
           notes: typeof obj.notes === "string" ? obj.notes : "",
         };
+      }
+      return undefined;
+    case "thumb":
+      if (isCount(obj.index) && typeof obj.file === "string" && /^thumb\d+\.png$/.test(obj.file)) {
+        return { type: "thumb", index: obj.index, file: obj.file };
       }
       return undefined;
     case "cancelled":
@@ -100,67 +111,9 @@ export function createLineParser(onEvent: (ev: ExportEvent) => void): {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Cache keys and eviction.
-// ---------------------------------------------------------------------------
-
-/** Cache folder name: changes when the file, its mtime, its size or the export width changes. */
+/** Cache key: changes when the file, its mtime, its size or the export width changes. */
 export function exportCacheKey(uri: string, mtimeMs: number, size: number, width: number): string {
   return createHash("sha1").update(`${uri}\n${mtimeMs}\n${size}\n${width}`).digest("hex");
-}
-
-export interface CacheEntry {
-  key: string;
-  lastUsed: number;
-}
-
-export const CACHE_KEEP_COUNT = 30;
-export const CACHE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
-
-/**
- * Keys to delete: everything beyond the `keepCount` most recently used decks
- * that is also older than `maxAgeMs`. A deck survives if either rule keeps it.
- */
-export function selectEvictions(
-  entries: CacheEntry[],
-  now: number,
-  keepCount = CACHE_KEEP_COUNT,
-  maxAgeMs = CACHE_MAX_AGE_MS,
-): string[] {
-  const newestFirst = [...entries].sort((a, b) => b.lastUsed - a.lastUsed);
-  const out: string[] = [];
-  newestFirst.forEach((entry, rank) => {
-    if (rank >= keepCount && now - entry.lastUsed > maxAgeMs) out.push(entry.key);
-  });
-  return out;
-}
-
-/** Remove stale cache folders under `root`. Only folders named like our keys are touched. */
-export async function evictCache(root: string, now = Date.now()): Promise<string[]> {
-  let names: string[];
-  try {
-    names = await fs.promises.readdir(root);
-  } catch {
-    return [];
-  }
-  const entries: CacheEntry[] = [];
-  for (const name of names) {
-    if (!/^[0-9a-f]{40}$/.test(name)) continue;
-    try {
-      const st = await fs.promises.stat(path.join(root, name, "manifest.json"));
-      entries.push({ key: name, lastUsed: st.mtimeMs });
-    } catch {
-      // No manifest: an export running now (in this window or another) or a failed one.
-      // Its folder age ranks it, so a running export is not removed while it is young.
-      const dir = await fs.promises.stat(path.join(root, name)).catch(() => undefined);
-      entries.push({ key: name, lastUsed: dir?.mtimeMs ?? 0 });
-    }
-  }
-  const doomed = selectEvictions(entries, now);
-  for (const key of doomed) {
-    await fs.promises.rm(path.join(root, key), { recursive: true, force: true }).catch(() => undefined);
-  }
-  return doomed;
 }
 
 // ---------------------------------------------------------------------------
@@ -180,18 +133,30 @@ export interface HostProbe {
   mountsText(): string;
 }
 
-/** Drive mounts of the Windows filesystem inside WSL, `/mnt/c` first. */
+/** /proc/mounts escapes space, tab, newline and backslash as three octal digits. */
+const unescapeMount = (s: string): string => s.replace(/\\([0-7]{3})/g, (_m, o: string) => String.fromCharCode(parseInt(o, 8)));
+
+/**
+ * Mount points of Windows drives inside WSL, drive C first. A drive mount is a 9p or
+ * drvfs mount whose source is a drive (`C:\`) or whose options name one (`path=C:\`),
+ * so a custom automount root (`/c`, `/win/c`) is found as well as `/mnt/c`.
+ */
 export function windowsMountCandidates(mounts: string): string[] {
-  const found: string[] = [];
+  const found: { mountPoint: string; drive: string }[] = [];
   for (const line of mounts.split("\n")) {
     const fields = line.split(" ");
     if (fields.length < 3) continue;
-    const mountPoint = fields[1].replace(/\\040/g, " ");
-    if ((fields[2] === "9p" || fields[2] === "drvfs") && /^\/mnt\/[a-z]$/.test(mountPoint)) {
-      found.push(mountPoint);
-    }
+    if (fields[2] !== "9p" && fields[2] !== "drvfs") continue;
+    const source = unescapeMount(fields[0]);
+    const options = unescapeMount(fields[3] ?? "");
+    const drive = /^([A-Za-z]):\\?$/.exec(source)?.[1] ?? /(?:^|[,;])path=([A-Za-z]):/.exec(options)?.[1];
+    if (!drive) continue;
+    found.push({ mountPoint: unescapeMount(fields[1]), drive: drive.toLowerCase() });
   }
-  return found.sort((a, b) => (a === "/mnt/c" ? -1 : b === "/mnt/c" ? 1 : a.localeCompare(b)));
+  found.sort((a, b) =>
+    a.drive === b.drive ? a.mountPoint.localeCompare(b.mountPoint) : a.drive === "c" ? -1 : b.drive === "c" ? 1 : a.drive.localeCompare(b.drive),
+  );
+  return found.map((f) => f.mountPoint);
 }
 
 export function detectHost(probe: HostProbe): Host {
@@ -204,7 +169,7 @@ export function detectHost(probe: HostProbe): Host {
   }
   if (probe.platform === "linux" && (probe.env.WSL_DISTRO_NAME || /microsoft/i.test(probe.osRelease))) {
     for (const mount of windowsMountCandidates(probe.mountsText())) {
-      const exe = `${mount}/Windows/System32/WindowsPowerShell/v1.0/powershell.exe`;
+      const exe = `${mount.replace(/\/+$/, "")}/Windows/System32/WindowsPowerShell/v1.0/powershell.exe`;
       if (probe.exists(exe)) return { kind: "wsl", powershell: exe };
     }
     return {
@@ -238,6 +203,11 @@ export function currentHost(): Host {
   return (cachedHost ??= detectHost(realHostProbe()));
 }
 
+/** Tests only: replace the detected host (a fake PowerShell), or reset it with undefined. */
+export function setHostForTesting(host: Host | undefined): void {
+  cachedHost = host;
+}
+
 function execText(file: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(file, args, { windowsHide: true, timeout: 20_000 }, (err, stdout) => {
@@ -247,13 +217,18 @@ function execText(file: string, args: string[]): Promise<string> {
   });
 }
 
+/**
+ * PowerShell command that prints the Windows %TEMP% folder. Without the encoding line,
+ * stdout uses the OEM code page and a non-ASCII user name comes back as "?".
+ */
+export const WINDOWS_TEMP_COMMAND = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [IO.Path]::GetTempPath()";
+
 /** The Windows %TEMP% directory, as a Windows path and as the WSL path to it. */
 let winTempPromise: Promise<{ win: string; local: string }> | undefined;
 function windowsTemp(powershell: string): Promise<{ win: string; local: string }> {
   winTempPromise ??= (async () => {
-    const win = (
-      await execText(powershell, ["-NoProfile", "-NonInteractive", "-Command", "[IO.Path]::GetTempPath()"])
-    )
+    const win = (await execText(powershell, ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_TEMP_COMMAND]))
+      .replace(/^\uFEFF/, "")
       .trim()
       .replace(/[\\/]+$/, "");
     const local = (await execText("wslpath", ["-u", win])).trim();
@@ -292,6 +267,8 @@ export interface SlideEvent {
   notes: string;
   /** Local path of the PNG the script just wrote (on the Windows side, reachable from this process). */
   pngPath: string;
+  /** Local path of the slide's thumbnail PNG, when the script reported one. */
+  thumbPath?: string;
 }
 
 /** Time limits. Injectable so the tests can exercise the timeout and kill paths in seconds. */
@@ -300,17 +277,17 @@ export interface ExportTimeouts {
   totalMs: number;
   /** Added to the limit for every slide once the slide count is known. */
   perSlideMs: number;
-  /** Time between the cancel flag and a kill. */
-  cancelGraceMs: number;
   /** After a kill, settle even if the child never reports "close" (its pipes may stay open). */
   settleMs: number;
+  /** Limit for the cleanup script that runs after a kill. */
+  cleanupMs: number;
 }
 
 export const DEFAULT_TIMEOUTS: ExportTimeouts = {
   totalMs: EXPORT_TIMEOUT_MS,
   perSlideMs: PER_SLIDE_MS,
-  cancelGraceMs: CANCEL_GRACE_MS,
   settleMs: KILL_SETTLE_MS,
+  cleanupMs: CLEANUP_TIMEOUT_MS,
 };
 
 export interface ExportOptions {
@@ -318,6 +295,8 @@ export interface ExportOptions {
   /** "pptx" or "pptm". */
   ext: string;
   width: number;
+  /** Width of the thumbnail PNGs. */
+  thumbWidth?: number;
   host: Host;
   /** Local path of the bundled export-slides.ps1. */
   scriptSource: string;
@@ -328,10 +307,24 @@ export interface ExportOptions {
 
 const OLE_MAGIC = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
 
+/** True when presentation.xml carries a password to modify (p:modifyVerifier). */
+function hasModifyPassword(bytes: Uint8Array): boolean {
+  try {
+    const files = unzipSync(bytes, {
+      filter: (f) => f.name === "ppt/presentation.xml" && f.originalSize <= MAX_PART_BYTES,
+    });
+    const pres = files["ppt/presentation.xml"];
+    return !!pres && /<(?:[\w.-]+:)?modifyVerifier[\s/>]/.test(strFromU8(pres));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * What a .pptx or .pptm must look like before PowerPoint is asked to open it. An OLE
- * container is an encrypted (or rights-protected) package: PowerPoint would then show a password dialog on
- * the user's desktop and wait for it, so such a file never reaches PowerPoint.
+ * container is an encrypted (or rights-protected) package, and a deck with a password
+ * to modify may also prompt: PowerPoint would show a password dialog on the user's
+ * desktop and wait for it, so such a file never reaches PowerPoint.
  */
 export function checkPackage(bytes: Uint8Array): ExportError | undefined {
   if (bytes.length >= OLE_MAGIC.length && OLE_MAGIC.every((b, i) => bytes[i] === b)) {
@@ -339,6 +332,9 @@ export function checkPackage(bytes: Uint8Array): ExportError | undefined {
   }
   if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
     return new ExportError("invalid-package", "This file isn't a valid PowerPoint package.");
+  }
+  if (hasModifyPassword(bytes)) {
+    return new ExportError("write-protected", "The presentation has a password to modify.");
   }
   return undefined;
 }
@@ -351,32 +347,35 @@ export function describeExportError(err: unknown): string {
         return "Microsoft PowerPoint isn't installed on this computer";
       case "encrypted":
         return "The presentation is encrypted or password protected, so PowerPoint can't preview it here";
+      case "write-protected":
+        return "The presentation has a password to modify, so PowerPoint can't preview it here";
       case "invalid-package":
         return "This file isn't a valid PowerPoint package";
       case "open-failed":
         return "PowerPoint couldn't open this file. It may be damaged";
       case "timeout":
         return "PowerPoint took too long to export this deck";
+      case "unavailable":
+        return err.message;
     }
   }
   return `PowerPoint couldn't export this deck (${err instanceof Error ? err.message : String(err)})`;
 }
 
-type AbortReason = "timeout" | "callback" | "cancel";
+type AbortReason = "timeout";
 
 /**
  * One export job. `run()` is queued through `runExclusive`, and `cancel()` may be
- * called at any time: before the child exists it prevents the spawn, while the child
- * runs it writes a cancel flag the script checks between slides and, after a grace
- * period, kills it.
+ * called at any time. Before the child exists it prevents the spawn; while the child
+ * runs it writes a cancel flag that the script checks between slides. The script is
+ * never killed for a cancel: a kill skips its `finally`, which closes the deck in
+ * PowerPoint. Only the overall deadline kills, and then a cleanup script runs.
  */
 export class DeckExport {
   private child?: ChildProcess;
   private cancelled = false;
-  private graceTimer?: NodeJS.Timeout;
-  private abort?: (reason: AbortReason) => void;
+  private killed = false;
   private outLocal = "";
-  private deckLocal = "";
   private readonly timeouts: ExportTimeouts;
 
   constructor(private readonly opts: ExportOptions) {
@@ -387,18 +386,27 @@ export class DeckExport {
     return this.cancelled;
   }
 
+  /** True when the deadline killed PowerShell (and the cleanup script ran). */
+  get wasKilled(): boolean {
+    return this.killed;
+  }
+
   cancel(): void {
     if (this.cancelled) return;
     this.cancelled = true;
-    // Before the copy starts, run() sees the flag at its next checkpoint and never spawns.
+    this.requestStop();
+  }
+
+  /**
+   * Ask the script to stop at its next checkpoint. Before the out folder exists there is
+   * nothing to write: run() checks `cancelled` right before it spawns.
+   */
+  private requestStop(): void {
     if (!this.outLocal) return;
     try {
       fs.writeFileSync(path.join(this.outLocal, "cancel.flag"), "");
     } catch {
-      /* the grace-period kill still ends it */
-    }
-    if (this.child) {
-      this.graceTimer = setTimeout(() => this.abort?.("cancel"), this.timeouts.cancelGraceMs);
+      /* the overall deadline still ends it */
     }
   }
 
@@ -422,17 +430,18 @@ export class DeckExport {
     // ASCII-only names on the Windows side: the user's path never reaches PowerShell.
     const deckName = `deck-${id}.${ext}`;
     const outName = `out-${id}`;
-    this.deckLocal = path.join(work.local, deckName);
-    this.outLocal = path.join(work.local, outName);
+    const deckLocal = path.join(work.local, deckName);
+    const outLocal = path.join(work.local, outName);
     const deckWin = path.win32.join(work.win, deckName);
     const outWin = path.win32.join(work.win, outName);
 
     const started = Date.now();
     try {
-      await fs.promises.writeFile(this.deckLocal, bytes);
-      await fs.promises.mkdir(this.outLocal, { recursive: true });
+      await fs.promises.writeFile(deckLocal, bytes);
+      await fs.promises.mkdir(outLocal, { recursive: true });
+      this.outLocal = outLocal;
       // No await between this check and the spawn inside spawnAndParse: a cancel
-      // arriving earlier is honoured here, and one arriving later finds the child.
+      // arriving earlier is honoured here, and one arriving later writes the flag.
       this.throwIfCancelled();
       const args = [
         "-NoProfile",
@@ -447,17 +456,34 @@ export class DeckExport {
         outWin,
         "-Width",
         String(this.opts.width),
+        "-ThumbWidth",
+        String(this.opts.thumbWidth ?? THUMB_WIDTH),
       ];
-      const summary = await this.spawnAndParse(host.powershell, args);
+      const summary = await this.spawnAndParse(host.powershell, args, outLocal);
       return { ...summary, ms: Date.now() - started };
     } finally {
       this.outLocal = "";
-      await fs.promises.rm(this.deckLocal, { force: true }).catch(() => undefined);
-      await fs.promises.rm(path.join(work.local, outName), { recursive: true, force: true }).catch(() => undefined);
+      // A killed script never reached its own finally: close the deck and restore
+      // PowerPoint's settings now, while the deck copy and the state file still exist.
+      if (this.killed) await this.cleanup(host.powershell, scriptWin, deckWin, outWin);
+      await fs.promises.rm(deckLocal, { force: true }).catch(() => undefined);
+      await fs.promises.rm(outLocal, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 
-  private spawnAndParse(exe: string, args: string[]): Promise<Omit<ExportSummary, "ms">> {
+  /** Run the script in -Cleanup mode. Bounded; a stuck cleanup is left to the next export's orphan check. */
+  private cleanup(powershell: string, scriptWin: string, deckWin: string, outWin: string): Promise<void> {
+    const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptWin, "-Cleanup", "-In", deckWin, "-Out", outWin];
+    return new Promise((resolve) => {
+      try {
+        execFile(powershell, args, { windowsHide: true, timeout: this.timeouts.cleanupMs }, () => resolve());
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  private spawnAndParse(exe: string, args: string[], outLocal: string): Promise<Omit<ExportSummary, "ms">> {
     return new Promise((resolve, reject) => {
       let settled = false;
       let chain: Promise<void> = Promise.resolve();
@@ -477,16 +503,14 @@ export class DeckExport {
         settled = true;
         clearTimeout(timer);
         clearTimeout(deadline);
-        clearTimeout(this.graceTimer);
         this.child = undefined;
-        this.abort = undefined;
         conclude(code);
       };
 
       const conclude = (code: number | null | undefined) => {
         const tail = stderr.trim() ? ` ${stderr.trim().slice(-300)}` : "";
-        if (this.cancelled) reject(new ExportError("cancelled", "Export cancelled."));
-        else if (callbackError) reject(callbackError);
+        if (callbackError) reject(callbackError);
+        else if (this.cancelled) reject(new ExportError("cancelled", "Export cancelled."));
         else if (abortReason === "timeout") reject(new ExportError("timeout", "PowerPoint took too long to export this deck."));
         else if (failure) reject(failure);
         else if (code !== undefined && code !== 0) reject(new ExportError("exit", `PowerShell exited with code ${code}.${tail}`));
@@ -494,12 +518,12 @@ export class DeckExport {
         else resolve({ count: info.count, width: info.width, height: info.height });
       };
 
-      // Every kill goes through here. If the child does not report "close" soon
-      // after, the run settles anyway and its pipes are dropped, so a stuck
-      // PowerShell can never hold the export queue.
+      // The only kill. If the child does not report "close" soon after, the run settles
+      // anyway and its pipes are dropped, so a stuck PowerShell can never hold the queue.
       const kill = (reason: AbortReason) => {
         if (settled) return;
         abortReason ??= reason;
+        this.killed = true;
         child.kill();
         deadline ??= setTimeout(() => {
           child.stdout?.destroy();
@@ -507,19 +531,26 @@ export class DeckExport {
           settle(conclude, undefined);
         }, this.timeouts.settleMs);
       };
-      this.abort = kill;
 
       const arm = (ms: number) => {
         clearTimeout(timer);
         timer = setTimeout(() => kill("timeout"), ms);
       };
+      // Callbacks run one at a time, in order. Once the run has settled, queued ones are
+      // dropped: their PNGs are about to be deleted.
       const after = (fn: () => void | Promise<void>) => {
-        chain = chain.then(fn).catch((err) => {
-          callbackError ??= err;
-          kill("callback");
-        });
+        if (settled) return;
+        chain = chain
+          .then(() => (settled ? undefined : fn()))
+          .catch((err) => {
+            // A failed callback stops the script through the flag, never by a kill.
+            callbackError ??= err;
+            this.requestStop();
+          });
       };
       arm(this.timeouts.totalMs);
+      // Thumbnail paths by slide index, until the slide's own line arrives.
+      const thumbs = new Map<number, string>();
 
       const parser = createLineParser((ev) => {
         switch (ev.type) {
@@ -530,16 +561,18 @@ export class DeckExport {
             after(() => this.opts.onInfo?.(got));
             break;
           }
-          case "slide":
+          case "thumb":
+            thumbs.set(ev.index, path.join(outLocal, ev.file));
+            break;
+          case "slide": {
+            const pngPath = path.join(outLocal, ev.file);
+            const thumbPath = thumbs.get(ev.index);
+            thumbs.delete(ev.index);
             after(() =>
-              this.opts.onSlide({
-                index: ev.index,
-                hidden: ev.hidden,
-                notes: ev.notes,
-                pngPath: path.join(this.outLocal, ev.file),
-              }),
+              callbackError ? undefined : this.opts.onSlide({ index: ev.index, hidden: ev.hidden, notes: ev.notes, pngPath, thumbPath }),
             );
             break;
+          }
           case "error":
             failure = new ExportError(ev.code, ev.message);
             break;
@@ -589,7 +622,14 @@ async function ensureScript(work: { local: string; win: string }, source: string
   } catch {
     /* not copied yet */
   }
-  if (!current || !current.equals(want)) await fs.promises.writeFile(dest, want);
+  if (!current || !current.equals(want)) {
+    // Through a temp name: another window may be starting the same script right now.
+    const tmp = `${dest}.${randomBytes(4).toString("hex")}.tmp`;
+    await fs.promises.writeFile(tmp, want);
+    await fs.promises.rename(tmp, dest).catch(async () => {
+      await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+    });
+  }
   return path.win32.join(work.win, "export-slides.ps1");
 }
 
@@ -632,7 +672,355 @@ export function openWithWindowsShell(powershell: string, windowsPath: string): P
 }
 
 // ---------------------------------------------------------------------------
+// Slide cache for one extension host session.
+//
+// Layout under the session folder (see sessionCache.ts):
+//   <key>.json   manifest: the export of one deck version, written last
+//   j-<id>/      the PNGs of one export job; the name never changes
+// Each job writes only into its own j-<id> folder. A job becomes the cache entry for
+// its key when its manifest is renamed into place, so URLs already sent to a webview
+// stay valid. A failed or cancelled job removes only its own folder. A re-render
+// writes a new job folder and swaps the manifest; the older folder stays until the
+// session ends, because another panel may still show it.
+// ---------------------------------------------------------------------------
+
+export const MANIFEST_VERSION = 3;
+const KEY_RE = /^[0-9a-f]{40}$/;
+const JOB_DIR_RE = /^j-[0-9a-f]{12}$/;
+const SLIDE_FILE_RE = /^slide\d+\.png$/;
+const THUMB_FILE_RE = /^thumb\d+\.png$/;
+
+export interface ManifestSlide {
+  index: number;
+  file: string;
+  thumb: string;
+  hidden: boolean;
+  notes: string;
+}
+
+export interface Manifest {
+  version: number;
+  dir: string;
+  count: number;
+  width: number;
+  height: number;
+  slides: ManifestSlide[];
+  /** What `SlideCacheOptions.scan` found in the deck (moving media), kept so a cache hit needs no deck read. */
+  media?: unknown;
+}
+
+/** A cached export is valid only if its manifest is complete and every slide and thumbnail PNG it lists exists. */
+export function readManifest(root: string, key: string): Manifest | undefined {
+  if (!KEY_RE.test(key)) return undefined;
+  try {
+    const m = JSON.parse(fs.readFileSync(path.join(root, `${key}.json`), "utf8")) as Manifest;
+    if (m.version !== MANIFEST_VERSION || typeof m.dir !== "string" || !JOB_DIR_RE.test(m.dir)) return undefined;
+    if (!Array.isArray(m.slides) || m.slides.length !== m.count) return undefined;
+    const dir = path.join(root, m.dir);
+    for (const s of m.slides) {
+      if (typeof s.file !== "string" || !SLIDE_FILE_RE.test(s.file) || !fs.existsSync(path.join(dir, s.file))) return undefined;
+      if (typeof s.thumb !== "string" || !THUMB_FILE_RE.test(s.thumb) || !fs.existsSync(path.join(dir, s.thumb))) return undefined;
+    }
+    return m;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Write the manifest last, through a temp file, so a partial export is never a cache hit. */
+async function writeManifest(root: string, key: string, manifest: Manifest): Promise<void> {
+  const target = path.join(root, `${key}.json`);
+  const tmp = `${target}.${randomBytes(4).toString("hex")}.tmp`;
+  await fs.promises.writeFile(tmp, JSON.stringify(manifest));
+  await fs.promises.rename(tmp, target);
+}
+
+export interface DeckInfo {
+  count: number;
+  width: number;
+  height: number;
+}
+
+export interface DeckSlide {
+  index: number;
+  /** Absolute path of the slide PNG in the session cache. */
+  path: string;
+  /** Absolute path of its thumbnail PNG. */
+  thumb: string;
+  hidden: boolean;
+  notes: string;
+}
+
+/** Receives one deck's slides. A listener that joins a running job gets the slides so far first. */
+export interface DeckListener {
+  start(info: DeckInfo): void;
+  slide(slide: DeckSlide): void;
+  done(result: { fromCache: boolean; ms: number }): void;
+  /** What `SlideCacheOptions.scan` found, right after `start`. Not called when there is no scan result. */
+  media?(media: unknown): void;
+  /** `outline` reads the slide text from the deck bytes (shared by every listener), or is undefined if the deck couldn't be read. */
+  fail(err: unknown, outline: (() => Promise<OutlineSlide[]>) | undefined): void;
+}
+
+export interface DeckRequest {
+  key: string;
+  ext: string;
+  /** Skip the cache (Re-render). Joins an export of the same key that is already running. */
+  force: boolean;
+  /** Reads the deck. Called only when an export is needed, never on a cache hit. */
+  read: () => Promise<Uint8Array>;
+}
+
+export interface DeckSubscription {
+  /** Stop listening. When the last listener of a running job leaves, the job is cancelled. */
+  close(): void;
+}
+
+export interface SlideCacheOptions {
+  /** This session's cache folder. */
+  root: string;
+  scriptSource: string;
+  width: number;
+  host: () => Host;
+  timeouts?: Partial<ExportTimeouts>;
+  /** Thumbnail width (default THUMB_WIDTH). */
+  thumbWidth?: number;
+  /**
+   * Runs once on the deck bytes an export reads (moving media). The result is passed to
+   * listeners and stored in the manifest, so a cache hit never reads the deck for it.
+   * Must not throw (a throw counts as no result).
+   */
+  scan?: (bytes: Uint8Array) => unknown;
+}
+
+class CacheJob {
+  readonly listeners = new Set<DeckListener>();
+  info?: DeckInfo;
+  media?: unknown;
+  readonly slides: DeckSlide[] = [];
+  cancelled = false;
+  finished = false;
+  export?: DeckExport;
+  settled: Promise<void> = Promise.resolve();
+
+  cancel(): void {
+    this.cancelled = true;
+    this.export?.cancel();
+  }
+}
+
+export class SlideCache {
+  private readonly jobs = new Map<string, CacheJob>();
+  private readonly running = new Set<CacheJob>();
+  private notInstalled?: ExportError;
+  private closed = false;
+
+  constructor(private readonly opts: SlideCacheOptions) {}
+
+  get root(): string {
+    return this.opts.root;
+  }
+
+  /** Number of jobs not yet settled. */
+  get pending(): number {
+    return this.running.size;
+  }
+
+  open(req: DeckRequest, listener: DeckListener): DeckSubscription {
+    const live = this.jobs.get(req.key);
+    if (live && !live.cancelled && !live.finished) {
+      // A second panel, or a Re-render while the deck is still exporting: share the job.
+      live.listeners.add(listener);
+      if (live.info) {
+        listener.start(live.info);
+        if (live.media !== undefined) listener.media?.(live.media);
+      }
+      for (const s of live.slides) listener.slide(s);
+      return this.subscription(live, listener);
+    }
+    if (!req.force) {
+      const cached = readManifest(this.opts.root, req.key);
+      if (cached) {
+        this.emitCached(cached, listener);
+        return { close: () => undefined };
+      }
+    }
+    if (this.closed) {
+      listener.fail(new ExportError("cancelled", "The extension is shutting down."), undefined);
+      return { close: () => undefined };
+    }
+    const job = new CacheJob();
+    job.listeners.add(listener);
+    this.jobs.set(req.key, job);
+    this.running.add(job);
+    job.settled = this.runJob(job, req)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.jobs.get(req.key) === job) this.jobs.delete(req.key);
+        this.running.delete(job);
+        job.export = undefined; // drops the deck bytes
+      });
+    return this.subscription(job, listener);
+  }
+
+  /**
+   * Cancel every job (through the script's cancel flag, never a kill) and wait up to
+   * `waitMs` for them to settle. Only then is the session folder deleted: a job still
+   * running keeps it, and the next start's sweep removes it. Returns true if deleted.
+   */
+  async shutdown(waitMs: number): Promise<boolean> {
+    this.closed = true;
+    const pending = [...this.running];
+    for (const job of pending) job.cancel();
+    let timer: NodeJS.Timeout | undefined;
+    const allSettled = Promise.all(pending.map((j) => j.settled)).then(() => true);
+    const timedOut = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), waitMs);
+    });
+    const settled = pending.length ? await Promise.race([allSettled, timedOut]) : true;
+    clearTimeout(timer);
+    if (!settled) return false;
+    await fs.promises.rm(this.opts.root, { recursive: true, force: true }).catch(() => undefined);
+    return true;
+  }
+
+  private subscription(job: CacheJob, listener: DeckListener): DeckSubscription {
+    return {
+      close: () => {
+        job.listeners.delete(listener);
+        if (job.listeners.size === 0 && !job.finished) job.cancel();
+      },
+    };
+  }
+
+  private emitCached(m: Manifest, listener: DeckListener): void {
+    const dir = path.join(this.opts.root, m.dir);
+    listener.start({ count: m.count, width: m.width, height: m.height });
+    if (m.media !== undefined) listener.media?.(m.media);
+    for (const s of m.slides) {
+      listener.slide({ index: s.index, path: path.join(dir, s.file), thumb: path.join(dir, s.thumb), hidden: s.hidden, notes: s.notes });
+    }
+    listener.done({ fromCache: true, ms: 0 });
+  }
+
+  private async runJob(job: CacheJob, req: DeckRequest): Promise<void> {
+    const { root } = this.opts;
+    let bytes: Uint8Array | undefined;
+    const fail = (err: unknown) => {
+      job.finished = true;
+      const deck = bytes;
+      let memo: Promise<OutlineSlide[]> | undefined;
+      const outline = deck ? () => (memo ??= extractOutline(deck)) : undefined;
+      for (const l of [...job.listeners]) l.fail(err, outline);
+    };
+
+    try {
+      bytes = await req.read();
+    } catch (err) {
+      if (!job.cancelled) fail(err);
+      return;
+    }
+    if (job.cancelled) return;
+    if (this.notInstalled) return fail(this.notInstalled);
+    if (this.opts.scan) {
+      try {
+        job.media = this.opts.scan(bytes);
+      } catch {
+        job.media = undefined;
+      }
+    }
+
+    const dirName = `j-${randomBytes(6).toString("hex")}`;
+    const dir = path.join(root, dirName);
+    const exp = new DeckExport({
+      bytes,
+      ext: req.ext,
+      width: this.opts.width,
+      thumbWidth: this.opts.thumbWidth,
+      host: this.opts.host(),
+      scriptSource: this.opts.scriptSource,
+      timeouts: this.opts.timeouts,
+      onInfo: async (info) => {
+        if (job.cancelled) return;
+        await fs.promises.mkdir(dir, { recursive: true });
+        job.info = info;
+        for (const l of [...job.listeners]) {
+          l.start(info);
+          if (job.media !== undefined) l.media?.(job.media);
+        }
+      },
+      onSlide: async (s) => {
+        if (job.cancelled) return;
+        if (!s.thumbPath) throw new ExportError("incomplete", `PowerPoint didn't export a thumbnail for slide ${s.index}.`);
+        const dest = path.join(dir, `slide${s.index}.png`);
+        const thumb = path.join(dir, `thumb${s.index}.png`);
+        // Copy, then delete the temp PNGs: copy+unlink also works across filesystems.
+        await fs.promises.copyFile(s.pngPath, dest);
+        await fs.promises.copyFile(s.thumbPath, thumb);
+        await fs.promises.rm(s.pngPath, { force: true }).catch(() => undefined);
+        await fs.promises.rm(s.thumbPath, { force: true }).catch(() => undefined);
+        const slide: DeckSlide = { index: s.index, path: dest, thumb, hidden: s.hidden, notes: s.notes };
+        job.slides.push(slide);
+        for (const l of [...job.listeners]) l.slide(slide);
+      },
+    });
+    job.export = exp;
+    if (job.cancelled) exp.cancel();
+
+    try {
+      const outcome = await runExclusive(async (): Promise<ExportSummary | Manifest> => {
+        // Checked again inside the queue: another job may have finished this key while this one waited.
+        if (!req.force && !job.cancelled) {
+          const cached = readManifest(root, req.key);
+          if (cached) return cached;
+        }
+        const summary = await exp.run();
+        const info = job.info;
+        if (!info || job.slides.length !== summary.count) {
+          throw new ExportError("incomplete", "PowerPoint didn't export every slide.");
+        }
+        // Still inside the queue, so a job waiting for the same key sees this manifest.
+        const slides = [...job.slides].sort((a, b) => a.index - b.index);
+        await writeManifest(root, req.key, {
+          version: MANIFEST_VERSION,
+          dir: dirName,
+          count: summary.count,
+          width: summary.width,
+          height: summary.height,
+          slides: slides.map((s) => ({
+            index: s.index,
+            file: path.basename(s.path),
+            thumb: path.basename(s.thumb),
+            hidden: s.hidden,
+            notes: s.notes,
+          })),
+          media: job.media,
+        });
+        return summary;
+      });
+      if ("dir" in outcome) {
+        job.finished = true;
+        for (const l of [...job.listeners]) this.emitCached(outcome, l);
+        return;
+      }
+      job.finished = true;
+      for (const l of [...job.listeners]) l.done({ fromCache: false, ms: outcome.ms });
+    } catch (err) {
+      if (err instanceof ExportError && err.code === "not-installed") this.notInstalled = err;
+      // Only this job's own folder: nothing else ever points into it.
+      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      if (job.cancelled) return;
+      fail(err);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Outline fallback: slide text from the package, with no PowerPoint.
+//
+// A streaming scan, not a tree: memory stays at the depth of the XML, and every part
+// is capped by size and by token count. The scan is linear in the input (no regex
+// backtracking over unclosed constructs), and the host gets the thread back between parts.
 // ---------------------------------------------------------------------------
 
 export interface OutlineSlide {
@@ -642,16 +1030,10 @@ export interface OutlineSlide {
   notes: string;
 }
 
-interface XNode {
-  name: string; // local name (no prefix)
-  attrs: Record<string, string>; // qualified names as written
-  children: XNode[];
-  text: string;
-}
-
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
 
 function decodeEntities(s: string): string {
+  if (!s.includes("&")) return s;
   return s.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (whole, body: string) => {
     if (body[0] === "#") {
       const cp = body[1] === "x" || body[1] === "X" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
@@ -661,111 +1043,247 @@ function decodeEntities(s: string): string {
   });
 }
 
-const XML_TOKEN =
-  /<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<![^>]*>|<\/([^\s>]+)\s*>|<([^\s/>]+)((?:\s+[^\s=/>]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)/g;
 const XML_ATTR = /([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 
-/** Small forgiving XML reader: enough for OOXML parts, no DTDs, no namespaces resolved. */
-function parseXml(xml: string): XNode {
-  const root: XNode = { name: "", attrs: {}, children: [], text: "" };
-  const stack: XNode[] = [root];
-  for (const m of xml.matchAll(XML_TOKEN)) {
-    const top = stack[stack.length - 1];
-    if (m[1] !== undefined) {
-      top.text += m[1];
-    } else if (m[0].startsWith("<!") || m[0].startsWith("<?")) {
-      continue;
-    } else if (m[2] !== undefined) {
-      if (stack.length > 1) stack.pop();
-    } else if (m[3] !== undefined) {
-      const attrs: Record<string, string> = {};
-      for (const a of (m[4] || "").matchAll(XML_ATTR)) attrs[a[1]] = decodeEntities(a[2] ?? a[3] ?? "");
-      const node: XNode = { name: m[3].split(":").pop() || m[3], attrs, children: [], text: "" };
-      top.children.push(node);
-      if (m[5] !== "/") stack.push(node);
-    } else if (m[6] !== undefined) {
-      top.text += decodeEntities(m[6]);
+export function parseAttrs(raw: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  for (const a of raw.matchAll(XML_ATTR)) attrs[a[1]] = decodeEntities(a[2] ?? a[3] ?? "");
+  return attrs;
+}
+
+const localName = (qname: string): string => {
+  const colon = qname.lastIndexOf(":");
+  return colon >= 0 ? qname.slice(colon + 1) : qname;
+};
+
+/** Maximum tags plus text runs read from one part. A real slide has a few thousand. */
+export const MAX_XML_TOKENS = 200_000;
+
+export interface XmlHandler {
+  open(name: string, rawAttrs: string): void;
+  close(name: string): void;
+  /** `raw` is still entity-encoded unless `cdata`. */
+  text(raw: string, cdata: boolean): void;
+}
+
+export interface XmlScanResult {
+  /** Tags plus text runs read. */
+  tokens: number;
+  /** False when the scan stopped early: token limit or an unterminated construct. */
+  complete: boolean;
+}
+
+/**
+ * Forgiving, linear-time XML scan: no DTDs, no namespaces resolved, local names only.
+ * Stops at the first unterminated construct or after `maxTokens` tokens.
+ */
+export function scanXml(xml: string, h: XmlHandler, maxTokens = MAX_XML_TOKENS): XmlScanResult {
+  const n = xml.length;
+  let i = 0;
+  let tokens = 0;
+  const stop = (complete: boolean): XmlScanResult => ({ tokens, complete });
+  while (i < n) {
+    if (++tokens > maxTokens) return stop(false);
+    const lt = xml.indexOf("<", i);
+    if (lt < 0) {
+      h.text(xml.slice(i), false);
+      return stop(true);
     }
+    if (lt > i) h.text(xml.slice(i, lt), false);
+    if (xml.startsWith("<!--", lt)) {
+      const e = xml.indexOf("-->", lt + 4);
+      if (e < 0) return stop(false);
+      i = e + 3;
+      continue;
+    }
+    if (xml.startsWith("<![CDATA[", lt)) {
+      const e = xml.indexOf("]]>", lt + 9);
+      if (e < 0) return stop(false);
+      h.text(xml.slice(lt + 9, e), true);
+      i = e + 3;
+      continue;
+    }
+    if (xml.startsWith("<?", lt)) {
+      const e = xml.indexOf("?>", lt + 2);
+      if (e < 0) return stop(false);
+      i = e + 2;
+      continue;
+    }
+    if (xml.startsWith("<!", lt)) {
+      const e = xml.indexOf(">", lt + 2);
+      if (e < 0) return stop(false);
+      i = e + 1;
+      continue;
+    }
+    // A tag: the first '>' outside a quoted attribute value ends it.
+    let j = lt + 1;
+    let quote = 0;
+    for (; j < n; j++) {
+      const c = xml.charCodeAt(j);
+      if (quote) {
+        if (c === quote) quote = 0;
+      } else if (c === 34 || c === 39) {
+        quote = c;
+      } else if (c === 62) {
+        break;
+      }
+    }
+    if (j >= n) return stop(false);
+    const body = xml.slice(lt + 1, j);
+    i = j + 1;
+    if (body.charCodeAt(0) === 47) {
+      h.close(localName(body.slice(1).trim()));
+      continue;
+    }
+    const m = /^[^\s/>]+/.exec(body);
+    if (!m) continue;
+    const name = localName(m[0]);
+    const selfClosing = body.endsWith("/");
+    h.open(name, body.slice(m[0].length, selfClosing ? -1 : undefined));
+    if (selfClosing) h.close(name);
   }
-  return root;
-}
-
-function descendants(node: XNode, name: string, out: XNode[] = []): XNode[] {
-  for (const child of node.children) {
-    if (child.name === name) out.push(child);
-    descendants(child, name, out);
-  }
-  return out;
-}
-
-function collectShapes(node: XNode, out: XNode[]): void {
-  for (const child of node.children) {
-    if (child.name === "sp" || child.name === "graphicFrame") out.push(child);
-    else if (child.name === "grpSp") collectShapes(child, out);
-  }
-}
-
-/** Placeholder type of a shape: "title", "body", "sldNum", ...; undefined for plain shapes. */
-function placeholderType(shape: XNode): string | undefined {
-  const ph = descendants(shape, "ph")[0];
-  if (!ph) return undefined;
-  return ph.attrs.type ?? "obj";
+  return stop(true);
 }
 
 /** Text of one a:p: runs and fields in order, a:br as a line break, slide-number fields dropped. */
-function paragraphText(p: XNode): string {
-  let out = "";
-  for (const child of p.children) {
-    if (child.name === "r") {
-      for (const t of child.children) if (t.name === "t") out += t.text;
-    } else if (child.name === "fld") {
-      if (/^slidenum/i.test(child.attrs.type || "")) continue;
-      for (const t of child.children) if (t.name === "t") out += t.text;
-    } else if (child.name === "br") {
-      out += "\n";
-    }
-  }
-  return out
+function tidyParagraph(raw: string): string {
+  return raw
     .split("\n")
     .map((line) => line.trim())
     .join("\n")
     .trim();
 }
 
+interface ShapeText {
+  /** Placeholder type: "title", "body", "sldNum", ...; "obj" for a typeless placeholder; undefined for plain shapes. */
+  type?: string;
+  paragraphs: string[];
+}
+
+/**
+ * The text shapes of a slide or notes part, in shape-tree order: each p:sp and
+ * p:graphicFrame directly in p:spTree or inside p:grpSp groups.
+ */
+function readShapes(xml: string): ShapeText[] {
+  const shapes: ShapeText[] = [];
+  const stack: string[] = [];
+  let treeDepth = -1;
+  let shape: ShapeText | undefined;
+  let shapeDepth = -1;
+  let paraSlots: (string | undefined)[] = [];
+  const paraStack: { depth: number; slot: number; text: string }[] = [];
+  const skipField = new Set<number>(); // depths of slide-number a:fld elements
+
+  const inGroupsOnly = (from: number, to: number): boolean => {
+    for (let k = from; k < to; k++) if (stack[k] !== "grpSp") return false;
+    return true;
+  };
+
+  scanXml(xml, {
+    open(name, rawAttrs) {
+      const depth = stack.length;
+      stack.push(name);
+      if (treeDepth < 0) {
+        if (name === "spTree") treeDepth = depth;
+        return;
+      }
+      if (!shape) {
+        if ((name === "sp" || name === "graphicFrame") && inGroupsOnly(treeDepth + 1, depth)) {
+          shape = { paragraphs: [] };
+          shapeDepth = depth;
+          paraSlots = [];
+        }
+        return;
+      }
+      switch (name) {
+        case "ph":
+          if (shape.type === undefined) shape.type = parseAttrs(rawAttrs).type ?? "obj";
+          break;
+        case "p":
+          paraStack.push({ depth, slot: paraSlots.length, text: "" });
+          paraSlots.push(undefined);
+          break;
+        case "br": {
+          const top = paraStack[paraStack.length - 1];
+          if (top && top.depth === depth - 1) top.text += "\n";
+          break;
+        }
+        case "fld":
+          if (/^slidenum/i.test(parseAttrs(rawAttrs).type || "")) skipField.add(depth);
+          break;
+      }
+    },
+    close() {
+      const depth = stack.length - 1;
+      if (depth < 0) return;
+      stack.pop();
+      skipField.delete(depth);
+      if (shape) {
+        const top = paraStack[paraStack.length - 1];
+        if (top && top.depth === depth) {
+          paraStack.pop();
+          paraSlots[top.slot] = tidyParagraph(top.text);
+        }
+        if (depth === shapeDepth) {
+          shape.paragraphs = paraSlots.filter((p): p is string => !!p);
+          shapes.push(shape);
+          shape = undefined;
+          shapeDepth = -1;
+          paraStack.length = 0;
+        }
+      }
+      if (depth === treeDepth) treeDepth = -1;
+    },
+    text(raw, cdata) {
+      if (!shape) return;
+      const d = stack.length - 1;
+      if (d < 2 || stack[d] !== "t") return;
+      const parent = stack[d - 1];
+      if (parent !== "r" && parent !== "fld") return;
+      if (parent === "fld" && skipField.has(d - 1)) return;
+      const top = paraStack[paraStack.length - 1];
+      if (!top || top.depth !== d - 2) return;
+      top.text += cdata ? raw : decodeEntities(raw);
+    },
+  });
+  return shapes;
+}
+
 const SKIPPED_PLACEHOLDERS = new Set(["sldNum", "dt", "ftr"]);
 
 function readSlide(xml: string): { title: string; paragraphs: string[] } {
-  const root = parseXml(xml);
-  const spTree = descendants(root, "spTree")[0] ?? root;
-  const shapes: XNode[] = [];
-  collectShapes(spTree, shapes);
   let title = "";
   let titleFound = false;
   const paragraphs: string[] = [];
-  for (const shape of shapes) {
-    const type = placeholderType(shape);
-    if (type && SKIPPED_PLACEHOLDERS.has(type)) continue;
-    const texts = descendants(shape, "p").map(paragraphText).filter(Boolean);
-    if (!titleFound && (type === "title" || type === "ctrTitle")) {
-      title = texts.join(" ");
+  for (const shape of readShapes(xml)) {
+    if (shape.type && SKIPPED_PLACEHOLDERS.has(shape.type)) continue;
+    if (!titleFound && (shape.type === "title" || shape.type === "ctrTitle")) {
+      title = shape.paragraphs.join(" ");
       titleFound = true;
       continue;
     }
-    paragraphs.push(...texts);
+    paragraphs.push(...shape.paragraphs);
   }
   return { title, paragraphs };
 }
 
 function readNotes(xml: string): string {
-  const root = parseXml(xml);
-  const spTree = descendants(root, "spTree")[0] ?? root;
-  const shapes: XNode[] = [];
-  collectShapes(spTree, shapes);
   const parts: string[] = [];
-  for (const shape of shapes) {
-    if (placeholderType(shape) === "body") parts.push(...descendants(shape, "p").map(paragraphText).filter(Boolean));
-  }
+  for (const shape of readShapes(xml)) if (shape.type === "body") parts.push(...shape.paragraphs);
   return parts.join("\n");
+}
+
+/** Attributes of every element with the given local name. */
+export function elementsNamed(xml: string, wanted: string): Record<string, string>[] {
+  const out: Record<string, string>[] = [];
+  scanXml(xml, {
+    open(name, rawAttrs) {
+      if (name === wanted) out.push(parseAttrs(rawAttrs));
+    },
+    close() {},
+    text() {},
+  });
+  return out;
 }
 
 interface Relationship {
@@ -775,15 +1293,11 @@ interface Relationship {
 }
 
 function readRels(xml: string): Relationship[] {
-  return descendants(parseXml(xml), "Relationship").map((r) => ({
-    id: r.attrs.Id ?? "",
-    type: r.attrs.Type ?? "",
-    target: r.attrs.Target ?? "",
-  }));
+  return elementsNamed(xml, "Relationship").map((r) => ({ id: r.Id ?? "", type: r.Type ?? "", target: r.Target ?? "" }));
 }
 
 /** Resolve a relationship target (relative or "/absolute") against the folder of its source part. */
-function resolvePart(baseDir: string, target: string): string {
+export function resolvePart(baseDir: string, target: string): string {
   const raw = target.startsWith("/") ? target.slice(1) : `${baseDir}${target}`;
   const out: string[] = [];
   for (const seg of raw.split("/")) {
@@ -794,8 +1308,10 @@ function resolvePart(baseDir: string, target: string): string {
   return out.join("/");
 }
 
-const MAX_PART_BYTES = 16 * 1024 * 1024;
-const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+/** Per XML part; slide XML is rarely above a few hundred KiB. */
+export const MAX_PART_BYTES = 2 * 1024 * 1024;
+/** All XML parts together. */
+export const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
 
 const keepPart = (name: string): boolean =>
   name === "ppt/presentation.xml" ||
@@ -803,13 +1319,16 @@ const keepPart = (name: string): boolean =>
   name.startsWith("ppt/slides/") ||
   name.startsWith("ppt/notesSlides/");
 
+const yieldToHost = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
 /**
  * Slide text in presentation order, with notes. Reads only the XML parts it
- * needs: media and layouts are never inflated.
+ * needs: media and layouts are never inflated. Yields between slides, so a big
+ * deck never holds the extension host for long.
  */
-export function extractOutline(bytes: Uint8Array): OutlineSlide[] {
+export async function extractOutline(bytes: Uint8Array): Promise<OutlineSlide[]> {
   const bad = checkPackage(bytes);
-  if (bad) throw new Error(bad.message);
+  if (bad && bad.code !== "write-protected") throw new Error(bad.message);
   // fflate allocates each part from the size the archive header declares, so the
   // declared sizes are capped, per part and in total, before anything is inflated.
   let declaredTotal = 0;
@@ -826,31 +1345,37 @@ export function extractOutline(bytes: Uint8Array): OutlineSlide[] {
   } catch {
     throw new Error("This file isn't a readable PowerPoint package.");
   }
-  const presBytes = files["ppt/presentation.xml"];
-  if (!presBytes) throw new Error("This file is not a PowerPoint presentation.");
-  const presRelsBytes = files["ppt/_rels/presentation.xml.rels"];
-  const presRels = new Map(presRelsBytes ? readRels(strFromU8(presRelsBytes)).map((r) => [r.id, r]) : []);
-  const pres = parseXml(strFromU8(presBytes));
+  const take = (name: string): string | undefined => {
+    const part = files[name];
+    if (!part) return undefined;
+    delete files[name]; // each part is read once; let it go as soon as it is decoded
+    return strFromU8(part);
+  };
+  const presXml = take("ppt/presentation.xml");
+  if (presXml === undefined) throw new Error("This file is not a PowerPoint presentation.");
+  const presRelsXml = take("ppt/_rels/presentation.xml.rels");
+  const presRels = new Map(presRelsXml ? readRels(presRelsXml).map((r) => [r.id, r]) : []);
+  const sldIds = elementsNamed(presXml, "sldId");
 
   const slides: OutlineSlide[] = [];
-  for (const sldId of descendants(pres, "sldId")) {
+  for (const sldId of sldIds) {
     // The relationship id is the attribute ending in ":id" (r:id); the bare "id" is the slide number.
-    const ridKey = Object.keys(sldId.attrs).find((k) => k.endsWith(":id"));
-    const rel = ridKey ? presRels.get(sldId.attrs[ridKey]) : undefined;
+    const ridKey = Object.keys(sldId).find((k) => k.endsWith(":id"));
+    const rel = ridKey ? presRels.get(sldId[ridKey]) : undefined;
     if (!rel) continue;
+    await yieldToHost();
     const slidePath = resolvePart("ppt/", rel.target);
     // A part skipped by the size cap keeps its place, so later slide numbers still match the deck.
-    const slideBytes = files[slidePath];
-    const { title, paragraphs } = slideBytes ? readSlide(strFromU8(slideBytes)) : { title: "", paragraphs: [] };
+    const slideXml = take(slidePath);
+    const { title, paragraphs } = slideXml !== undefined ? readSlide(slideXml) : { title: "", paragraphs: [] };
 
     const dir = slidePath.slice(0, slidePath.lastIndexOf("/") + 1);
-    const relsBytes = files[`${dir}_rels/${slidePath.slice(dir.length)}.rels`];
+    const relsXml = take(`${dir}_rels/${slidePath.slice(dir.length)}.rels`);
     let notes = "";
-    if (relsBytes && slideBytes) {
-      const notesRel = readRels(strFromU8(relsBytes)).find((r) => /\/notesSlide$/.test(r.type));
-      const notesPath = notesRel ? resolvePart(dir, notesRel.target) : undefined;
-      const notesBytes = notesPath ? files[notesPath] : undefined;
-      if (notesBytes) notes = readNotes(strFromU8(notesBytes));
+    if (relsXml !== undefined && slideXml !== undefined) {
+      const notesRel = readRels(relsXml).find((r) => /\/notesSlide$/.test(r.type));
+      const notesXml = notesRel ? take(resolvePart(dir, notesRel.target)) : undefined;
+      if (notesXml !== undefined) notes = readNotes(notesXml);
     }
     slides.push({ index: slides.length + 1, title, paragraphs, notes });
   }

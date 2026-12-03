@@ -4,9 +4,11 @@
 import * as vscode from "vscode";
 import * as path from "path";
 import { createHash } from "crypto";
-import { Archive, openArchive, safeSegments } from "./archive";
+import { Archive, openArchive, planExtract, retryingOpener, safeSegments, textPreview } from "./archive";
 import { extensionOf, isObject, nonce } from "../util";
 import type * as DocxEdit from "../docx/edit";
+import { PptxPreview, pptxResourceRoots, shutdownPptx, sweepPptx } from "./pptx";
+import { isProcessAlive, sessionDir, sweepSessions } from "./sessionCache";
 
 const KIND_BY_EXT: Record<string, string> = {
   docx: "docx",
@@ -54,23 +56,10 @@ const IMAGE_MIME: Record<string, string> = {
   avif: "image/avif",
 };
 
-/** Decode the start of an entry as UTF-8 text, or undefined if it looks binary. */
-function asText(bytes: Uint8Array): string | undefined {
-  if (bytes.subarray(0, 8000).includes(0)) return undefined;
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, MAX_TEXT_PREVIEW));
-  } catch {
-    // The cut may have split a multi-byte character; retry a little shorter.
-    if (bytes.length > MAX_TEXT_PREVIEW) {
-      try {
-        return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, MAX_TEXT_PREVIEW - 4));
-      } catch {
-        return undefined;
-      }
-    }
-    return undefined;
-  }
-}
+const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+const showArchiveError = (err: unknown) => {
+  void vscode.window.showErrorMessage(errorText(err));
+};
 
 type Post = (msg: unknown) => Thenable<boolean>;
 
@@ -88,25 +77,38 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     const ext = extensionOf(uri.path);
     const kind = KIND_BY_EXT[ext];
     const media = vscode.Uri.joinPath(this.context.extensionUri, "dist", "webview");
-    panel.webview.options = { enableScripts: true, localResourceRoots: [media] };
+    const slideRoots = kind === "pptx" ? pptxResourceRoots(this.context) : [];
+    panel.webview.options = { enableScripts: true, localResourceRoots: [media, ...slideRoots] };
     panel.webview.html = this.html(panel.webview, media, kind);
 
     const name = uri.path.split("/").pop() || "";
-    let archive: Promise<Archive> | undefined;
-    const getArchive = () =>
-      (archive ??= openArchive(ext, uri.scheme === "file" ? uri.fsPath : undefined, () => this.readFile(uri)));
+    // Opened once, reopened after a failure or a change on disk. Each listing gets a
+    // number, so a slow listing of an older version is never posted after a newer one.
+    const archive = retryingOpener(() =>
+      openArchive(ext, uri.scheme === "file" ? uri.fsPath : undefined, () => this.readFile(uri)),
+    );
+    const getArchive = () => archive.get();
+    let archiveListing = 0;
     const post: Post = (msg) => panel.webview.postMessage(msg);
     const postError = (err: unknown) => post({ type: "error", message: err instanceof Error ? err.message : String(err) });
+    // PowerPoint decks: slides arrive as PNG URLs, so the deck bytes never reach the webview.
+    const pptx = kind === "pptx" ? new PptxPreview(this.context, panel, uri, (u) => this.readFile(u)) : undefined;
 
     const load = async () => {
       try {
+        if (pptx) {
+          await pptx.load();
+          return;
+        }
         if (kind === "archive") {
+          const listing = ++archiveListing;
           const a = await getArchive();
-          await post({ type: "archive", name, format: a.format, entries: await a.list() });
+          const entries = await a.list();
+          if (listing !== archiveListing) return;
+          await post({ type: "archive", name, format: a.format, entries });
           return;
         }
         const msg: Record<string, unknown> = { type: "load", name, ext, kind, bytes: await this.readFile(uri) };
-        if (kind === "heic") msg.wasm = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(media, "libheif.wasm"));
         await post(msg);
       } catch (err) {
         await postError(err);
@@ -120,31 +122,36 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
       read: () => this.readFile(uri),
       write: async (bytes) => vscode.workspace.fs.writeFile(uri, bytes),
     });
-    // The most recent save, kept in memory so that it can be undone. Only that save can be undone.
-    let lastSave: DocxEdit.SavedVersion | undefined;
+    // One session per open document: listing, saving and undo run one at a time,
+    // and it remembers the latest save, the only one that can be undone.
+    let docxSession: DocxEdit.EditSession | undefined;
+    const editSession = () => (docxSession ??= new (docxEditor().EditSession)(documentFile()));
 
-    const sendParagraphs = async () => {
+    /** Sends the paragraphs to the edit panel. Returns the listing error, if there was one. */
+    const sendParagraphs = async (): Promise<string | undefined> => {
       try {
-        const bytes = await this.readFile(uri);
-        const edit = docxEditor();
-        await post({ type: "docxParas", paras: await edit.listParas(bytes), digest: edit.documentDigest(bytes) });
+        const { paras, warning, digest } = await editSession().list();
+        await post({ type: "docxParas", paras, digest, ...(warning ? { warning } : {}) });
+        return undefined;
       } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
         // The reason shows in the edit panel; the document preview is left as it is.
-        await post({ type: "docxParas", paras: [], digest: "", error: err instanceof Error ? err.message : String(err) });
+        await post({ type: "docxParas", paras: [], digest: "", error: message });
+        return message;
       }
     };
 
     const restoreSave = async (version: DocxEdit.SavedVersion) => {
-      if (lastSave !== version) {
-        void vscode.window.showInformationMessage("Only the most recent save can be undone.");
-        return;
-      }
       try {
-        if ((await docxEditor().restoreVersion(documentFile(), version)) === "changed") {
-          void vscode.window.showWarningMessage(`${name} changed after it was saved, so the save was not undone.`);
+        const result = await editSession().restore(version);
+        if (result === "superseded") {
+          void vscode.window.showInformationMessage("Only the most recent save can be undone.");
           return;
         }
-        lastSave = undefined;
+        if (result === "changed") {
+          void vscode.window.showWarningMessage(`${name} has changed on disk since then, so it was not overwritten.`);
+          return;
+        }
         await load();
       } catch (err) {
         void vscode.window
@@ -157,22 +164,26 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
 
     const saveParagraphs = async (edits: Record<string, unknown>, digest: unknown) => {
       try {
-        const result = await docxEditor().saveParagraphEdits(documentFile(), edits, digest);
+        const result = await editSession().save(edits, digest);
         switch (result.status) {
           case "unchanged":
             await post({ type: "docxSaved", ok: true });
             return;
-          case "stale":
-            await sendParagraphs();
+          case "stale": {
+            const listError = await sendParagraphs();
+            const stale = "The file changed on disk after its text was listed, so nothing was saved.";
             await post({
               type: "docxSaved",
               ok: false,
-              message: "The file changed on disk after its text was listed, so nothing was saved. The list has been reloaded.",
+              message:
+                listError === undefined
+                  ? `${stale} The list has been reloaded, and your typed text is kept where its paragraph could be found again.`
+                  : `${stale} It could not be listed again: ${listError}`,
             });
             return;
+          }
           case "saved": {
             const { version } = result;
-            lastSave = version;
             await post({ type: "docxSaved", ok: true });
             // Not awaited: the save is complete, and the offer to undo stays up while the user keeps working.
             void vscode.window.showInformationMessage(`Saved ${name}.`, "Undo save").then((choice) => {
@@ -184,7 +195,6 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
             const { version } = result;
             if (version) {
               // The write failed part way and the previous bytes could not be put back: offer to restore them.
-              lastSave = version;
               void vscode.window
                 .showErrorMessage(`Saving ${name} failed partway: ${result.message}`, "Restore previous version")
                 .then((choice) => {
@@ -203,6 +213,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     const messageSub = panel.webview.onDidReceiveMessage(async (msg) => {
       if (!isObject(msg) || typeof msg.type !== "string") return;
       try {
+        if (pptx && (await pptx.onMessage(msg))) return;
         switch (msg.type) {
           case "ready":
             await load();
@@ -214,15 +225,27 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
             if (kind === "docx" && isObject(msg.edits)) await saveParagraphs(msg.edits, msg.digest);
             break;
           case "entry":
-            if (kind === "archive" && typeof msg.path === "string") await this.previewEntry(await getArchive(), msg.path, post);
+            // The reply echoes `seq`, so the webview can drop replies to older requests.
+            if (kind === "archive" && typeof msg.path === "string") {
+              const entryPath = msg.path;
+              const reply: Post = (m) => post({ ...(m as object), seq: msg.seq });
+              try {
+                await this.previewEntry(await getArchive(), entryPath, reply);
+              } catch (err) {
+                await reply({ type: "entry", path: entryPath, view: "error", message: errorText(err) });
+              }
+            }
             break;
+          // Open and Extract report failures as notifications; the archive view stays up.
           case "openEntry":
-            if (kind === "archive" && typeof msg.path === "string") await this.openEntry(uri, await getArchive(), msg.path);
+            if (kind === "archive" && typeof msg.path === "string") {
+              await this.openEntry(uri, await getArchive(), msg.path).catch(showArchiveError);
+            }
             break;
           case "extract":
             if (kind === "archive") {
               const paths = Array.isArray(msg.paths) ? msg.paths.filter((p: unknown) => typeof p === "string") : undefined;
-              await this.extract(uri, await getArchive(), paths);
+              await this.extract(uri, await getArchive(), paths).catch(showArchiveError);
             }
             break;
           case "openExternal":
@@ -244,7 +267,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     const reload = () => {
       clearTimeout(timer);
       timer = setTimeout(() => {
-        archive = undefined;
+        archive.reset();
         load();
       }, 300);
     };
@@ -252,6 +275,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     watcher.onDidCreate(reload);
     panel.onDidDispose(() => {
       clearTimeout(timer);
+      pptx?.dispose();
       messageSub.dispose();
       watcher.dispose();
     });
@@ -268,7 +292,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
   }
 
   private async findEntry(archive: Archive, entryPath: string) {
-    const entry = (await archive.list()).find((e) => e.path === entryPath);
+    const entry = await archive.entry(entryPath);
     if (!entry) throw new Error(`${entryPath} is not in the archive.`);
     return entry;
   }
@@ -289,7 +313,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
       await post({ type: "entry", path: entryPath, view: "image", mime, bytes, size: bytes.length });
       return;
     }
-    const text = asText(bytes);
+    const text = textPreview(bytes, MAX_TEXT_PREVIEW);
     if (text !== undefined) {
       await post({
         type: "entry",
@@ -304,8 +328,13 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     await post({ type: "entry", path: entryPath, view: "binary", size: bytes.length });
   }
 
+  /** This extension host's archive cache folder: another window's folder is never touched. */
   private cacheRoot(): vscode.Uri {
-    return vscode.Uri.joinPath(this.context.globalStorageUri, "archive-cache");
+    return vscode.Uri.file(sessionDir(PreviewProvider.archiveCacheParent(this.context), process.pid));
+  }
+
+  private static archiveCacheParent(context: vscode.ExtensionContext): string {
+    return path.join(context.globalStorageUri.fsPath, "archive-cache");
   }
 
   /** Write one entry to a cache folder and open it in a normal editor tab. */
@@ -321,12 +350,9 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
 
   private async extract(archiveUri: vscode.Uri, archive: Archive, paths?: string[]): Promise<void> {
     const all = await archive.list();
-    let chosen = all;
-    if (paths && paths.length) {
-      chosen = all.filter((e) => paths.some((p) => e.path === p || e.path.startsWith(p.endsWith("/") ? p : p + "/")));
-    }
-    const files = chosen.filter((e) => !e.dir && !e.special);
-    if (files.length === 0) {
+    const selection = planExtract(all, paths, false);
+    const chosenCount = selection.jobs.length + selection.unsafe;
+    if (chosenCount === 0) {
       vscode.window.showInformationMessage("Nothing to extract.");
       return;
     }
@@ -336,31 +362,28 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
       canSelectFolders: true,
       canSelectMany: false,
       defaultUri: archiveUri.with({ path: archiveUri.path.slice(0, slash) || "/" }),
-      openLabel: `Extract ${files.length} file${files.length === 1 ? "" : "s"} here`,
+      openLabel: `Extract ${chosenCount} file${chosenCount === 1 ? "" : "s"} here`,
     });
     if (!picked || !picked[0]) return;
     const dest = picked[0];
 
-    const jobs: { entry: (typeof files)[number]; target: vscode.Uri }[] = [];
-    let unsafe = 0;
-    for (const entry of files) {
-      const segments = safeSegments(entry.path);
-      if (!segments) {
-        unsafe++;
-        continue;
-      }
-      jobs.push({ entry, target: vscode.Uri.joinPath(dest, ...segments) });
-    }
+    // Windows and macOS file systems fold case, and so do Windows drives under WSL (/mnt/c).
+    const foldsCase =
+      process.platform === "win32" || process.platform === "darwin" || /^\/mnt\/[a-z]\//i.test(dest.path);
+    const plan = planExtract(all, paths, foldsCase);
+    const { unsafe, duplicates } = plan;
+    let jobs = plan.jobs.map((job) => ({ entry: job.entry, target: vscode.Uri.joinPath(dest, ...job.segments) }));
 
-    let existing = 0;
+    const exists = new Set<(typeof jobs)[number]>();
     for (const job of jobs) {
       try {
         await vscode.workspace.fs.stat(job.target);
-        existing++;
+        exists.add(job);
       } catch {
         /* does not exist */
       }
     }
+    const existing = exists.size;
     let overwrite = true;
     if (existing > 0) {
       const choice = await vscode.window.showWarningMessage(
@@ -372,30 +395,29 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
       if (!choice) return;
       overwrite = choice === "Overwrite";
     }
+    if (!overwrite) jobs = jobs.filter((job) => !exists.has(job));
 
+    // One batched read for all files: reading entries one by one rescans the zip each time.
+    const byPath = new Map(jobs.map((job) => [job.entry.path, job]));
     let written = 0;
     await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: "Extracting", cancellable: true },
       async (progress, token) => {
-        for (const job of jobs) {
-          if (token.isCancellationRequested) break;
-          if (!overwrite) {
-            try {
-              await vscode.workspace.fs.stat(job.target);
-              continue;
-            } catch {
-              /* does not exist: write it */
-            }
-          }
-          progress.report({ message: job.entry.path, increment: 100 / jobs.length });
-          await vscode.workspace.fs.writeFile(job.target, await archive.read(job.entry.path));
+        await archive.readMany(byPath.keys(), async (entryPath, data) => {
+          if (token.isCancellationRequested) return false;
+          const job = byPath.get(entryPath)!;
+          progress.report({ message: entryPath, increment: 100 / jobs.length });
+          await vscode.workspace.fs.writeFile(job.target, data);
           written++;
-        }
+        });
       },
     );
-    const skipped = unsafe
+    let skipped = unsafe
       ? ` Skipped ${unsafe} entr${unsafe === 1 ? "y" : "ies"} whose path pointed outside the folder.`
       : "";
+    if (duplicates) {
+      skipped += ` Skipped ${duplicates} entr${duplicates === 1 ? "y" : "ies"} whose name matched another one's on this file system.`;
+    }
     vscode.window.showInformationMessage(`Extracted ${written} file${written === 1 ? "" : "s"}.${skipped}`);
   }
 
@@ -411,10 +433,15 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
       `font-src ${webview.cspSource} blob: data:`,
       `script-src 'nonce-${n}'${kind === "heic" ? " 'wasm-unsafe-eval'" : ""}`,
       kind === "epub" ? "frame-src blob:" : "",
+      // The HEIF decoder fetches libheif.wasm itself (the host no longer posts 1.4 MB on every load).
+      kind === "heic" ? `connect-src ${webview.cspSource}` : "",
     ]
       .filter(Boolean)
       .join("; ");
-    const extraScripts = kind === "heic" ? `<script nonce="${n}" src="${uri("libheif.js")}"></script>` : "";
+    const extraScripts =
+      kind === "heic"
+        ? `<script nonce="${n}" src="${uri("libheif.js")}" data-wasm="${uri("libheif.wasm")}"></script>`
+        : "";
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -432,15 +459,28 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
 </html>`;
   }
 
-  /** The archive cache only lives for one session. */
-  static async clearCache(context: vscode.ExtensionContext): Promise<void> {
-    try {
-      await vscode.workspace.fs.delete(vscode.Uri.joinPath(context.globalStorageUri, "archive-cache"), {
-        recursive: true,
-        useTrash: false,
-      });
-    } catch {
-      /* nothing cached */
-    }
+  /**
+   * Caches live for one session. At startup, remove the session folders of extension
+   * hosts that are gone (VS Code was killed, so their deactivate never ran). Folders of
+   * other live windows are kept.
+   */
+  static async sweep(context: vscode.ExtensionContext): Promise<void> {
+    await Promise.all([
+      sweepPptx(context).catch(() => undefined),
+      sweepSessions(PreviewProvider.archiveCacheParent(context), isProcessAlive, { legacy: /^[0-9a-f]{12}$/ }).catch(
+        () => undefined,
+      ),
+    ]);
+  }
+
+  /** Deactivate: stop slide exports cooperatively, then delete this session's caches. */
+  async shutdown(): Promise<void> {
+    const archiveDir = sessionDir(PreviewProvider.archiveCacheParent(this.context), process.pid);
+    await Promise.all([
+      shutdownPptx(this.context).catch(() => undefined),
+      Promise.resolve(
+        vscode.workspace.fs.delete(vscode.Uri.file(archiveDir), { recursive: true, useTrash: false }),
+      ).catch(() => undefined),
+    ]);
   }
 }

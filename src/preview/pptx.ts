@@ -5,95 +5,105 @@ import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
 import {
-  DeckExport,
-  ExportError,
+  DeckListener,
+  DeckSubscription,
   OutlineSlide,
+  SlideCache,
   currentHost,
   describeExportError,
-  evictCache,
   exportCacheKey,
   extractOutline,
+  isProcessAlive,
   openWithWindowsShell,
-  runExclusive,
+  sessionDir,
+  sweepSessions,
   wslToWindowsPath,
 } from "./powerpoint";
 import { isObject } from "../util";
+import {
+  SlideMediaItem,
+  asSlideMedia,
+  mediaKinds,
+  readZipEntryChecked,
+  readZipEntryFromFile,
+  resolveSlideMedia,
+  scanSlideMedia,
+} from "./slideMedia";
 
 const CACHE_DIR = "pptx-cache";
 const EXPORT_WIDTH = 1920;
-const MANIFEST_VERSION = 1;
-const EVICT_DELAY_MS = 5_000;
+/** How long deactivate waits for running exports to stop at their next slide. */
+const SHUTDOWN_WAIT_MS = 3_000;
+/** Cache folders written before caches were per session. */
+const LEGACY_ENTRY = /^[0-9a-f]{40}$/;
 
-interface ManifestSlide {
-  index: number;
-  file: string;
-  hidden: boolean;
-  notes: string;
+function cacheParent(context: vscode.ExtensionContext): string {
+  return path.join(context.globalStorageUri.fsPath, CACHE_DIR);
 }
 
-interface Manifest {
-  version: number;
-  name: string;
-  count: number;
-  width: number;
-  height: number;
-  slides: ManifestSlide[];
+/** This extension host's slide cache folder. Deleted on shutdown; swept at the next start if the host died. */
+export function pptxSessionDir(context: vscode.ExtensionContext): string {
+  return sessionDir(cacheParent(context), process.pid);
 }
 
 /** Webview resource roots for the cached slide images. Added to localResourceRoots by the provider. */
 export function pptxResourceRoots(context: vscode.ExtensionContext): vscode.Uri[] {
-  return [vscode.Uri.joinPath(context.globalStorageUri, CACHE_DIR)];
-}
-
-function cacheRoot(context: vscode.ExtensionContext): string {
-  return path.join(context.globalStorageUri.fsPath, CACHE_DIR);
+  return [vscode.Uri.file(pptxSessionDir(context))];
 }
 
 function scriptPath(context: vscode.ExtensionContext): string {
   return path.join(context.extensionUri.fsPath, "dist", "export-slides.ps1");
 }
 
+/** One cache per session folder (in practice one per extension host). */
+const slideCaches = new Map<string, SlideCache>();
+function cacheFor(context: vscode.ExtensionContext): SlideCache {
+  const root = pptxSessionDir(context);
+  let cache = slideCaches.get(root);
+  if (!cache) {
+    cache = new SlideCache({ root, scriptSource: scriptPath(context), width: EXPORT_WIDTH, host: currentHost, scan: scanSlideMedia });
+    slideCaches.set(root, cache);
+  }
+  return cache;
+}
+
+/**
+ * Stop exports (cooperatively) and delete this session's slide images. If an export
+ * does not stop in time, its folder is left for the next start's sweep.
+ */
+export async function shutdownPptx(context: vscode.ExtensionContext, waitMs = SHUTDOWN_WAIT_MS): Promise<void> {
+  const root = pptxSessionDir(context);
+  const cache = slideCaches.get(root);
+  slideCaches.delete(root);
+  if (cache) {
+    await cache.shutdown(waitMs);
+    return;
+  }
+  await fs.promises.rm(root, { recursive: true, force: true }).catch(() => undefined);
+}
+
+/** Remove the cache folders of extension hosts that are gone (VS Code was killed). */
+export function sweepPptx(context: vscode.ExtensionContext): Promise<string[]> {
+  return sweepSessions(cacheParent(context), isProcessAlive, { legacy: LEGACY_ENTRY });
+}
+
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** A cached export is valid only if its manifest is complete and every PNG it lists exists. */
-function readManifest(dir: string): Manifest | undefined {
-  try {
-    const m = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8")) as Manifest;
-    if (m.version !== MANIFEST_VERSION || !Array.isArray(m.slides) || m.slides.length !== m.count) return undefined;
-    for (const s of m.slides) {
-      if (!fs.existsSync(path.join(dir, s.file))) return undefined;
-    }
-    return m;
-  } catch {
-    return undefined;
-  }
-}
-
-/** Write the manifest last, through a temp file, so a partial export is never a cache hit. */
-async function writeManifest(dir: string, manifest: Manifest): Promise<void> {
-  const target = path.join(dir, "manifest.json");
-  const tmp = `${target}.tmp`;
-  await fs.promises.writeFile(tmp, JSON.stringify(manifest));
-  await fs.promises.rename(tmp, target);
-}
-
-let evictTimer: NodeJS.Timeout | undefined;
-/** Eviction runs a few seconds after an export, never on activation. */
-function scheduleEviction(root: string): void {
-  if (evictTimer) return;
-  evictTimer = setTimeout(() => {
-    evictTimer = undefined;
-    void evictCache(root).catch(() => undefined);
-  }, EVICT_DELAY_MS);
-  evictTimer.unref?.();
-}
-
 export class PptxPreview {
-  private generation = 0;
   private disposed = false;
-  private current?: DeckExport;
+  private loadSeq = 0;
+  /** Identity of the current subscription; events from an older one are dropped. */
+  private token = {};
+  private sub?: DeckSubscription;
+  private key?: string;
+  /** Everything posted for the current deck, replayed when the webview is rebuilt. */
+  private log: unknown[] = [];
+  /** Moving media of the current deck version, by slide (from the scan). */
+  private media?: SlideMediaItem[][];
+  /** Number of the latest wantMedia: only that one is answered. */
+  private mediaSeq = 0;
   private readonly name: string;
   private readonly ext: string;
 
@@ -117,17 +127,22 @@ export class PptxPreview {
     if (!isObject(msg)) return false;
     switch (msg.type) {
       case "ready":
+        // The webview was rebuilt (tab shown again): the same deck replays, it is never exported again.
         await this.load();
         return true;
       case "rerender":
         await this.run(true);
         return true;
+      case "wantMedia":
+        // Not awaited: a newer request supersedes this one while its GIFs are read.
+        if (Number.isInteger(msg.index)) void this.sendSlideMedia(msg.index as number).catch(() => undefined);
+        return true;
       case "openInPowerPoint":
         try {
           await this.openInPowerPoint();
         } catch {
-          // Details stay out of the webview: they can echo local paths and command lines.
-          this.post({ type: "error", message: "Couldn't open the file in PowerPoint." });
+          // Not fatal: the slides stay. Details stay out of the webview: they can echo local paths.
+          this.post({ type: "notice", message: "Couldn't open the file in PowerPoint." });
         }
         return true;
       default:
@@ -136,9 +151,14 @@ export class PptxPreview {
   }
 
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
-    this.generation++;
-    this.current?.cancel();
+    this.loadSeq++;
+    this.token = {};
+    this.sub?.close();
+    this.sub = undefined;
+    this.log = [];
+    this.media = undefined;
   }
 
   private post(msg: unknown): void {
@@ -146,138 +166,158 @@ export class PptxPreview {
     Promise.resolve(this.panel.webview.postMessage(msg)).catch(() => undefined);
   }
 
-  private assetUrl(file: string, stamp: number): string {
-    return `${this.panel.webview.asWebviewUri(vscode.Uri.file(file))}?v=${stamp}`;
+  /** Post and remember, so a rebuilt webview gets the same messages again. */
+  private emit(msg: unknown): void {
+    if (this.disposed) return;
+    this.log.push(msg);
+    this.post(msg);
   }
 
-  private postOutline(bytes: Uint8Array, reason: string): void {
+  private replay(): void {
+    for (const msg of this.log) this.post(msg);
+  }
+
+  private assetUrl(file: string): string {
+    // Each export job has its own folder, so a URL never changes meaning: no cache-busting stamp.
+    return this.panel.webview.asWebviewUri(vscode.Uri.file(file)).toString();
+  }
+
+  private async showOutline(reason: string, outline: () => Promise<OutlineSlide[]>, token: object): Promise<void> {
     let slides: OutlineSlide[];
     try {
-      slides = extractOutline(bytes);
+      slides = await outline();
     } catch (err) {
-      this.post({ type: "error", message: errorMessage(err) });
+      if (token === this.token) this.emit({ type: "error", message: errorMessage(err) });
       return;
     }
-    this.post({ type: "outline", name: this.name, reason, slides });
+    if (token === this.token) this.emit({ type: "outline", name: this.name, reason, slides });
   }
 
-  private postCached(manifest: Manifest, dir: string, stamp: number, ms: number): void {
-    this.post({
-      type: "slidesStart",
-      name: manifest.name,
-      count: manifest.count,
-      width: manifest.width,
-      height: manifest.height,
-    });
-    for (const s of manifest.slides) {
-      this.post({
-        type: "slide",
-        index: s.index,
-        src: this.assetUrl(path.join(dir, s.file), stamp),
-        hidden: s.hidden,
-        notes: s.notes,
-      });
-    }
-    this.post({ type: "slidesDone", fromCache: true, ms });
+  private listener(token: object): DeckListener {
+    const live = () => !this.disposed && token === this.token;
+    return {
+      start: (i) => {
+        if (live()) this.emit({ type: "slidesStart", name: this.name, count: i.count, width: i.width, height: i.height });
+      },
+      slide: (s) => {
+        if (live()) {
+          this.emit({ type: "slide", index: s.index, src: this.assetUrl(s.path), thumb: this.assetUrl(s.thumb), hidden: s.hidden, notes: s.notes });
+        }
+      },
+      media: (m) => {
+        if (!live()) return;
+        this.media = asSlideMedia(m);
+        if (this.media) this.emit({ type: "media", slides: mediaKinds(this.media) });
+      },
+      done: (r) => {
+        if (live()) this.emit({ type: "slidesDone", fromCache: r.fromCache, ms: r.ms });
+      },
+      fail: (err, outline) => {
+        if (!live()) return;
+        if (!outline) this.emit({ type: "error", message: errorMessage(err) });
+        else void this.showOutline(describeExportError(err), outline, token);
+      },
+    };
   }
 
   private async run(force: boolean): Promise<void> {
     if (this.disposed) return;
-    const gen = ++this.generation;
-    this.current?.cancel();
-    const stale = () => this.disposed || gen !== this.generation;
+    const seq = ++this.loadSeq;
+    const stale = () => this.disposed || seq !== this.loadSeq;
 
-    let bytes: Uint8Array;
+    // Only stat here: the deck is read only when an export (or the outline) needs it.
     let stat: vscode.FileStat;
     try {
-      bytes = await this.readFile(this.uri);
       stat = await vscode.workspace.fs.stat(this.uri);
     } catch (err) {
-      if (!stale()) this.post({ type: "error", message: errorMessage(err) });
+      if (stale()) return;
+      this.switchTo(undefined);
+      this.emit({ type: "error", message: errorMessage(err) });
       return;
     }
     if (stale()) return;
 
+    const version = exportCacheKey(this.uri.toString(), stat.mtime, stat.size, EXPORT_WIDTH);
     const host = currentHost();
     if (host.kind === "unavailable") {
-      this.postOutline(bytes, host.reason);
+      const key = `outline:${version}`;
+      if (!force && key === this.key && this.log.length) return this.replay();
+      this.switchTo(key);
+      const token = this.token;
+      let bytes: Uint8Array;
+      try {
+        bytes = await this.readFile(this.uri);
+      } catch (err) {
+        if (token === this.token) this.emit({ type: "error", message: errorMessage(err) });
+        return;
+      }
+      if (token !== this.token) return;
+      await this.showOutline(host.reason, () => extractOutline(bytes), token);
       return;
     }
 
-    const key = exportCacheKey(this.uri.toString(), stat.mtime, stat.size, EXPORT_WIDTH);
-    const root = cacheRoot(this.context);
-    const dir = path.join(root, key);
-    if (force) await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
-    const stamp = Date.now();
-
-    if (!force) {
-      const cached = readManifest(dir);
-      if (cached) {
-        const now = new Date();
-        await fs.promises.utimes(path.join(dir, "manifest.json"), now, now).catch(() => undefined);
-        this.postCached(cached, dir, stamp, 0);
-        return;
-      }
+    const key = version;
+    if (!force && key === this.key && this.sub) {
+      // Same deck version (a reload of the webview): replay what was sent, keep any export running.
+      this.replay();
+      return;
     }
+    // Subscribe first, then let the old subscription go: a Re-render of a deck that is
+    // still exporting joins that export instead of cancelling and restarting it.
+    const old = this.sub;
+    this.switchTo(key);
+    this.sub = cacheFor(this.context).open(
+      { key, ext: this.ext, force, read: () => this.readFile(this.uri) },
+      this.listener(this.token),
+    );
+    old?.close();
+  }
 
-    const slides: ManifestSlide[] = [];
-    let info: { count: number; width: number; height: number } | undefined;
-    const job: DeckExport = new DeckExport({
-      bytes,
-      ext: this.ext,
-      width: EXPORT_WIDTH,
-      host,
-      scriptSource: scriptPath(this.context),
-      onInfo: async (i) => {
-        if (stale()) return job.cancel();
-        info = i;
-        await fs.promises.mkdir(dir, { recursive: true });
-        this.post({ type: "slidesStart", name: this.name, count: i.count, width: i.width, height: i.height });
-      },
-      onSlide: async (s) => {
-        if (stale()) return job.cancel();
-        const file = `slide${s.index}.png`;
-        const dest = path.join(dir, file);
-        // Copy, then delete the temp PNG: copy+unlink also works across filesystems.
-        await fs.promises.copyFile(s.pngPath, dest);
-        await fs.promises.rm(s.pngPath, { force: true }).catch(() => undefined);
-        slides.push({ index: s.index, file, hidden: s.hidden, notes: s.notes });
-        this.post({
-          type: "slide",
-          index: s.index,
-          src: this.assetUrl(dest, stamp),
-          hidden: s.hidden,
-          notes: s.notes,
-        });
-      },
-    });
-    this.current = job;
+  /** Start a new message log for a new deck version. Leaves the old subscription to the caller. */
+  private switchTo(key: string | undefined): void {
+    if (key === undefined || key.startsWith("outline:")) {
+      this.sub?.close();
+      this.sub = undefined;
+    } else {
+      this.sub = undefined;
+    }
+    this.key = key;
+    this.token = {};
+    this.log = [];
+    this.media = undefined;
+  }
 
+  /**
+   * Answer the webview's wantMedia for slide `index` (1-based): badges for video and audio,
+   * and the bytes of each GIF that may play in place. Only the latest request is answered.
+   * GIFs are read from the file one entry at a time; the deck is never held in memory.
+   */
+  private async sendSlideMedia(index: number): Promise<void> {
+    const seq = ++this.mediaSeq;
+    const token = this.token;
+    const key = this.key;
+    const items = this.media?.[index - 1];
+    if (!items?.length || !key) return;
+    const current = () => !this.disposed && seq === this.mediaSeq && token === this.token;
+    // The scan describes this version of the file; a changed file is reloaded instead.
+    let stat: vscode.FileStat;
     try {
-      // A folder without a manifest (failed or cancelled run) is simply written over
-      // by the next export of this key, and it ages out through eviction. It is not
-      // deleted here: another window may own the same key, and the manifest is only
-      // written after the queue is released.
-      const summary = await runExclusive(() => job.run());
-      if (!info) throw new ExportError("no-output", "PowerPoint produced no slides.");
-      await writeManifest(dir, {
-        version: MANIFEST_VERSION,
-        name: this.name,
-        count: summary.count,
-        width: summary.width,
-        height: summary.height,
-        slides,
-      });
-      scheduleEviction(root);
-      if (!stale()) this.post({ type: "slidesDone", fromCache: false, ms: summary.ms });
-    } catch (err) {
-      if (job.isCancelled || stale()) return;
-      // A partial export has no manifest, so it can't be a cache hit. Remove it.
-      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
-      this.postOutline(bytes, describeExportError(err));
-    } finally {
-      if (this.current === job) this.current = undefined;
+      stat = await vscode.workspace.fs.stat(this.uri);
+    } catch {
+      return;
     }
+    if (!current() || exportCacheKey(this.uri.toString(), stat.mtime, stat.size, EXPORT_WIDTH) !== key) return;
+    let deck: Promise<Uint8Array> | undefined;
+    const read = async (entry: string, maxBytes: number) => {
+      if (this.uri.scheme === "file") return readZipEntryFromFile(this.uri.fsPath, entry, maxBytes);
+      // Other file systems: one whole read per request, dropped when the answer is sent.
+      deck ??= this.readFile(this.uri);
+      return readZipEntryChecked(await deck, entry, maxBytes);
+    };
+    const out = await resolveSlideMedia(items, read, current);
+    if (!out || !current()) return;
+    // post, not emit: GIF bytes never stay in the replay log. A rebuilt webview asks again.
+    this.post({ type: "slideMedia", index, items: out });
   }
 
   private async openInPowerPoint(): Promise<void> {

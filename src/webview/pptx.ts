@@ -3,12 +3,33 @@
 // text instead. The DOM and listeners are built once at module load, and every
 // later message only updates them, so a reload from disk never adds a second
 // toolbar or key handler.
-import { app, button, el, getState, onLoad, saveState, toolbar, vscode } from "./common";
+//
+// Memory: the strip shows 320 px thumbnails, and only the current slide's full-size PNG
+// is in the DOM (its neighbours are preloaded off-DOM). Animated GIFs play over the slide
+// image from blob URLs that are revoked as soon as the slide changes.
+import { app, button, el, getState, onLoad, saveState, toBytes, toolbar, vscode } from "./common";
 
 interface SlideInfo {
   src: string;
+  /** 320 px copy for the thumbnail strip. */
+  thumb: string;
   hidden: boolean;
   notes: string;
+}
+
+/** One item of a slideMedia message (see src/preview/slideMedia.ts). */
+interface MediaItem {
+  kind: "gif" | "video" | "audio";
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  rot: number;
+  flipH: boolean;
+  flipV: boolean;
+  /** Whatever shape postMessage delivered the GIF bytes in; read through toBytes. */
+  gif?: unknown;
+  badge?: "video" | "audio" | "gif-too-big" | "gif-static";
 }
 
 interface OutlineSlide {
@@ -30,6 +51,8 @@ const S = {
   actual: saved.zoom === "actual",
   slides: [] as (SlideInfo | undefined)[],
   arrived: 0,
+  /** Kinds of moving media per slide, from the host's scan. */
+  media: [] as string[][],
 };
 
 // ---- toolbar -------------------------------------------------------------
@@ -62,6 +85,16 @@ tb.right.append(zoomBtn, notesBtn, editBtn, rerenderBtn);
 
 const banner = el("div", { class: "pp-banner" });
 banner.hidden = true;
+// Non-fatal messages (e.g. "Edit in PowerPoint" failed). The slides stay on screen.
+const notice = el("div", { class: "pp-notice", role: "status" });
+notice.hidden = true;
+let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+function showNotice(text: string): void {
+  notice.textContent = text;
+  notice.hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => (notice.hidden = true), 6000);
+}
 
 const thumbs = el("div", { class: "pp-thumbs" });
 const side = el("aside", { class: "pp-side" }, thumbs);
@@ -72,7 +105,10 @@ img.hidden = true;
 const progress = el("progress", { class: "pp-progress", max: 1, value: 0 });
 const placeholderText = el("div", { class: "pp-placeholder-text" });
 const placeholder = el("div", { class: "pp-placeholder" }, placeholderText, progress);
-const slideWrap = el("div", { class: "pp-slide-wrap" }, img, placeholder);
+// Moving media sit in a layer laid exactly over the rendered slide image.
+const mediaLayer = el("div", { class: "pp-media" });
+mediaLayer.hidden = true;
+const slideWrap = el("div", { class: "pp-slide-wrap" }, img, placeholder, mediaLayer);
 const outlineView = el("div", { class: "pp-outline" });
 outlineView.hidden = true;
 const stage = el("div", { class: "pp-stage" }, slideWrap, outlineView);
@@ -81,7 +117,7 @@ const notesPane = el("div", { class: "pp-notes" }, el("h3", null, "Speaker notes
 notesPane.hidden = true;
 const main = el("div", { class: "pp-main" }, stage, notesPane);
 const body = el("div", { class: "pp-body" }, side, main);
-const root = el("div", { class: "pp-root" }, tb.bar, banner, body);
+const root = el("div", { class: "pp-root" }, tb.bar, banner, notice, body);
 let cardEls: HTMLElement[] = [];
 
 img.addEventListener("error", () => {
@@ -90,6 +126,165 @@ img.addEventListener("error", () => {
   img.hidden = true;
   placeholder.hidden = false;
 });
+
+// ---- moving media ------------------------------------------------------------
+
+/** Slide whose media the layer holds or is waiting for (0: none). */
+let mediaIndex = 0;
+let mediaTimer: ReturnType<typeof setTimeout> | undefined;
+let blobUrls: string[] = [];
+/** Wait while paging quickly: only a slide that stays on screen asks for its GIFs. */
+const MEDIA_DELAY_MS = 120;
+
+/** Drop the overlays: revoke every blob URL and remove the elements. */
+function clearMedia(): void {
+  clearTimeout(mediaTimer);
+  mediaTimer = undefined;
+  for (const url of blobUrls) URL.revokeObjectURL(url);
+  blobUrls = [];
+  mediaLayer.replaceChildren();
+  mediaLayer.hidden = true;
+  mediaIndex = 0;
+}
+
+/** Keep the layer on the image box: the image is centred and scaled by CSS. */
+function placeMediaLayer(): void {
+  if (img.hidden || !mediaLayer.childElementCount || !img.offsetWidth) {
+    mediaLayer.hidden = true;
+    return;
+  }
+  Object.assign(mediaLayer.style, {
+    left: `${img.offsetLeft}px`,
+    top: `${img.offsetTop}px`,
+    width: `${img.offsetWidth}px`,
+    height: `${img.offsetHeight}px`,
+  });
+  mediaLayer.hidden = false;
+}
+new ResizeObserver(placeMediaLayer).observe(img);
+new ResizeObserver(placeMediaLayer).observe(slideWrap);
+img.addEventListener("load", placeMediaLayer);
+
+const pct = (v: number): string => `${(Number(v) * 100).toFixed(4)}%`;
+const CHIP_TEXT: Record<string, string> = {
+  video: "\u25B6 Video \u00B7 Open in PowerPoint to play",
+  audio: "\u266A Audio \u00B7 Open in PowerPoint to play",
+  "gif-too-big": "GIF \u00B7 Open in PowerPoint",
+  "gif-static": "GIF \u00B7 Open in PowerPoint",
+};
+
+/** The current slide changed (or was rendered): drop the old overlays and ask for the new ones. */
+function syncMedia(): void {
+  const want = S.mode === "slides" && S.slides[S.index - 1] && S.media[S.index - 1]?.length ? S.index : 0;
+  if (want === mediaIndex) return;
+  clearMedia();
+  mediaIndex = want;
+  if (!want) return;
+  mediaTimer = setTimeout(() => {
+    mediaTimer = undefined;
+    if (mediaIndex === want) vscode.postMessage({ type: "wantMedia", index: want });
+  }, MEDIA_DELAY_MS);
+}
+
+function showSlideMedia(msg: any): void {
+  // A reply for a slide that is no longer on screen is dropped.
+  if (S.mode !== "slides" || Number(msg.index) !== S.index || mediaIndex !== S.index || !Array.isArray(msg.items)) return;
+  // Replace, never append: a repeated request for the same slide must not stack overlays.
+  for (const url of blobUrls) URL.revokeObjectURL(url);
+  blobUrls = [];
+  const nodes: HTMLElement[] = [];
+  for (const it of msg.items as MediaItem[]) {
+    // The same conversion the load messages use: a Uint8Array, an ArrayBuffer or a plain array-like object.
+    const bytes = it.gif != null ? toBytes(it.gif) : undefined;
+    if (bytes?.length) {
+      const url = URL.createObjectURL(new Blob([bytes as unknown as BlobPart], { type: "image/gif" }));
+      blobUrls.push(url);
+      nodes.push(
+        el("img", {
+          class: "pp-gif",
+          src: url,
+          alt: "",
+          draggable: "false",
+          style: {
+            left: pct(it.x),
+            top: pct(it.y),
+            width: pct(it.w),
+            height: pct(it.h),
+            transform: `rotate(${Number(it.rot) || 0}deg) scale(${it.flipH ? -1 : 1}, ${it.flipV ? -1 : 1})`,
+          },
+        }),
+      );
+    } else if (it.badge && CHIP_TEXT[it.badge]) {
+      // Centred on the item: the centre doesn't move under rotation or flips.
+      nodes.push(
+        el(
+          "button",
+          {
+            class: "pp-chip",
+            title: "Open the original file in PowerPoint",
+            style: { left: pct(it.x + it.w / 2), top: pct(it.y + it.h / 2) },
+            onclick: () => vscode.postMessage({ type: "openInPowerPoint" }),
+          },
+          CHIP_TEXT[it.badge],
+        ),
+      );
+    }
+  }
+  mediaLayer.replaceChildren(...nodes);
+  placeMediaLayer();
+}
+
+/** Small marks on the thumbnails of slides with video or audio. */
+function showThumbChips(): void {
+  thumbEls.forEach((t, k) => {
+    t.querySelector(".pp-thumb-chip")?.remove();
+    const kinds = S.media[k] ?? [];
+    const marks = (kinds.includes("video") ? "\u25B6" : "") + (kinds.includes("audio") ? "\u266A" : "");
+    if (!marks) return;
+    const label = [kinds.includes("video") && "video", kinds.includes("audio") && "audio"].filter(Boolean).join(" and ");
+    t.append(el("span", { class: "pp-thumb-chip", title: `This slide has ${label}` }, marks));
+  });
+}
+
+function onMedia(msg: any): void {
+  if (S.mode !== "slides") return;
+  S.media = Array.isArray(msg.slides) ? msg.slides.map((k: unknown) => (Array.isArray(k) ? k.map(String) : [])) : [];
+  showThumbChips();
+  refresh();
+}
+
+// ---- neighbour preloads ------------------------------------------------------
+
+/** Full-size PNGs of the previous and next slide, off-DOM, so paging is instant. */
+const preloads = new Map<number, HTMLImageElement>();
+function syncPreloads(): void {
+  const want = new Map<number, string>();
+  if (S.mode === "slides") {
+    for (const i of [S.index - 1, S.index + 1]) {
+      const s = S.slides[i - 1];
+      if (s) want.set(i, s.src);
+    }
+  }
+  for (const [i, im] of preloads) {
+    if (want.get(i) !== im.getAttribute("src")) {
+      im.removeAttribute("src");
+      preloads.delete(i);
+    }
+  }
+  for (const [i, src] of want) {
+    if (preloads.has(i)) continue;
+    const im = new Image();
+    im.decoding = "async";
+    im.src = src;
+    im.decode().catch(() => undefined);
+    preloads.set(i, im);
+  }
+}
+
+function clearPreloads(): void {
+  for (const im of preloads.values()) im.removeAttribute("src");
+  preloads.clear();
+}
 
 /** Re-attach the layout after an error message (which replaces #app) or on first load. */
 function mount(): void {
@@ -116,17 +311,33 @@ window.addEventListener("click", (ev) => {
 
 window.addEventListener("keydown", (ev) => {
   if (S.mode === "idle" || ev.altKey || ev.ctrlKey || ev.metaKey) return;
-  // A focused button keeps its own Space/Enter behaviour.
-  if (ev.target instanceof HTMLButtonElement && (ev.key === " " || ev.key === "Enter")) return;
+  // A focused button or thumbnail keeps its own Space/Enter behaviour.
+  const target = ev.target;
+  if (
+    target instanceof HTMLElement &&
+    (target instanceof HTMLButtonElement || target.classList.contains("pp-thumb")) &&
+    (ev.key === " " || ev.key === "Enter")
+  ) {
+    return;
+  }
+  // At actual size the slide can be taller than the window: Up and Down scroll it.
+  const scrolls = S.actual && S.mode === "slides";
   let next: number;
   switch (ev.key) {
-    case "ArrowRight":
     case "ArrowDown":
+    case "ArrowUp":
+      if (scrolls) {
+        ev.preventDefault();
+        stage.scrollBy({ top: ev.key === "ArrowDown" ? 48 : -48 });
+        return;
+      }
+      next = ev.key === "ArrowDown" ? S.index + 1 : S.index - 1;
+      break;
+    case "ArrowRight":
     case "PageDown":
       next = S.index + 1;
       break;
     case "ArrowLeft":
-    case "ArrowUp":
     case "PageUp":
       next = S.index - 1;
       break;
@@ -164,6 +375,8 @@ function refresh(follow = false): void {
   outlineView.hidden = !outline;
   side.hidden = outline;
   notesPane.hidden = outline || !S.notesOn;
+  syncMedia();
+  syncPreloads();
   if (outline) {
     cardEls.forEach((c, k) => c.classList.toggle("active", k + 1 === S.index));
     if (follow) cardEls[S.index - 1]?.scrollIntoView({ block: "nearest" });
@@ -173,9 +386,20 @@ function refresh(follow = false): void {
   thumbEls.forEach((t, k) => t.classList.toggle("active", k + 1 === S.index));
   if (follow) thumbEls[S.index - 1]?.scrollIntoView({ block: "nearest" });
 
+  if (S.count === 0) {
+    img.hidden = true;
+    img.removeAttribute("src");
+    placeholder.hidden = false;
+    placeholderText.textContent = EMPTY_DECK;
+    progress.hidden = true;
+    notesText.textContent = "";
+    return;
+  }
+  progress.hidden = false;
   const slide = S.slides[S.index - 1];
   if (slide) {
     if (img.getAttribute("src") !== slide.src) img.src = slide.src;
+    img.alt = `Slide ${S.index} of ${S.count}${slide.hidden ? " (hidden)" : ""}`;
     img.style.width = S.actual ? `${S.width / (window.devicePixelRatio || 1)}px` : "";
     img.hidden = false;
     placeholder.hidden = true;
@@ -190,6 +414,8 @@ function refresh(follow = false): void {
   }
 }
 
+const EMPTY_DECK = "This presentation has no slides.";
+
 function buildThumbs(): void {
   thumbEls = Array.from({ length: S.count }, (_, k) => {
     const i = k + 1;
@@ -201,7 +427,20 @@ function buildThumbs(): void {
     );
     return el(
       "div",
-      { class: "pp-thumb", title: `Slide ${i}`, onclick: () => go(i, false) },
+      {
+        class: "pp-thumb",
+        title: `Slide ${i}`,
+        role: "button",
+        tabindex: "0",
+        "aria-label": `Slide ${i}`,
+        onclick: () => go(i, false),
+        onkeydown: (ev: KeyboardEvent) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            go(i, false);
+          }
+        },
+      },
       box,
       el("div", { class: "pp-thumb-label" }, String(i)),
     );
@@ -217,6 +456,8 @@ function startDeck(msg: any): void {
   S.height = Number(msg.height) || 1080;
   S.slides = new Array(S.count);
   S.arrived = 0;
+  S.media = [];
+  clearMedia();
   S.index = S.count ? Math.min(S.index, S.count) : 1;
   titleEl.textContent = S.name;
   titleEl.title = S.name;
@@ -231,14 +472,22 @@ function addSlide(msg: any): void {
   if (S.mode !== "slides") return;
   const i = Number(msg.index);
   if (!Number.isInteger(i) || i < 1 || i > S.count) return;
-  const info: SlideInfo = { src: String(msg.src), hidden: msg.hidden === true, notes: String(msg.notes ?? "") };
+  const info: SlideInfo = {
+    src: String(msg.src),
+    thumb: typeof msg.thumb === "string" ? msg.thumb : "",
+    hidden: msg.hidden === true,
+    notes: String(msg.notes ?? ""),
+  };
   if (!S.slides[i - 1]) S.arrived++;
   S.slides[i - 1] = info;
   const t = thumbEls[i - 1];
-  if (t) {
+  if (t && info.thumb) {
+    // Never the full-size PNG here: 60 of those decoded cost about 500 MB.
     t.querySelector(".pp-thumb-box")!.replaceChildren(
-      el("img", { src: info.src, loading: "lazy", decoding: "async", alt: "", draggable: "false" }),
+      el("img", { src: info.thumb, loading: "lazy", decoding: "async", alt: "", draggable: "false" }),
     );
+  }
+  if (t) {
     t.querySelector(".pp-thumb-label")!.textContent = info.hidden ? `${i} · hidden` : String(i);
     t.classList.toggle("hidden", info.hidden);
   }
@@ -255,6 +504,8 @@ function onDone(msg: any): void {
 function showOutline(msg: any): void {
   const slides: OutlineSlide[] = Array.isArray(msg.slides) ? msg.slides : [];
   S.mode = "outline";
+  S.media = [];
+  clearMedia();
   S.name = String(msg.name ?? "");
   S.count = slides.length;
   S.index = S.count ? Math.min(S.index, S.count) : 1;
@@ -270,7 +521,7 @@ function showOutline(msg: any): void {
     if (s.notes) card.append(el("div", { class: "pp-card-notes" }, `Notes: ${s.notes}`));
     return card;
   });
-  outlineView.replaceChildren(...cardEls);
+  outlineView.replaceChildren(...(cardEls.length ? cardEls : [el("p", { class: "pp-empty" }, EMPTY_DECK)]));
   mount();
   refresh();
 }
@@ -293,6 +544,23 @@ onLoad(
       case "outline":
         showOutline(msg);
         break;
+      case "notice":
+        showNotice(String(msg.message ?? ""));
+        break;
+      case "media":
+        onMedia(msg);
+        break;
+      case "slideMedia":
+        showSlideMedia(msg);
+        break;
     }
+  },
+  {
+    // The error page replaces the slides: let the GIFs and preloads go with them.
+    onError: () => {
+      clearMedia();
+      clearPreloads();
+      return false;
+    },
   },
 );

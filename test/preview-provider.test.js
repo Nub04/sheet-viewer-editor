@@ -1,0 +1,183 @@
+// The read-only preview provider (src/preview/provider.ts) with a stubbed `vscode`:
+// archive entry replies echo the request number, entry failures stay in the
+// preview pane, Extract writes every file from one batched read, and the HEIC
+// page fetches its decoder instead of receiving it in every load message.
+const { test, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const Module = require("module");
+const { zipSync, strToU8 } = require("fflate");
+
+const repo = path.join(__dirname, "..");
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sve-provider-test-"));
+
+class Uri {
+  constructor(p) {
+    this.scheme = "file";
+    this.fsPath = p;
+    this.path = p;
+  }
+  static file(p) {
+    return new Uri(p);
+  }
+  static joinPath(base, ...parts) {
+    return new Uri(path.join(base.fsPath, ...parts));
+  }
+  static parse(s) {
+    return new Uri(s);
+  }
+  with({ path: p }) {
+    return new Uri(p);
+  }
+  toString() {
+    return `file://${this.fsPath}`;
+  }
+}
+
+const notices = [];
+let pickedFolder;
+const vscodeStub = {
+  Uri,
+  RelativePattern: class {},
+  ProgressLocation: { Notification: 15 },
+  workspace: {
+    fs: {
+      stat: async (u) => {
+        const st = fs.statSync(u.fsPath);
+        return { mtime: st.mtimeMs, size: st.size, type: 1 };
+      },
+      readFile: async (u) => new Uint8Array(fs.readFileSync(u.fsPath)),
+      writeFile: async (u, data) => {
+        fs.mkdirSync(path.dirname(u.fsPath), { recursive: true });
+        fs.writeFileSync(u.fsPath, data);
+      },
+      delete: async () => {},
+    },
+    createFileSystemWatcher: () => ({ onDidChange: () => {}, onDidCreate: () => {}, dispose: () => {} }),
+  },
+  window: {
+    showErrorMessage: async (m) => void notices.push(["error", m]),
+    showInformationMessage: async (m) => void notices.push(["info", m]),
+    showWarningMessage: async (m) => void notices.push(["warning", m]),
+    showOpenDialog: async () => [pickedFolder],
+    withProgress: async (_opts, task) => task({ report: () => {} }, { isCancellationRequested: false }),
+  },
+  commands: { executeCommand: async () => {} },
+  env: { openExternal: async () => true },
+};
+
+let PreviewProvider;
+let restoreLoad;
+before(async () => {
+  const out = path.join(tmpRoot, "provider-under-test.js");
+  await require("esbuild").build({
+    entryPoints: [path.join(repo, "src/preview/provider.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    target: "node18",
+    external: ["vscode"],
+    outfile: out,
+    logLevel: "error",
+  });
+  const original = Module._load;
+  Module._load = function (request, ...rest) {
+    return request === "vscode" ? vscodeStub : original.call(this, request, ...rest);
+  };
+  restoreLoad = () => (Module._load = original);
+  ({ PreviewProvider } = require(out));
+});
+after(() => {
+  restoreLoad?.();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+/** Open `file` in a fake panel; returns the posted messages and a way to send messages. */
+async function openPanel(file) {
+  const dir = fs.mkdtempSync(path.join(tmpRoot, "panel-"));
+  const context = { globalStorageUri: Uri.file(path.join(dir, "gs")), extensionUri: Uri.file(path.join(dir, "ext")) };
+  const posted = [];
+  let onMessage;
+  const panel = {
+    webview: {
+      html: "",
+      options: {},
+      cspSource: "vscode-resource:",
+      postMessage: async (m) => (posted.push(m), true),
+      asWebviewUri: (u) => ({ toString: () => `vscode-resource:${u.fsPath}` }),
+      onDidReceiveMessage: (fn) => ((onMessage = fn), { dispose() {} }),
+    },
+    onDidDispose: () => ({ dispose() {} }),
+  };
+  const provider = new PreviewProvider(context);
+  const uri = Uri.file(file);
+  await provider.resolveCustomEditor(provider.openCustomDocument(uri), panel);
+  return { panel, posted, send: (m) => onMessage(m), dir };
+}
+
+function writeZip(name, files) {
+  const file = path.join(tmpRoot, name);
+  fs.writeFileSync(file, zipSync(files));
+  return file;
+}
+
+test("entry replies echo the request number; a missing entry is an entry error, not a panel error", async () => {
+  const zip = writeZip("a.zip", { "a.txt": strToU8("hello"), "img/b.png": new Uint8Array([137, 80, 78, 71]) });
+  const { posted, send } = await openPanel(zip);
+  await send({ type: "ready" });
+  assert.deepEqual(posted.shift().entries.map((e) => e.path), ["a.txt", "img/b.png"]);
+  await send({ type: "entry", path: "a.txt", seq: 7 });
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].view, "text");
+  assert.equal(posted[0].text, "hello");
+  assert.equal(posted[0].seq, 7);
+  posted.length = 0;
+  await send({ type: "entry", path: "gone.txt", seq: 8 });
+  assert.deepEqual(posted, [{ type: "entry", path: "gone.txt", view: "error", message: "gone.txt is not in the archive.", seq: 8 }]);
+});
+
+test("a failed Open is a notification and leaves the archive view alone", async () => {
+  const zip = writeZip("b.zip", { "a.txt": strToU8("x") });
+  const { posted, send } = await openPanel(zip);
+  await send({ type: "ready" });
+  posted.length = 0;
+  notices.length = 0;
+  await send({ type: "openEntry", path: "../escape.txt" });
+  assert.deepEqual(posted, []);
+  assert.deepEqual(notices, [["error", "../escape.txt is not in the archive."]]);
+});
+
+test("Extract of a folder selection writes the selected files", async () => {
+  const zip = writeZip("c.zip", {
+    "folder\\inner\\a.txt": strToU8("A"),
+    "folder\\b.txt": strToU8("B"),
+    "other.txt": strToU8("O"),
+  });
+  const { send, dir } = await openPanel(zip);
+  pickedFolder = Uri.file(path.join(dir, "out"));
+  notices.length = 0;
+  await send({ type: "ready" });
+  await send({ type: "extract", paths: ["folder\\inner\\a.txt", "folder\\b.txt"] });
+  assert.equal(fs.readFileSync(path.join(dir, "out", "folder", "inner", "a.txt"), "utf8"), "A");
+  assert.equal(fs.readFileSync(path.join(dir, "out", "folder", "b.txt"), "utf8"), "B");
+  assert.equal(fs.existsSync(path.join(dir, "out", "other.txt")), false);
+  assert.deepEqual(notices, [["info", "Extracted 2 files."]]);
+});
+
+test("the HEIC page fetches libheif.wasm itself: CSP allows it, and loads no longer carry it", async () => {
+  const heic = path.join(tmpRoot, "x.heic");
+  fs.writeFileSync(heic, new Uint8Array([0, 0, 0, 24]));
+  const { panel, posted, send } = await openPanel(heic);
+  const html = panel.webview.html;
+  assert.match(html, /connect-src vscode-resource:/);
+  assert.match(html, /<script nonce="[^"]+" src="vscode-resource:[^"]*libheif\.js" data-wasm="vscode-resource:[^"]*libheif\.wasm"><\/script>/);
+  await send({ type: "ready" });
+  assert.equal(posted[0].type, "load");
+  assert.equal(posted[0].wasm, undefined);
+  // Other kinds get no connect-src.
+  const font = path.join(tmpRoot, "x.ttf");
+  fs.writeFileSync(font, new Uint8Array(4));
+  assert.doesNotMatch((await openPanel(font)).panel.webview.html, /connect-src/);
+});

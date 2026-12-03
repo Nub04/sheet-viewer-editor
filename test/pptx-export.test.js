@@ -1,4 +1,4 @@
-// PowerPoint export helpers: JSON-line parsing, cache keys, eviction and host detection.
+// PowerPoint export helpers: JSON-line parsing, cache keys, host detection and the export run.
 // The live PowerPoint run is skipped unless SVE_POWERPOINT=1 (and SVE_PPTX_DECK names a deck).
 const { test, after } = require("node:test");
 const assert = require("node:assert/strict");
@@ -8,7 +8,8 @@ const path = require("path");
 const crypto = require("crypto");
 const lib = require(path.join(__dirname, "..", "dist", "powerpoint.js"));
 
-const DAY = 24 * 60 * 60 * 1000;
+const { writeFakes, withEnv, lines, sleep } = require("./pptx-fakes");
+const { zipSync, strToU8 } = require("fflate");
 
 test("parseExportLine accepts the four script events and ignores everything else", () => {
   assert.deepEqual(parseLine('{"type":"info","count":3,"width":1920,"height":1440}'), {
@@ -75,61 +76,6 @@ test("cache keys change with the file identity and the export width, and are sta
   assert.notEqual(lib.exportCacheKey("file:///b/deck.pptx", 1000, 5000, 1920), base);
 });
 
-test("eviction keeps the 30 most recently used decks and anything newer than 14 days", () => {
-  const now = 100 * DAY;
-  const entries = [];
-  // 25 recently used decks, then 2 old ones: still inside the top 30 by recency.
-  for (let i = 0; i < 25; i++) entries.push({ key: `r${i}`, lastUsed: now - i * 1000 });
-  entries.push({ key: "old-top", lastUsed: now - 20 * DAY });
-  entries.push({ key: "old-top2", lastUsed: now - 21 * DAY });
-  assert.deepEqual(lib.selectEvictions(entries, now), []);
-
-  // 35 recently used decks: the old ones now rank beyond 30 and go.
-  const crowded = [];
-  for (let i = 0; i < 35; i++) crowded.push({ key: `c${i}`, lastUsed: now - i * 1000 });
-  crowded.push({ key: "old-deep", lastUsed: now - 20 * DAY });
-  assert.deepEqual(lib.selectEvictions(crowded, now), ["old-deep"]);
-
-  // Now only old decks, more than 30 of them: everything past the top 30 goes.
-  const old = [];
-  for (let i = 0; i < 33; i++) old.push({ key: `o${i}`, lastUsed: now - (20 + i) * DAY });
-  const removed = lib.selectEvictions(old, now).sort();
-  assert.equal(removed.length, 3);
-  assert.deepEqual(removed, ["o30", "o31", "o32"]);
-
-  // A deck just beyond the top 30 but younger than 14 days survives.
-  const mixed = [];
-  for (let i = 0; i < 31; i++) mixed.push({ key: `m${i}`, lastUsed: now - (i < 30 ? 1000 * i : 5 * DAY) });
-  assert.deepEqual(lib.selectEvictions(mixed, now), []);
-});
-
-test("evictCache removes only expired folders named like cache keys", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sve-evict-"));
-  try {
-    const keyOld = crypto.createHash("sha1").update("old").digest("hex");
-    const keyNew = crypto.createHash("sha1").update("new").digest("hex");
-    for (const k of [keyOld, keyNew]) {
-      fs.mkdirSync(path.join(root, k));
-      fs.writeFileSync(path.join(root, k, "manifest.json"), "{}");
-    }
-    fs.mkdirSync(path.join(root, "not-a-key"));
-    const past = (Date.now() - 30 * DAY) / 1000;
-    fs.utimesSync(path.join(root, keyOld, "manifest.json"), past, past);
-    // Make keyOld rank beyond the keep count by filling the top 30 with fresh decks.
-    for (let i = 0; i < 30; i++) {
-      const k = crypto.createHash("sha1").update(`fresh${i}`).digest("hex");
-      fs.mkdirSync(path.join(root, k));
-      fs.writeFileSync(path.join(root, k, "manifest.json"), "{}");
-    }
-    const removed = await lib.evictCache(root);
-    assert.deepEqual(removed, [keyOld]);
-    assert.ok(fs.existsSync(path.join(root, keyNew)));
-    assert.ok(fs.existsSync(path.join(root, "not-a-key")));
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test("host detection: Windows, WSL (drive found from mounts), WSL without PowerShell, and other platforms", () => {
   const win = lib.detectHost({
     platform: "win32",
@@ -187,6 +133,27 @@ test("windowsMountCandidates lists Windows drive mounts with /mnt/c first", () =
   );
 });
 
+test("a custom WSL automount root is found from the mount source or its path= option (review finding)", () => {
+  // /proc/mounts writes the backslash as \134. wsl.conf automount root=/ gives /c.
+  const rootSlash = "C:\\134 /c 9p rw,noatime,aname=drvfs;path=C:\\134;uid=1000 0 0\nD:\\134 /d 9p rw 0 0\n";
+  assert.deepEqual(lib.windowsMountCandidates(rootSlash), ["/c", "/d"]);
+  const custom = "drvfs /win/c 9p rw,aname=drvfs;path=C:\\;symlinkroot=/win/ 0 0\nnone /usr/lib/wsl/drivers 9p ro,aname=drivers; 0 0\n";
+  assert.deepEqual(lib.windowsMountCandidates(custom), ["/win/c"]);
+  const host = lib.detectHost({
+    platform: "linux",
+    env: { WSL_DISTRO_NAME: "Fedora" },
+    osRelease: "6.18.0-microsoft-standard-WSL2",
+    exists: (p) => p === "/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+    mountsText: () => rootSlash,
+  });
+  assert.deepEqual(host, { kind: "wsl", powershell: "/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" });
+});
+
+test("the Windows temp path is read as UTF-8, so a non-ASCII user name survives (review finding)", () => {
+  assert.match(lib.WINDOWS_TEMP_COMMAND, /^\[Console\]::OutputEncoding = \[Text\.UTF8Encoding\]::new\(\$false\); /);
+  assert.match(lib.WINDOWS_TEMP_COMMAND, /\[IO\.Path\]::GetTempPath\(\)$/);
+});
+
 // Real PowerPoint: opt-in only. Exports one deck through the same path the preview uses.
 const live = process.env.SVE_POWERPOINT === "1" && process.env.SVE_PPTX_DECK;
 test(
@@ -213,7 +180,9 @@ test(
         onSlide: (s) => {
           const dest = path.join(outDir, path.basename(s.pngPath));
           fs.copyFileSync(s.pngPath, dest);
-          seen.push({ index: s.index, hidden: s.hidden, notes: s.notes, file: dest });
+          const thumb = path.join(outDir, path.basename(s.thumbPath));
+          fs.copyFileSync(s.thumbPath, thumb);
+          seen.push({ index: s.index, hidden: s.hidden, notes: s.notes, file: dest, thumb });
         },
       });
       const summary = await lib.runExclusive(() => job.run());
@@ -226,6 +195,9 @@ test(
         const height = png.readUInt32BE(20);
         assert.equal(width, 1920);
         assert.equal(height, info.height);
+        const t = fs.readFileSync(s.thumb);
+        assert.equal(t.readUInt32BE(16), lib.THUMB_WIDTH);
+        assert.equal(t.readUInt32BE(20), Math.max(1, Math.round((lib.THUMB_WIDTH * info.height) / info.width)));
       }
     } finally {
       fs.rmSync(outDir, { recursive: true, force: true });
@@ -245,57 +217,8 @@ process.env.TMPDIR = tmpRoot; // os.tmpdir() reads this on POSIX, so the work fo
 const scriptSource = path.join(__dirname, "..", "scripts", "export-slides.ps1");
 after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
 
-const OUT_PARSE = `OUT=""
-for ((a=1;a<=$#;a++)); do if [ "\${!a}" = "-Out" ]; then b=$((a+1)); OUT="\${!b}"; fi; done
-OUT=$(printf "%s" "$OUT" | tr '\\\\' '/')
-[ -n "$FAKE_LOG" ] && echo spawned >> "$FAKE_LOG"
-mkdir -p "$OUT"
-`;
-const FAKES = {
-  // Prints info, then one slide per FAKE_DELAY, honouring cancel.flag like the real script.
-  ok: `#!/bin/bash\n${OUT_PARSE}N=\${FAKE_SLIDES:-3}
-echo "{\\"type\\":\\"info\\",\\"count\\":$N,\\"width\\":1920,\\"height\\":1080}"
-for ((i=1;i<=N;i++)); do
-  if [ -e "$OUT/cancel.flag" ]; then echo '{"type":"cancelled"}'; exit 0; fi
-  sleep "\${FAKE_DELAY:-0}"
-  printf 'x' > "$OUT/slide$i.png"
-  echo "{\\"type\\":\\"slide\\",\\"index\\":$i,\\"file\\":\\"slide$i.png\\",\\"hidden\\":false,\\"notes\\":\\"\\"}"
-done
-exit 0
-`,
-  // Prints info, then keeps a grandchild holding stdout open, so only a forced settle ends the run.
-  hangPipe: `#!/bin/bash\n${OUT_PARSE}echo '{"type":"info","count":2,"width":1920,"height":1080}'
-sleep 60 &
-echo $! > "$FAKE_PID"
-wait
-`,
-  // Replaces itself with sleep, so a kill ends the process and its pipes close normally.
-  hangExec: `#!/bin/bash\n${OUT_PARSE}exec sleep 60\n`,
-};
-const fakePaths = {};
-if (!isWin) {
-  for (const [name, body] of Object.entries(FAKES)) {
-    const p = path.join(tmpRoot, `fake-${name}.sh`);
-    fs.writeFileSync(p, body, { mode: 0o755 });
-    fakePaths[name] = p;
-  }
-}
+const fakePaths = isWin ? {} : writeFakes(tmpRoot);
 const fakeHost = (name) => ({ kind: "win32", powershell: fakePaths[name] });
-
-function withEnv(vars, fn) {
-  const saved = {};
-  for (const k of Object.keys(vars)) {
-    saved[k] = process.env[k];
-    process.env[k] = vars[k];
-  }
-  const restore = () => {
-    for (const k of Object.keys(saved)) {
-      if (saved[k] === undefined) delete process.env[k];
-      else process.env[k] = saved[k];
-    }
-  };
-  return Promise.resolve().then(fn).finally(restore);
-}
 
 const ZIP_HEAD = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0, 0, 0]);
 
@@ -429,27 +352,158 @@ test("a normal run streams every slide, then removes its temp deck and out folde
   assert.deepEqual(leftovers, []);
 });
 
-test("eviction keeps a young folder that has no manifest yet (an export in progress) and removes an old one", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sve-evict2-"));
+
+// ---------------------------------------------------------------------------
+// Review findings: kills, cleanup and late callbacks (fake PowerShell only).
+// ---------------------------------------------------------------------------
+
+test("a deck with a password to modify is refused before PowerPoint, but its text still reads", async () => {
+  const pres =
+    '<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">' +
+    '<p:modifyVerifier p:cryptProviderType="rsaAES" p:hashValue="x" p:saltValue="y" p:spinValue="100000"/>' +
+    "<p:sldIdLst/></p:presentation>";
+  const bytes = zipSync({ "ppt/presentation.xml": strToU8(pres) });
+  const bad = lib.checkPackage(bytes);
+  assert.equal(bad && bad.code, "write-protected");
+  assert.match(lib.describeExportError(bad), /password to modify/);
+  assert.deepEqual(await lib.extractOutline(bytes), []);
+  const plain = zipSync({ "ppt/presentation.xml": strToU8(pres.replace(/<p:modifyVerifier[^>]*\/>/, "")) });
+  assert.equal(lib.checkPackage(plain), undefined);
+});
+
+test("cancel never kills: PowerShell busy in Open runs to its own end, and no cleanup is needed", posixOnly, async () => {
+  const done = path.join(tmpRoot, "slowopen.done");
+  const cleanupLog = path.join(tmpRoot, "slowopen.cleanup");
+  await withEnv({ FAKE_OPEN_DELAY: "1.2", FAKE_SLIDES: "5", FAKE_DONE: done, FAKE_CLEANUP_LOG: cleanupLog }, async () => {
+    // The old code killed 4 s after a cancel; a tiny grace here would have killed at once.
+    const job = makeJob({ timeouts: { totalMs: 20_000, settleMs: 500, cancelGraceMs: 1 } });
+    const p = job.run();
+    await sleep(300);
+    job.cancel();
+    const started = Date.now();
+    await assert.rejects(p, (err) => err.code === "cancelled");
+    assert.ok(Date.now() - started > 500, "the run waited for the script instead of killing it");
+    assert.equal(job.wasKilled, false);
+  });
+  assert.deepEqual(lines(done), ["done"], "the script reached its end (its finally would close the deck)");
+  assert.deepEqual(lines(cleanupLog), [], "no cleanup run after a cooperative cancel");
+});
+
+test("a deadline kill runs the cleanup script before the temp deck and out folder are removed", posixOnly, async () => {
+  const cleanupLog = path.join(tmpRoot, "deadline.cleanup");
+  await withEnv({ FAKE_CLEANUP_LOG: cleanupLog }, async () => {
+    const job = makeJob({ host: fakeHost("hangExec"), timeouts: { totalMs: 300, perSlideMs: 0, settleMs: 2000 } });
+    await assert.rejects(job.run(), (err) => err.code === "timeout");
+    assert.equal(job.wasKilled, true);
+  });
+  assert.deepEqual(lines(cleanupLog), ["cleanup outExists=1 deckExists=1"]);
+  const leftovers = fs.readdirSync(path.join(tmpRoot, "sve-pptx")).filter((n) => /^(deck|out)-/.test(n));
+  assert.deepEqual(leftovers, [], "the temp deck and out folder are removed after the cleanup");
+});
+
+test("a failing slide callback stops the script through the cancel flag, not a kill", posixOnly, async () => {
+  const cleanupLog = path.join(tmpRoot, "callback.cleanup");
+  await withEnv({ FAKE_SLIDES: "10", FAKE_DELAY: "0.1", FAKE_CLEANUP_LOG: cleanupLog }, async () => {
+    let calls = 0;
+    const job = makeJob({
+      onSlide: () => {
+        calls++;
+        throw new Error("disk full");
+      },
+    });
+    const started = Date.now();
+    await assert.rejects(job.run(), /disk full/);
+    assert.equal(calls, 1, "later slides are not handed to a callback that failed");
+    assert.equal(job.wasKilled, false);
+    assert.ok(Date.now() - started < 2500, "the script stopped at its next slide");
+  });
+  assert.deepEqual(lines(cleanupLog), []);
+});
+
+test("after a deadline settle, queued slide callbacks never run (no stale or relative PNG paths)", posixOnly, async () => {
+  const pidFile = path.join(tmpRoot, "late.pid");
+  const calls = [];
+  let settledAt = 0;
   try {
-    const key = (s) => crypto.createHash("sha1").update(s).digest("hex");
-    for (let i = 0; i < 30; i++) {
-      const k = key(`fresh${i}`);
-      fs.mkdirSync(path.join(root, k));
-      fs.writeFileSync(path.join(root, k, "manifest.json"), "{}");
+    await withEnv({ FAKE_PID: pidFile }, async () => {
+      const job = makeJob({
+        host: fakeHost("slidesThenHang"),
+        timeouts: { totalMs: 250, perSlideMs: 0, settleMs: 150 },
+        onSlide: async (s) => {
+          calls.push({ at: Date.now(), pngPath: s.pngPath });
+          await sleep(400);
+        },
+      });
+      await assert.rejects(job.run(), (err) => err.code === "timeout");
+      settledAt = Date.now();
+    });
+    await sleep(1000);
+    assert.ok(calls.length >= 1 && calls.length < 3, `callbacks started: ${calls.length}`);
+    for (const c of calls) {
+      assert.ok(c.at <= settledAt, "no callback starts after the run has settled");
+      assert.ok(path.isAbsolute(c.pngPath), `absolute path: ${c.pngPath}`);
     }
-    const running = key("running");
-    fs.mkdirSync(path.join(root, running));
-    fs.writeFileSync(path.join(root, running, "slide1.png"), "x");
-    const abandoned = key("abandoned");
-    fs.mkdirSync(path.join(root, abandoned));
-    fs.writeFileSync(path.join(root, abandoned, "slide1.png"), "x");
-    const old = (Date.now() - 30 * DAY) / 1000;
-    fs.utimesSync(path.join(root, abandoned), old, old);
-    const removed = await lib.evictCache(root);
-    assert.deepEqual(removed, [abandoned]);
-    assert.ok(fs.existsSync(path.join(root, running)));
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    const pid = Number(fs.existsSync(pidFile) ? fs.readFileSync(pidFile, "utf8") : 0);
+    if (pid) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        /* already gone */
+      }
+    }
   }
+});
+
+test("export-slides.ps1: both 'not installed' HRESULTs, exact work-folder match, guarded Quit, cleanup mode, 1-day sweep", () => {
+  const text = fs.readFileSync(scriptSource, "utf8");
+  // 0x80040154 (class not registered) was missing: only 0x800401F3 was checked.
+  assert.match(text, /\$HR_NOT_INSTALLED = @\(-2147221164, -2147221005\)/);
+  assert.doesNotMatch(text, /-eq \$HR_CLASS_NOT_REGISTERED/);
+  // Close-Orphans compares the deck's folder with the work folder, not just a folder named sve-pptx.
+  assert.match(text, /\[string\]::Equals\(\$dir, \$WorkDir, \[StringComparison\]::OrdinalIgnoreCase\)/);
+  assert.doesNotMatch(text, /\(Split-Path -Leaf \$dir\) -eq 'sve-pptx'/);
+  // Quit needs: started by us, nothing open, not visible.
+  assert.match(text, /function Test-MayQuit/);
+  assert.match(text, /\$app\.Visible -eq -1/);
+  assert.match(text, /\[switch\]\$Cleanup/);
+  assert.match(text, /AddDays\(-1\)/);
+  assert.match(text, /\$app\.AutomationSecurity = 3/);
+});
+
+// ---------------------------------------------------------------------------
+// Small thumbnails (plan Task 3): 60 decoded 1920 px slides cost about 500 MB in the webview.
+// ---------------------------------------------------------------------------
+
+test("parseExportLine accepts thumb events and refuses thumb file names that aren't thumbN.png", () => {
+  assert.deepEqual(parseLine('{"type":"thumb","index":4,"file":"thumb4.png"}'), { type: "thumb", index: 4, file: "thumb4.png" });
+  assert.equal(parseLine('{"type":"thumb","index":4,"file":"slide4.png"}'), undefined);
+  assert.equal(parseLine('{"type":"thumb","index":4,"file":"..\\\\thumb4.png"}'), undefined);
+  assert.equal(parseLine('{"type":"thumb","index":-1,"file":"thumb1.png"}'), undefined);
+});
+
+test("a fake-PowerShell run reports each slide with its thumbnail, both on disk when the slide arrives", posixOnly, async () => {
+  await withEnv({ FAKE_SLIDES: "3", FAKE_DELAY: "0" }, async () => {
+    const seen = [];
+    const job = makeJob({
+      onSlide: (s) => {
+        assert.ok(fs.existsSync(s.pngPath));
+        assert.ok(s.thumbPath && fs.existsSync(s.thumbPath), "the thumbnail exists when its slide arrives");
+        assert.equal(path.basename(s.thumbPath), `thumb${s.index}.png`);
+        seen.push(s.index);
+      },
+    });
+    await lib.runExclusive(() => job.run());
+    assert.deepEqual(seen, [1, 2, 3]);
+  });
+});
+
+test("export-slides.ps1 exports a 320 px thumbnail in the same COM loop and reports it before the slide", () => {
+  const text = fs.readFileSync(scriptSource, "utf8");
+  assert.match(text, /\[int\]\$ThumbWidth = 320/);
+  assert.match(text, /\$slide\.Export\(\(Join-Path \$Out \$thumb\), 'PNG', \$ThumbWidth, \$thumbHeight\)/);
+  const thumbAt = text.indexOf("type = 'thumb'");
+  const slideAt = text.indexOf("type = 'slide'");
+  assert.ok(thumbAt > 0 && thumbAt < slideAt, "the thumb line comes before its slide line");
+  assert.equal(lib.THUMB_WIDTH, 320);
 });

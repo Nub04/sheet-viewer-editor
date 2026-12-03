@@ -3,7 +3,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("path");
 const { zipSync, strToU8 } = require("fflate");
-const { extractOutline } = require(path.join(__dirname, "..", "dist", "powerpoint.js"));
+const { extractOutline, MAX_PART_BYTES, MAX_TOTAL_BYTES } = require(path.join(__dirname, "..", "dist", "powerpoint.js"));
 
 const NS =
   'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ' +
@@ -50,7 +50,7 @@ function pack(files) {
   return zipSync(out);
 }
 
-test("slides follow sldIdLst order, not file numbering, and both target forms resolve", () => {
+test("slides follow sldIdLst order, not file numbering, and both target forms resolve", async () => {
   const bytes = pack({
     "ppt/presentation.xml": presentation(["rId9", "rId7"]),
     "ppt/_rels/presentation.xml.rels": rels([
@@ -63,7 +63,7 @@ test("slides follow sldIdLst order, not file numbering, and both target forms re
     ]),
     "ppt/slides/slide2.xml": slide([shape("title", [para(run("Second title"))]), shape(null, [para(run("Gamma"))])]),
   });
-  const slides = extractOutline(bytes);
+  const slides = await extractOutline(bytes);
   assert.deepEqual(
     slides.map((s) => [s.index, s.title]),
     [
@@ -75,7 +75,7 @@ test("slides follow sldIdLst order, not file numbering, and both target forms re
   assert.deepEqual(slides[1].paragraphs, ["Alpha", "Beta"]);
 });
 
-test("notes come from the body placeholder and drop slide-number fields", () => {
+test("notes come from the body placeholder and drop slide-number fields", async () => {
   const notesXml =
     `<?xml version="1.0" encoding="UTF-8"?><p:notes ${NS}><p:cSld><p:spTree>` +
     shape("sldImg", []) +
@@ -92,11 +92,11 @@ test("notes come from the body placeholder and drop slide-number fields", () => 
     "ppt/slides/_rels/slide1.xml.rels": rels([["rId1", REL_NOTES, "../notesSlides/notesSlide1.xml"]]),
     "ppt/notesSlides/notesSlide1.xml": notesXml,
   });
-  const [slide1] = extractOutline(bytes);
+  const [slide1] = await extractOutline(bytes);
   assert.equal(slide1.notes, "Remember the demo");
 });
 
-test("entities decode, a:br becomes a line break, tables are read, footer placeholders are skipped", () => {
+test("entities decode, a:br becomes a line break, tables are read, footer placeholders are skipped", async () => {
   const table =
     '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="3" name="t"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>' +
     '<p:xfrm/><a:graphic><a:graphicData><a:tbl><a:tr><a:tc><a:txBody><a:bodyPr/><a:lstStyle/>' +
@@ -113,53 +113,53 @@ test("entities decode, a:br becomes a line break, tables are read, footer placeh
       shape("ftr", [para(run("Footer text"))]),
     ]),
   });
-  const [s] = extractOutline(bytes);
+  const [s] = await extractOutline(bytes);
   assert.equal(s.title, "Q&A — <3");
   assert.deepEqual(s.paragraphs, ["line1\nline2", "Tom & Jerry", "Cell A"]);
 });
 
-test("title placeholder is removed from the body text even when it comes later in the shape tree", () => {
+test("title placeholder is removed from the body text even when it comes later in the shape tree", async () => {
   const bytes = pack({
     "ppt/presentation.xml": presentation(["rId2"]),
     "ppt/_rels/presentation.xml.rels": rels([["rId2", REL_SLIDE, "slides/slide1.xml"]]),
     "ppt/slides/slide1.xml": slide([shape(null, [para(run("Body first"))]), shape("ctrTitle", [para(run("Late title"))])]),
   });
-  const [s] = extractOutline(bytes);
+  const [s] = await extractOutline(bytes);
   assert.equal(s.title, "Late title");
   assert.deepEqual(s.paragraphs, ["Body first"]);
   assert.equal(s.notes, "");
 });
 
-test("a slide without a title placeholder gets an empty title and keeps all its text", () => {
+test("a slide without a title placeholder gets an empty title and keeps all its text", async () => {
   const bytes = pack({
     "ppt/presentation.xml": presentation(["rId2"]),
     "ppt/_rels/presentation.xml.rels": rels([["rId2", REL_SLIDE, "slides/slide1.xml"]]),
     "ppt/slides/slide1.xml": slide([shape(null, [para(run("Only text"))])]),
   });
-  const [s] = extractOutline(bytes);
+  const [s] = await extractOutline(bytes);
   assert.equal(s.title, "");
   assert.deepEqual(s.paragraphs, ["Only text"]);
 });
 
-test("an archive without ppt/presentation.xml is rejected with a clear message", () => {
+test("an archive without ppt/presentation.xml is rejected with a clear message", async () => {
   const bytes = pack({ "word/document.xml": "<w:document/>" });
-  assert.throws(() => extractOutline(bytes), /not a PowerPoint presentation/);
+  await assert.rejects(extractOutline(bytes), /not a PowerPoint presentation/);
 });
 
-test("the exporter script is pure ASCII (Windows PowerShell 5.1 reads BOM-less files as ANSI)", () => {
+test("the exporter script is pure ASCII (Windows PowerShell 5.1 reads BOM-less files as ANSI)", async () => {
   const fs = require("fs");
   const text = fs.readFileSync(path.join(__dirname, "..", "scripts", "export-slides.ps1"), "utf8");
   assert.ok(/^[\x00-\x7f]*$/.test(text), "export-slides.ps1 contains non-ASCII characters");
 });
 
-test("an encrypted (OLE) deck and a non-zip file are refused with plain reasons", () => {
+test("an encrypted (OLE) deck and a non-zip file are refused with plain reasons", async () => {
   const ole = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0, 0, 0]);
-  assert.throws(() => extractOutline(ole), /password protected/);
-  assert.throws(() => extractOutline(strToU8("not a zip at all")), /valid PowerPoint package/);
+  await assert.rejects(extractOutline(ole), /password protected/);
+  await assert.rejects(extractOutline(strToU8("not a zip at all")), /valid PowerPoint package/);
 });
 
-test("a slide part declared above the size cap is skipped, and the rest of the deck still reads", () => {
-  const huge = "a".repeat(17 * 1024 * 1024);
+test("a slide part declared above the size cap is skipped, and the rest of the deck still reads", async () => {
+  const huge = "a".repeat(MAX_PART_BYTES + 1024);
   const bytes = pack({
     "ppt/presentation.xml": presentation(["rId2", "rId3"]),
     "ppt/_rels/presentation.xml.rels": rels([
@@ -169,26 +169,69 @@ test("a slide part declared above the size cap is skipped, and the rest of the d
     "ppt/slides/slide1.xml": slide([shape(null, [para(run(huge))])]),
     "ppt/slides/slide2.xml": slide([shape(null, [para(run("After the big part"))])]),
   });
-  const slides = extractOutline(bytes);
+  const slides = await extractOutline(bytes);
   assert.equal(slides.length, 2);
   assert.deepEqual(slides[0].paragraphs, []);
   assert.deepEqual(slides[1].paragraphs, ["After the big part"]);
 });
 
-test("parts beyond the total declared-size budget are skipped; the first ones still read", () => {
-  // Six slides: one short, then five 15 MiB parts. Four of the big parts fit in the 64 MiB budget, the fifth does not.
-  const chunk = "b".repeat(15 * 1024 * 1024);
-  const ids = [2, 3, 4, 5, 6, 7];
+test("parts beyond the total declared-size budget are skipped; the first ones still read", async () => {
+  // Parts just under the per-part cap: the ones that fit in the total budget read, the rest are skipped.
+  const chunk = "b".repeat(MAX_PART_BYTES - 64 * 1024);
+  const fit = Math.floor(MAX_TOTAL_BYTES / (MAX_PART_BYTES - 64 * 1024 + 600)); // slide XML adds a few hundred bytes
+  const total = fit + 3;
+  const ids = Array.from({ length: total }, (_, k) => k + 2);
   const files = {
     "ppt/presentation.xml": presentation(ids.map((n) => `rId${n}`)),
     "ppt/_rels/presentation.xml.rels": rels(ids.map((n) => [`rId${n}`, REL_SLIDE, `slides/slide${n - 1}.xml`])),
   };
-  for (let n = 1; n <= 6; n++) {
+  for (let n = 1; n <= total; n++) {
     files[`ppt/slides/slide${n}.xml`] = slide([shape(null, [para(run(n === 1 ? "first" : chunk))])]);
   }
-  const slides = extractOutline(pack(files));
-  assert.equal(slides.length, 6, "every slide keeps its place in the outline");
+  const slides = await extractOutline(pack(files));
+  assert.equal(slides.length, total, "every slide keeps its place in the outline");
   assert.deepEqual(slides[0].paragraphs, ["first"]);
-  assert.equal(slides[4].paragraphs.length, 1, "the fourth big part is within budget");
-  assert.deepEqual(slides[5].paragraphs, [], "the fifth big part is over budget and skipped");
+  assert.equal(slides[1].paragraphs.length, 1, "an early big part is within budget");
+  assert.deepEqual(slides[total - 1].paragraphs, [], "a late big part is over budget and skipped");
+});
+
+test("tag-dense XML under the caps is bounded in time and memory, and the host is not blocked (review finding)", async () => {
+  // The review's deck: '<b/>' repeated up to the part cap, in several slides. It used to take
+  // 10 s and 2.2 GB because every element became an object.
+  const dense = "<b/>".repeat(Math.floor((MAX_PART_BYTES - 1024) / 4));
+  const n = 4;
+  const ids = Array.from({ length: n }, (_, k) => k + 2);
+  const files = {
+    "ppt/presentation.xml": presentation(ids.map((i) => `rId${i}`)),
+    "ppt/_rels/presentation.xml.rels": rels(ids.map((i) => [`rId${i}`, REL_SLIDE, `slides/slide${i - 1}.xml`])),
+  };
+  for (let i = 1; i <= n; i++) {
+    files[`ppt/slides/slide${i}.xml`] = slide([shape("title", [para(run(`T${i}`))]), `<p:sp>${dense}</p:sp>`]);
+  }
+  const bytes = pack(files);
+  let ticks = 0;
+  const ticker = setInterval(() => ticks++, 5);
+  const rss0 = process.memoryUsage().rss;
+  const started = Date.now();
+  const slides = await extractOutline(bytes);
+  const ms = Date.now() - started;
+  clearInterval(ticker);
+  const grewMb = (process.memoryUsage().rss - rss0) / 1024 / 1024;
+  assert.deepEqual(slides.map((s) => s.title), ["T1", "T2", "T3", "T4"]);
+  assert.ok(ms < 3000, `took ${ms} ms`);
+  assert.ok(grewMb < 200, `RSS grew ${grewMb.toFixed(0)} MB`);
+  assert.ok(ticks >= 1, "timers ran while the outline was read");
+});
+
+test("unterminated comments, CDATA and quotes end the scan instead of backtracking", async () => {
+  const bad = "<!--".repeat(100_000) + '<a:t x="' + "<![CDATA[".repeat(50_000);
+  const bytes = pack({
+    "ppt/presentation.xml": presentation(["rId2"]),
+    "ppt/_rels/presentation.xml.rels": rels([["rId2", REL_SLIDE, "slides/slide1.xml"]]),
+    "ppt/slides/slide1.xml": slide([shape("title", [para(run("Kept"))])]).replace("</p:spTree>", bad + "</p:spTree>"),
+  });
+  const started = Date.now();
+  const [s] = await extractOutline(bytes);
+  assert.ok(Date.now() - started < 2000);
+  assert.equal(s.title, "Kept");
 });
