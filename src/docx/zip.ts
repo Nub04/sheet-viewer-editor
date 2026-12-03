@@ -7,7 +7,7 @@
 // Anything unusual (zip64, encryption, split archives, data before or between
 // entries that cannot be accounted for) returns undefined, and the caller
 // falls back to a full unzip and zip.
-import { deflateRawSync } from "zlib";
+import * as zlib from "zlib";
 
 const SIG_LOCAL = 0x04034b50;
 const SIG_CENTRAL = 0x02014b50;
@@ -19,6 +19,9 @@ let crcTable: Int32Array | undefined;
 
 /** CRC-32 as zip uses it. */
 export function crc32(data: Uint8Array): number {
+  // Node 20.15+ has a native one, many times faster; the table below is the fallback.
+  const native = (zlib as unknown as { crc32?: (d: Uint8Array) => number }).crc32;
+  if (typeof native === "function") return native(data) >>> 0;
   if (!crcTable) {
     crcTable = new Int32Array(256);
     for (let n = 0; n < 256; n++) {
@@ -120,7 +123,7 @@ export function replaceEntries(bytes: Uint8Array, replacements: Record<string, U
   for (const e of entries) {
     const content = replacements[e.name];
     if (!content) continue;
-    const data = deflateRawSync(content, { level: 6 });
+    const data = zlib.deflateRawSync(content, { level: 6 });
     const crc = crc32(content);
     const nameBytes = bytes.subarray(e.record + 46, e.record + 46 + view.getUint16(e.record + 28, true));
     const header = new Uint8Array(30 + nameBytes.length);

@@ -611,3 +611,19 @@ test("crc32 matches the zip standard", () => {
   // Known value: CRC-32 of "123456789" is 0xCBF43926.
   assert.equal(edit.crc32(strToU8("123456789")), 0xcbf43926);
 });
+
+test("crc32 gives the same values without the native zlib one", () => {
+  const zlib = require("zlib");
+  const data = new Uint8Array(70000).map((_, i) => (i * 131 + 7) & 0xff);
+  const native = edit.crc32(data);
+  const saved = Object.getOwnPropertyDescriptor(zlib, "crc32");
+  Object.defineProperty(zlib, "crc32", { value: undefined, configurable: true, writable: true });
+  try {
+    assert.equal(edit.crc32(strToU8("123456789")), 0xcbf43926);
+    assert.equal(edit.crc32(data), native);
+    assert.equal(edit.crc32(new Uint8Array(0)), 0);
+  } finally {
+    if (saved) Object.defineProperty(zlib, "crc32", saved);
+    else delete zlib.crc32;
+  }
+});

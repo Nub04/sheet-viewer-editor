@@ -66,8 +66,14 @@ let editing: { r: number; c: number; input: HTMLInputElement } | null = null;
 let colWidths: number[] = [];
 /** colLeft[i] = x offset of column i; colLeft[n] = total width. */
 let colLeft: number[] = [0];
-let matches: [number, number][] = [];
-let matchSet = new Set<string>();
+/**
+ * Search hits as numbers, row * matchWidth + col, in sheet order. matchWidth is
+ * the widest row when the search ran, so every hit's column is below it.
+ * Numbers instead of "r:c" strings: no string per hit, none per drawn cell.
+ */
+let matches: number[] = [];
+let matchSet = new Set<number>();
+let matchWidth = 1;
 let matchIndex = -1;
 let dragging = false;
 let lastWindow = "";
@@ -299,7 +305,7 @@ function render(force = false): void {
       if (formulas && shown[0] === "#" && typeof raw === "string" && raw[0] === "=") td.classList.add("err");
       if (r === cursor.r && c === cursor.c) td.classList.add("active");
       else if (isRange && r >= sr1 && r <= sr2 && c >= sc1 && c <= sc2) td.classList.add("in-range");
-      if (matchSet.has(`${r}:${c}`)) td.classList.add("match");
+      if (c < matchWidth && matchSet.has(r * matchWidth + c)) td.classList.add("match");
       tr.appendChild(td);
     }
     if (rightPad > 0) tr.appendChild(pad("td"));
@@ -610,13 +616,17 @@ function runSearch(): void {
   matchIndex = -1;
   const s = sheet();
   if (q && s && s.editable) {
+    let width = 1;
+    for (const row of s.cells) if (row.length > width) width = row.length;
+    matchWidth = width;
     for (let r = 0; r < s.cells.length; r++) {
       const row = s.cells[r];
       for (let c = 0; c < row.length; c++) {
         const v = row[c];
         if (v && v.toLowerCase().includes(q)) {
-          matches.push([r, c]);
-          matchSet.add(`${r}:${c}`);
+          const key = r * width + c;
+          matches.push(key);
+          matchSet.add(key);
         }
       }
     }
@@ -627,7 +637,9 @@ function runSearch(): void {
 function stepMatch(dir: number): void {
   if (!matches.length) return;
   matchIndex = (matchIndex + dir + matches.length) % matches.length;
-  const [r, c] = matches[matchIndex];
+  const key = matches[matchIndex];
+  const c = key % matchWidth;
+  const r = (key - c) / matchWidth;
   matchesEl.textContent = `${matchIndex + 1}/${matches.length}`;
   select(r, c);
 }

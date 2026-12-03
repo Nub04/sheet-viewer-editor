@@ -435,3 +435,47 @@ test("formula bar: an edit follows its sheet when an init moves the sheet to ano
     [[0, 0, 0, "kept"]],
   );
 });
+
+test("grid search: hits in a ragged sheet are marked and stepped through in order", async () => {
+  const { dom, $, init } = bootGrid({});
+  // The second row is the widest; hits sit in its last column and in a short row.
+  const sheets = () => [{ name: "S1", cells: [["a", "x"], ["b", "c", "d", "X"], ["x"]], editable: true }];
+  await init(sheets());
+  $("search").value = "x";
+  dom.fire($("search"), "input");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  // The first hit is selected after the search.
+  assert.equal($("fname").textContent, "B1");
+  // A model refresh searches again and redraws the marks.
+  await init(sheets());
+  const marked = $("grid")
+    .querySelectorAll("td.match")
+    .map((td) => [Number(td.dataset.row), Number(td.dataset.col)]);
+  assert.deepEqual(marked, [[0, 1], [1, 3], [2, 0]]);
+  // Enter steps through the hits in order and wraps around.
+  const enter = () => dom.fire($("search"), "keydown", { key: "Enter", shiftKey: false });
+  enter();
+  assert.equal($("fname").textContent, "B1");
+  enter();
+  assert.equal($("fname").textContent, "D2");
+  enter();
+  assert.equal($("fname").textContent, "A3");
+  enter();
+  assert.equal($("fname").textContent, "B1");
+  assert.equal($("matches").textContent, "1/3");
+});
+
+test("grid search: a hit whose row * width + col is past 32 bits is found and selected", async () => {
+  const { dom, $, init } = bootGrid({});
+  // 300,000 rows; the last is 16,384 wide (column XFD) and holds the only hit.
+  const cells = Array.from({ length: 300000 }, () => [""]);
+  cells[299999] = new Array(16384).fill("");
+  cells[299999][16383] = "needle";
+  assert.ok(299999 * 16384 + 16383 > 2 ** 32);
+  await init([{ name: "S1", cells, editable: true }]);
+  $("search").value = "needle";
+  dom.fire($("search"), "input");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal($("matches").textContent, "1/1");
+  assert.equal($("fname").textContent, "XFD300000");
+});
