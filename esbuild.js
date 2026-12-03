@@ -66,8 +66,8 @@ const builds = [
         },
       ]),
   {
-    // Extension host. SheetJS and the Word editor are separate files loaded
-    // on first use, so activation stays small.
+    // Extension host. SheetJS, the Word editor and the PowerPoint preview are
+    // separate files loaded on first use, so activation stays small.
     ...shared,
     entryPoints: { extension: "src/extension.ts" },
     outdir: dist,
@@ -78,7 +78,7 @@ const builds = [
   },
   {
     ...shared,
-    entryPoints: { workbook: "src/sheet/workbook.ts", docxedit: "src/docx/edit.ts" },
+    entryPoints: { workbook: "src/sheet/workbook.ts", docxedit: "src/docx/edit.ts", pptx: "src/preview/pptx.ts" },
     outdir: dist,
     format: "cjs",
     platform: "node",

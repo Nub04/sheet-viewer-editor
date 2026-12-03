@@ -51,7 +51,9 @@ before(async () => {
   const out = path.join(tmpRoot, "pptx-under-test.js");
   await require("esbuild").build({
     stdin: {
-      contents: 'export * from "./src/preview/pptx"; export { setHostForTesting, currentOwner } from "./src/preview/powerpoint";',
+      contents:
+        'export * from "./src/preview/pptx"; export { setHostForTesting, currentOwner } from "./src/preview/powerpoint";' +
+        ' export { sweepPptxAtStartup } from "./src/preview/pptxHost";',
       resolveDir: repo,
       loader: "ts",
     },
@@ -275,8 +277,16 @@ test("the startup sweep removes a dead WSL host's deck copy and out folder from 
   fs.mkdirSync(parent, { recursive: true });
   const log = path.join(ctx.dir, "sweep.log");
   lib.setHostForTesting({ kind: "wsl", powershell: fakes.ok });
+  // The startup sweep loads the exporter (dist/pptx.js) only when there are out folders to judge.
+  let loads = 0;
+  const sweep = () => lib.sweepPptxAtStartup(ctx.context, () => (loads++, lib));
   // No remembered work folder yet: nothing is read and PowerShell never runs.
-  await withEnv({ FAKE_CLEANUP_LOG: log }, () => lib.sweepPptx(ctx.context));
+  await withEnv({ FAKE_CLEANUP_LOG: log }, sweep);
+  assert.equal(fs.existsSync(log), false);
+  fs.writeFileSync(path.join(parent, "work.json"), JSON.stringify({ local: work, win: work }));
+  fs.writeFileSync(path.join(work, "export-slides.ps1"), "");
+  await withEnv({ FAKE_CLEANUP_LOG: log }, sweep);
+  assert.equal(loads, 0, "a work folder without out folders does not load the exporter");
   assert.equal(fs.existsSync(log), false);
 
   // The fake PowerShell reads the "Windows" path as a local one.
@@ -295,7 +305,8 @@ test("the startup sweep removes a dead WSL host's deck copy and out folder from 
   fs.writeFileSync(path.join(work, `deck-${live}.pptx`), "x");
   fs.mkdirSync(path.join(parent, "s-999999"), { recursive: true });
 
-  await withEnv({ FAKE_CLEANUP_LOG: log, FAKE_SWEEP_MARK: "1" }, () => lib.sweepPptx(ctx.context));
+  await withEnv({ FAKE_CLEANUP_LOG: log, FAKE_SWEEP_MARK: "1" }, sweep);
+  assert.equal(loads, 1);
   assert.deepEqual(lines(log), [`sweep work=${work}`], "the script's -Sweep ran once, in the Windows work folder");
   assert.deepEqual(fs.readdirSync(work).sort(), [`deck-${live}.pptx`, "export-slides.ps1", `out-${live}`]);
   assert.equal(fs.existsSync(path.join(parent, "s-999999")), false, "the dead host's session folder too");

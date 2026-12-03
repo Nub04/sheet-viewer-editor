@@ -641,6 +641,9 @@ before(async () => {
     return request === "vscode" ? vscodeStub : original.call(this, request, ...rest);
   };
   restoreLoad = () => (Module._load = original);
+  // The provider loads the PowerPoint controller from pptx.js next to itself (dist/pptx.js);
+  // here that is this same bundle, so the fake host set below applies to it.
+  fs.writeFileSync(path.join(tmpRoot, "pptx.js"), 'module.exports = require("./media-under-test.js");');
   host = require(out);
 });
 after(() => restoreLoad?.());

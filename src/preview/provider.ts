@@ -7,7 +7,7 @@ import { createHash } from "crypto";
 import { Archive, openArchive, planExtract, retryingOpener, safeSegments, textPreview, writeEntries } from "./archive";
 import { extensionOf, isObject, nonce } from "../util";
 import type * as DocxEdit from "../docx/edit";
-import { PptxPreview, pptxResourceRoots, shutdownPptx, sweepPptx } from "./pptx";
+import { pptxModule, pptxResourceRoots, shutdownPptxSession, sweepPptxAtStartup } from "./pptxHost";
 import { isProcessAlive, sessionDir, sweepSessions } from "./sessionCache";
 
 const KIND_BY_EXT: Record<string, string> = {
@@ -92,7 +92,9 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     const post: Post = (msg) => panel.webview.postMessage(msg);
     const postError = (err: unknown) => post({ type: "error", message: err instanceof Error ? err.message : String(err) });
     // PowerPoint decks: slides arrive as PNG URLs, so the deck bytes never reach the webview.
-    const pptx = kind === "pptx" ? new PptxPreview(this.context, panel, uri, (u) => this.readFile(u)) : undefined;
+    // The controller is a separate file (dist/pptx.js), loaded with the first deck.
+    const pptx =
+      kind === "pptx" ? new (pptxModule().PptxPreview)(this.context, panel, uri, (u) => this.readFile(u)) : undefined;
 
     const load = async () => {
       try {
@@ -493,7 +495,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
    */
   static async sweep(context: vscode.ExtensionContext): Promise<void> {
     await Promise.all([
-      sweepPptx(context).catch(() => undefined),
+      sweepPptxAtStartup(context).catch(() => undefined),
       sweepSessions(PreviewProvider.archiveCacheParent(context), isProcessAlive, { legacy: /^[0-9a-f]{12}$/ }).catch(
         () => undefined,
       ),
@@ -504,7 +506,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
   async shutdown(): Promise<void> {
     const archiveDir = sessionDir(PreviewProvider.archiveCacheParent(this.context), process.pid);
     await Promise.all([
-      shutdownPptx(this.context).catch(() => undefined),
+      shutdownPptxSession(this.context).catch(() => undefined),
       Promise.resolve(
         vscode.workspace.fs.delete(vscode.Uri.file(archiveDir), { recursive: true, useTrash: false }),
       ).catch(() => undefined),

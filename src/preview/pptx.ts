@@ -14,15 +14,13 @@ import {
   describeExportError,
   exportCacheKey,
   extractOutline,
-  isProcessAlive,
   openWithWindowsShell,
-  sessionDir,
   sweepExportLeftovers,
-  sweepSessions,
   WorkDir,
   wslToWindowsPath,
 } from "./powerpoint";
 import { isObject } from "../util";
+import { WORK_HINT, pptxCacheParent, pptxSessionDir, rememberedWorkDir } from "./pptxHost";
 import {
   SlideMediaItem,
   asSlideMedia,
@@ -33,40 +31,24 @@ import {
   scanSlideMedia,
 } from "./slideMedia";
 
-const CACHE_DIR = "pptx-cache";
 const EXPORT_WIDTH = 1920;
 /** How long deactivate waits for running exports to stop at their next slide. */
 const SHUTDOWN_WAIT_MS = 3_000;
-/** Cache folders written before caches were per session. */
-const LEGACY_ENTRY = /^[0-9a-f]{40}$/;
 
-function cacheParent(context: vscode.ExtensionContext): string {
-  return path.join(context.globalStorageUri.fsPath, CACHE_DIR);
-}
-
-/** This extension host's slide cache folder. Deleted on shutdown; swept at the next start if the host died. */
-export function pptxSessionDir(context: vscode.ExtensionContext): string {
-  return sessionDir(cacheParent(context), process.pid);
-}
-
-/** Webview resource roots for the cached slide images. Added to localResourceRoots by the provider. */
-export function pptxResourceRoots(context: vscode.ExtensionContext): vscode.Uri[] {
-  return [vscode.Uri.file(pptxSessionDir(context))];
-}
+export { pptxResourceRoots, pptxSessionDir } from "./pptxHost";
 
 function scriptPath(context: vscode.ExtensionContext): string {
   return path.join(context.extensionUri.fsPath, "dist", "export-slides.ps1");
 }
 
 /**
- * Where the Windows-side work folder is, remembered so the next start can sweep it without
+ * Remember where the Windows-side work folder is, so the next start can sweep it without
  * asking PowerShell for %TEMP% (on WSL that would cost a process start on every activation).
  */
-const WORK_HINT = "work.json";
 const workHintsWritten = new Map<string, string>();
 function rememberWorkDir(context: vscode.ExtensionContext, work: WorkDir): void {
   const text = JSON.stringify({ local: work.local, win: work.win });
-  const parent = cacheParent(context);
+  const parent = pptxCacheParent(context);
   if (workHintsWritten.get(parent) === text) return;
   workHintsWritten.set(parent, text);
   void fs.promises
@@ -75,16 +57,6 @@ function rememberWorkDir(context: vscode.ExtensionContext, work: WorkDir): void 
     .catch(() => {
       workHintsWritten.delete(parent);
     });
-}
-
-async function rememberedWorkDir(context: vscode.ExtensionContext): Promise<WorkDir | undefined> {
-  try {
-    const w = JSON.parse(await fs.promises.readFile(path.join(cacheParent(context), WORK_HINT), "utf8"));
-    if (typeof w?.local === "string" && typeof w?.win === "string" && path.basename(w.local) === "sve-pptx") return w;
-  } catch {
-    /* no export has run from this storage folder yet */
-  }
-  return undefined;
 }
 
 /** One cache per session folder (in practice one per extension host). */
@@ -122,19 +94,11 @@ export async function shutdownPptx(context: vscode.ExtensionContext, waitMs = SH
 }
 
 /**
- * Remove the cache folders of extension hosts that are gone (VS Code was killed), and their
- * deck copies and out folders on the Windows side: a deck such a host left open in PowerPoint
- * is closed and PowerPoint's settings are restored (see sweepExportLeftovers).
+ * The deck copies and out folders that dead hosts left on the Windows side: a deck such a
+ * host left open in PowerPoint is closed and PowerPoint's settings are restored (see
+ * sweepExportLeftovers). Called at startup by pptxHost.ts, only when out folders exist.
  */
-export async function sweepPptx(context: vscode.ExtensionContext): Promise<string[]> {
-  const [removed] = await Promise.all([
-    sweepSessions(cacheParent(context), isProcessAlive, { legacy: LEGACY_ENTRY }),
-    sweepWindowsLeftovers(context).catch(() => []),
-  ]);
-  return removed;
-}
-
-async function sweepWindowsLeftovers(context: vscode.ExtensionContext): Promise<string[]> {
+export async function sweepWindowsLeftovers(context: vscode.ExtensionContext): Promise<string[]> {
   // Outside Windows, only a folder an earlier export remembered: activation never probes
   // for PowerShell (or reads anything on the Windows side) when no deck was ever exported.
   const remembered = process.platform === "win32" ? undefined : await rememberedWorkDir(context);
