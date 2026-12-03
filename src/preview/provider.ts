@@ -4,7 +4,7 @@
 import * as vscode from "vscode";
 import * as path from "path";
 import { createHash } from "crypto";
-import { Archive, openArchive, planExtract, retryingOpener, safeSegments, textPreview } from "./archive";
+import { Archive, openArchive, planExtract, retryingOpener, safeSegments, textPreview, writeEntries } from "./archive";
 import { extensionOf, isObject, nonce } from "../util";
 import type * as DocxEdit from "../docx/edit";
 import { PptxPreview, pptxResourceRoots, shutdownPptx, sweepPptx } from "./pptx";
@@ -308,6 +308,11 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
       return;
     }
     const bytes = await archive.read(entryPath);
+    // The 7z and bsdtar readers may return more than the listed size (a repeated name, say).
+    if (bytes.length > MAX_ENTRY_PREVIEW) {
+      await post({ type: "entry", path: entryPath, view: "binary", size: bytes.length, note: "too large to preview" });
+      return;
+    }
     const mime = IMAGE_MIME[extensionOf(entryPath)];
     if (mime) {
       await post({ type: "entry", path: entryPath, view: "image", mime, bytes, size: bytes.length });
@@ -399,18 +404,19 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
 
     // One batched read for all files: reading entries one by one rescans the zip each time.
     const byPath = new Map(jobs.map((job) => [job.entry.path, job]));
-    let written = 0;
-    await vscode.window.withProgress(
+    // A file that cannot be written (a name too long, say) is counted and the rest still go.
+    const { written, failed, firstError } = await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: "Extracting", cancellable: true },
-      async (progress, token) => {
-        await archive.readMany(byPath.keys(), async (entryPath, data) => {
-          if (token.isCancellationRequested) return false;
-          const job = byPath.get(entryPath)!;
-          progress.report({ message: entryPath, increment: 100 / jobs.length });
-          await vscode.workspace.fs.writeFile(job.target, data);
-          written++;
-        });
-      },
+      (progress, token) =>
+        writeEntries(
+          archive,
+          byPath.keys(),
+          async (entryPath, data) => {
+            progress.report({ message: entryPath, increment: 100 / jobs.length });
+            await vscode.workspace.fs.writeFile(byPath.get(entryPath)!.target, data);
+          },
+          () => token.isCancellationRequested,
+        ),
     );
     let skipped = unsafe
       ? ` Skipped ${unsafe} entr${unsafe === 1 ? "y" : "ies"} whose path pointed outside the folder.`
@@ -418,7 +424,12 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     if (duplicates) {
       skipped += ` Skipped ${duplicates} entr${duplicates === 1 ? "y" : "ies"} whose name matched another one's on this file system.`;
     }
-    vscode.window.showInformationMessage(`Extracted ${written} file${written === 1 ? "" : "s"}.${skipped}`);
+    if (failed) {
+      skipped += ` ${failed} file${failed === 1 ? "" : "s"} could not be written (first error: ${firstError}).`;
+    }
+    const report = `Extracted ${written} file${written === 1 ? "" : "s"}.${skipped}`;
+    if (failed) vscode.window.showWarningMessage(report);
+    else vscode.window.showInformationMessage(report);
   }
 
   private html(webview: vscode.Webview, media: vscode.Uri, kind: string | undefined): string {

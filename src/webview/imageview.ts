@@ -174,7 +174,9 @@ export async function showImageViewer(
             el("div", { class: "error" }, el("strong", null, "Can't show this page. "), err instanceof Error ? err.message : String(err)),
           );
         }
-        if (initial) throw err;
+        // Only a failure that is still on screen replaces the viewer: not one the user
+        // paged away from, and not one from a viewer a newer load already replaced.
+        if (initial && !disposed && current === index) throw err;
         return;
       } finally {
         decoding.delete(index);

@@ -45,11 +45,20 @@ function newNode(name: string, path: string, dir: boolean): TreeNode {
   return { name, path, dir, children: new Map(), size: 0, files: 0, lower: path.toLowerCase(), hit: true };
 }
 
-/** Build the folder tree from flat entry paths and total up sizes and file counts. */
+/**
+ * Build the folder tree from flat entry paths and total up sizes and file counts.
+ * Children are keyed "name/" for folders and "name" for files, so a file and a
+ * folder of the same name both show. A path that repeats keeps its first entry,
+ * the copy the host reads. Nothing here recurses: paths can be thousands deep.
+ */
 export function buildTree(entries: ArchiveEntry[]): Tree {
   const root = newNode("", "", true);
+  /** Every node, each after its parent, and that parent. */
+  const order: TreeNode[] = [root];
+  const parents: TreeNode[] = [root];
   for (const entry of entries) {
-    // "./a", "/a" and "a" all land in the same folder "a/".
+    // "./a", "/a" and "a" all land in the same folder "a/"; "a\\" is a folder too.
+    const isDir = !!entry.dir || /[/\\]$/.test(entry.path);
     const parts = entry.path
       .replace(/\\/g, "/")
       .split("/")
@@ -58,40 +67,31 @@ export function buildTree(entries: ArchiveEntry[]): Tree {
     let path = "";
     for (let i = 0; i < parts.length; i++) {
       path += (path ? "/" : "") + parts[i];
-      const last = i === parts.length - 1;
-      let child = node.children.get(parts[i]);
+      const file = i === parts.length - 1 && !isDir;
+      const key = file ? parts[i] : parts[i] + "/";
+      let child = node.children.get(key);
       if (!child) {
-        // Folder paths end in "/", file paths are replaced by the raw entry path below.
-        child = newNode(parts[i], path + (last && !entry.dir ? "" : "/"), !last || !!entry.dir);
-        node.children.set(parts[i], child);
+        // Folder paths end in "/"; a file's path is the raw entry path, as the host knows it.
+        child = file ? newNode(parts[i], entry.path, false) : newNode(parts[i], path + "/", true);
+        node.children.set(key, child);
+        order.push(child);
+        parents.push(node);
       }
-      if (last) {
-        child.entry = entry;
-        if (!entry.dir) {
-          child.path = entry.path;
-          child.lower = entry.path.toLowerCase();
-        }
-      }
+      if (i === parts.length - 1 && !child.entry) child.entry = entry;
       node = child;
     }
   }
   const byPath = new Map<string, TreeNode>();
-  const total = (node: TreeNode): void => {
-    byPath.set(node.path, node);
-    if (!node.dir) {
-      node.size = node.entry?.size ?? 0;
-      node.files = 1;
-      return;
-    }
-    node.size = 0;
-    node.files = 0;
-    for (const child of node.children.values()) {
-      total(child);
-      node.size += child.size;
-      node.files += child.files;
-    }
-  };
-  total(root);
+  for (const node of order) {
+    if (!byPath.has(node.path)) byPath.set(node.path, node);
+    node.size = node.dir ? 0 : (node.entry?.size ?? 0);
+    node.files = node.dir ? 0 : 1;
+  }
+  // Children come after their parent in `order`, so a backward pass totals bottom-up.
+  for (let i = order.length - 1; i > 0; i--) {
+    parents[i].size += order[i].size;
+    parents[i].files += order[i].files;
+  }
   return { root, byPath };
 }
 
@@ -109,42 +109,58 @@ export function sortedChildren(node: TreeNode): TreeNode[] {
  * contains the filter or, for a folder, if anything under it does. One pass.
  */
 export function markMatches(node: TreeNode, filter: string): boolean {
-  let hit = !filter || node.lower.includes(filter);
-  for (const child of node.children.values()) {
-    if (markMatches(child, filter)) hit = true;
+  // Breadth-first order puts every node after its parent, so a backward pass
+  // passes a match up from children to parents.
+  const order: TreeNode[] = [node];
+  const parents: TreeNode[] = [node];
+  for (let i = 0; i < order.length; i++) {
+    const n = order[i];
+    n.hit = !filter || n.lower.includes(filter);
+    for (const child of n.children.values()) {
+      order.push(child);
+      parents.push(n);
+    }
   }
-  node.hit = hit;
-  return hit;
+  for (let i = order.length - 1; i > 0; i--) if (order[i].hit) parents[i].hit = true;
+  return node.hit;
 }
 
 /** The visible rows. While filtering, every folder with a match is open. */
 export function flatten(root: TreeNode, expanded: Set<string>, filter: string): Row[] {
   const rows: Row[] = [];
-  const walk = (node: TreeNode, depth: number) => {
-    for (const child of sortedChildren(node)) {
-      if (filter && !child.hit) continue;
-      const open = child.dir && (!!filter || expanded.has(child.path));
-      rows.push({ node: child, depth, open });
-      if (open) walk(child, depth + 1);
+  // An explicit stack instead of recursion; the rows come out in the same depth-first order.
+  const stack: { children: TreeNode[]; next: number }[] = [{ children: sortedChildren(root), next: 0 }];
+  while (stack.length) {
+    const top = stack[stack.length - 1];
+    if (top.next === top.children.length) {
+      stack.pop();
+      continue;
     }
-  };
-  walk(root, 0);
+    const child = top.children[top.next++];
+    if (filter && !child.hit) continue;
+    const open = child.dir && (!!filter || expanded.has(child.path));
+    rows.push({ node: child, depth: stack.length - 1, open });
+    if (open) stack.push({ children: sortedChildren(child), next: 0 });
+  }
   return rows;
 }
 
 /** Raw entry paths of every file selected, directly or through a selected folder, once each. */
 export function selectedFilePaths(byPath: Map<string, TreeNode>, selected: Iterable<string>): string[] {
   const out = new Set<string>();
-  const add = (node: TreeNode) => {
-    if (!node.dir) {
-      out.add(node.path);
-      return;
-    }
-    for (const child of node.children.values()) add(child);
-  };
+  const stack: TreeNode[] = [];
   for (const path of selected) {
     const node = byPath.get(path);
-    if (node) add(node);
+    if (node) stack.push(node);
+    while (stack.length) {
+      const n = stack.pop()!;
+      if (!n.dir) out.add(n.path);
+      else {
+        // Pushed in reverse, so files come out in the folder's own order.
+        const children = [...n.children.values()];
+        for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+      }
+    }
   }
   return [...out];
 }

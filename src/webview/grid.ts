@@ -326,8 +326,23 @@ function spacerRow(height: number, span: number): HTMLTableRowElement {
   return tr;
 }
 
+/** A message that stays in the status bar until the next click or key press. */
+let notice = "";
+
+function showNotice(text: string): void {
+  notice = text;
+  statusEl.textContent = text;
+}
+
+document.addEventListener("mousedown", () => (notice = ""), true);
+document.addEventListener("keydown", () => (notice = ""), true);
+
 function updateStatus(): void {
   updateFormulaBar();
+  if (notice) {
+    statusEl.textContent = notice;
+    return;
+  }
   const s = sheet();
   if (!s) {
     statusEl.textContent = "";
@@ -637,24 +652,34 @@ searchEl.addEventListener("keydown", (ev) => {
   ev.stopPropagation();
 });
 
-/** The cell the formula bar edits, fixed when it gains focus (header clicks move the cursor before it blurs). */
-let fxTarget: { sheet: number; r: number; c: number } | null = null;
+/**
+ * The cell the formula bar edits, fixed when it gains focus (header clicks move the
+ * cursor before it blurs). The sheet is also known by name, since an init (a revert,
+ * an undone sheet insert) can move or remove it while the user types.
+ */
+let fxTarget: { sheet: number; name: string; r: number; c: number; start: string } | null = null;
 
 /** Write the formula bar's text into its cell, if it changed. Leaving the bar commits, like Excel. */
 function commitFormulaBar(): void {
   const target = fxTarget;
   if (!fxInput || !target) return;
   const value = fxInput.value;
-  const s = sheets[target.sheet];
-  if (!s || !s.editable || (s.cells[target.r]?.[target.c] ?? "") === value) return;
+  const index = sheets[target.sheet]?.name === target.name ? target.sheet : sheets.findIndex((x) => x.name === target.name);
+  const s = sheets[index];
+  if (!s) {
+    if (value !== target.start) showNotice(`Edit discarded: the sheet "${target.name}" was removed.`);
+    return;
+  }
+  if (!s.editable || (s.cells[target.r]?.[target.c] ?? "") === value) return;
   setLocal(target.r, target.c, value, s);
-  vscode.postMessage({ type: "editCell", sheet: target.sheet, row: target.r, col: target.c, value });
-  if (target.sheet === active) render(true);
+  vscode.postMessage({ type: "editCell", sheet: index, row: target.r, col: target.c, value });
+  if (index === active) render(true);
 }
 
 if (fxInput) {
   fxInput.addEventListener("focus", () => {
-    fxTarget = { sheet: active, r: cursor.r, c: cursor.c };
+    const name = sheet()?.name ?? "";
+    fxTarget = { sheet: active, name, r: cursor.r, c: cursor.c, start: fxInput.value };
   });
   fxInput.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {

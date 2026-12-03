@@ -13,9 +13,16 @@ async function wasmBytes(msg: LoadMessage): Promise<Uint8Array> {
   if (msg.wasm) return msg.wasm;
   const url = document.querySelector<HTMLScriptElement>("script[data-wasm]")?.dataset.wasm;
   if (!url) throw new Error("The HEIF decoder is missing from this install.");
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`The HEIF decoder could not be loaded (HTTP ${response.status}).`);
-  return new Uint8Array(await response.arrayBuffer());
+  let body: ArrayBuffer;
+  try {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    body = await response.arrayBuffer();
+  } catch (err) {
+    // A network or CSP failure would otherwise show only "Failed to fetch".
+    throw new Error(`The HEIF decoder could not be loaded (${err instanceof Error ? err.message : String(err)}).`);
+  }
+  return new Uint8Array(body);
 }
 
 function startDecoder(wasm: Uint8Array): Promise<any> {

@@ -12,6 +12,7 @@ const {
   retryingOpener,
   safeSegments,
   textPreview,
+  writeEntries,
 } = loadTs("src/preview/archive.ts");
 
 const enc = new TextEncoder();
@@ -152,6 +153,128 @@ test("the listing is read once and entries are found by path", async () => {
   assert.equal(await a.list(), await a.list());
   assert.equal((await a.entry("dir3/file3.txt")).size, "content of 3".length);
   assert.equal(await a.entry("missing"), undefined);
+});
+
+/**
+ * A zip in which every name in `names` appears twice: first `small`, then
+ * `big`. Built from distinct names, then the second names are patched in the
+ * local headers and the central directory (same length, so offsets hold).
+ */
+function zipWithRepeatedNames(names, small, big) {
+  const files = {};
+  names.forEach((name, i) => {
+    files[name] = small(i);
+    files[name.replace(/^./, "#")] = big(i);
+  });
+  const bytes = zipSync(files, { level: 6 });
+  const text = Buffer.from(bytes).toString("latin1");
+  let patched = text;
+  for (const name of names) patched = patched.split(name.replace(/^./, "#")).join(name);
+  return new Uint8Array(Buffer.from(patched, "latin1"));
+}
+
+test("a repeated zip name reads only its first copy, within its listed size", async () => {
+  const names = ["a.png", "b.txt", "c.bin"];
+  const bytes = zipWithRepeatedNames(
+    names,
+    (i) => strToU8(`small ${i}`),
+    () => new Uint8Array(2 * 1024 * 1024),
+  );
+  const a = await open("zip", bytes);
+  assert.equal((await a.list()).length, 6, "both copies are listed");
+  for (const [i, name] of names.entries()) {
+    const entry = await a.entry(name);
+    assert.equal(entry.size, `small ${i}`.length, "entry() describes the first copy");
+    const data = await a.read(name);
+    assert.equal(data.length, entry.size, "read() returns the copy entry() describes");
+    assert.equal(new TextDecoder().decode(data), `small ${i}`);
+  }
+  const got = [];
+  await a.readMany(names, (path, data) => {
+    got.push([path, data.length]);
+  });
+  assert.deepEqual(got, names.map((n, i) => [n, `small ${i}`.length]), "readMany inflates no 2 MB copy");
+});
+
+test("zip folder entries written with a backslash are folders", async () => {
+  const bytes = zipSync({ "folder\\": new Uint8Array(), "folder\\b.txt": strToU8("b") });
+  const entries = await (await open("zip", bytes)).list();
+  assert.deepEqual(entries.map((e) => [e.path, e.dir]), [["folder\\", true], ["folder\\b.txt", false]]);
+  // Extract would otherwise write a file called "folder" and then fail on "folder/b.txt".
+  assert.deepEqual(planExtract(entries, undefined, false).jobs.map((j) => j.segments), [["folder", "b.txt"]]);
+});
+
+test("extract keeps going after a file that cannot be written and reports it", async () => {
+  const a = await open("zip", zipSync({ "1.txt": strToU8("1"), "2.txt": strToU8("2"), "3.txt": strToU8("3") }));
+  const written = [];
+  const result = await writeEntries(a, ["1.txt", "2.txt", "3.txt"], async (path) => {
+    if (path === "2.txt") throw new Error("ENAMETOOLONG: name too long");
+    written.push(path);
+  });
+  assert.deepEqual(written, ["1.txt", "3.txt"]);
+  assert.deepEqual(result, { written: 2, failed: 1, firstError: "ENAMETOOLONG: name too long" });
+  // Cancelling stops before the next file.
+  let n = 0;
+  const cancelled = await writeEntries(a, ["1.txt", "2.txt", "3.txt"], async () => void n++, () => n >= 1);
+  assert.equal(cancelled.written, 1);
+});
+
+// ---------------------------------------------------------------- 7z
+
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { execFileSync } = require("child_process");
+
+function find7z() {
+  for (const bin of ["7z", "7zz", "7za"]) {
+    try {
+      execFileSync(bin, ["i"], { stdio: "ignore" });
+      return bin;
+    } catch {}
+  }
+  return undefined;
+}
+const sevenZip = process.platform === "win32" ? undefined : find7z();
+
+test("7z readMany runs one 7-Zip process per batch, not one per entry", { skip: !sevenZip && "7-Zip is not installed" }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sve-7z-"));
+  const oldPath = process.env.PATH;
+  try {
+    const src = path.join(dir, "src");
+    fs.mkdirSync(path.join(src, "d"), { recursive: true });
+    const names = [];
+    for (let i = 0; i < 60; i++) {
+      const name = i % 3 ? `d/f${i}.txt` : `f${i}*?.txt`;
+      fs.writeFileSync(path.join(src, name), "x".repeat(i));
+      names.push(name);
+    }
+    const archive = path.join(dir, "t.7z");
+    execFileSync(sevenZip, ["a", "-bd", archive, "."], { cwd: src, stdio: "ignore" });
+    // A logging 7z in front of the real one counts the processes.
+    const bin = path.join(dir, "bin");
+    const log = path.join(dir, "calls.log");
+    fs.mkdirSync(bin);
+    const real = execFileSync("sh", ["-c", `command -v ${sevenZip}`]).toString().trim();
+    fs.writeFileSync(path.join(bin, "7z"), `#!/bin/sh\necho "$1" >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    process.env.PATH = `${bin}${path.delimiter}${oldPath}`;
+
+    const a = await openArchive("7z", archive, async () => new Uint8Array());
+    const files = (await a.list()).filter((e) => !e.dir).map((e) => e.path);
+    assert.equal(files.length, 60);
+    fs.writeFileSync(log, "");
+    const got = new Map();
+    await a.readMany(files, (p, data) => {
+      got.set(p, Buffer.from(data).toString());
+    });
+    assert.equal(got.size, 60);
+    for (const name of names) assert.equal(got.get(name), "x".repeat(Number(name.match(/f(\d+)/)[1])), name);
+    const calls = fs.readFileSync(log, "utf8").trim().split("\n");
+    assert.deepEqual(calls, ["e"], "one extract process for 60 small files");
+  } finally {
+    process.env.PATH = oldPath;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------- extract planning

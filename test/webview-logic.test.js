@@ -59,6 +59,66 @@ test("filtering 50,000 entries shows exactly the matching files", () => {
   assert.equal(tree.flatten(root, new Set(), "").length, 50);
 });
 
+test("a file and a folder with one name both show, and a repeated path keeps its first entry", () => {
+  for (const entries of [
+    [{ path: "a", size: 1 }, { path: "a/b.txt", size: 2 }],
+    [{ path: "a/b.txt", size: 2 }, { path: "a", size: 1 }],
+  ]) {
+    const { root, byPath } = tree.buildTree(entries);
+    assert.deepEqual(tree.flatten(root, new Set(["a/"]), "").map((r) => r.node.path), ["a/", "a/b.txt", "a"]);
+    assert.deepEqual(tree.selectedFilePaths(byPath, ["a/"]), ["a/b.txt"]);
+    assert.equal(root.files, 2);
+    assert.equal(root.size, 3);
+  }
+  // The host reads the first copy of a repeated name, so the row shows its size.
+  const { root } = tree.buildTree([{ path: "x.png", size: 58 }, { path: "x.png", size: 104857600 }]);
+  assert.equal(root.children.size, 1);
+  assert.equal(tree.sortedChildren(root)[0].size, 58);
+});
+
+test("a folder entry ending in a backslash is a folder, so the files in it can be reached", () => {
+  const { root, byPath } = tree.buildTree([
+    { path: "folder\\", size: 0, dir: false },
+    { path: "folder\\b.txt", size: 1, dir: false },
+  ]);
+  assert.deepEqual(tree.flatten(root, new Set(["folder/"]), "").map((r) => [r.node.path, r.node.dir]), [
+    ["folder/", true],
+    ["folder\\b.txt", false],
+  ]);
+  assert.deepEqual(tree.selectedFilePaths(byPath, ["folder/"]), ["folder\\b.txt"]);
+});
+
+test("a path 5,000 folders deep builds, filters, flattens and selects without overflowing the stack", () => {
+  const deep = Array.from({ length: 5000 }, (_, i) => `d${i}`).join("/") + "/leaf.txt";
+  const { root, byPath } = tree.buildTree([{ path: deep, size: 7 }, { path: "top.txt", size: 1 }]);
+  assert.equal(root.files, 2);
+  assert.equal(root.size, 8);
+  assert.equal(tree.markMatches(root, "leaf"), true);
+  const rows = tree.flatten(root, new Set(), "leaf");
+  assert.equal(rows.length, 5001);
+  assert.equal(rows[rows.length - 1].depth, 5000);
+  assert.deepEqual(tree.selectedFilePaths(byPath, ["d0/"]), [deep]);
+});
+
+test("rows keep depth-first order with folders first", () => {
+  const { root } = tree.buildTree([
+    { path: "b/2.txt", size: 1 },
+    { path: "a/x/1.txt", size: 1 },
+    { path: "a/0.txt", size: 1 },
+    { path: "z.txt", size: 1 },
+  ]);
+  const rows = tree.flatten(root, new Set(["a/", "a/x/", "b/"]), "");
+  assert.deepEqual(rows.map((r) => [r.node.path, r.depth]), [
+    ["a/", 0],
+    ["a/x/", 1],
+    ["a/x/1.txt", 2],
+    ["a/0.txt", 1],
+    ["b/", 0],
+    ["b/2.txt", 1],
+    ["z.txt", 0],
+  ]);
+});
+
 // ---------------------------------------------------------------- font tables
 
 /** DataView over bytes written by `fill`. */
@@ -137,4 +197,173 @@ test("a well-formed format 4 subtable still maps its characters", () => {
     v.setInt16(s + 26, 1); // idDelta[1]
   });
   assert.deepEqual(fonts.parseCmap(cmap), [0x41, 0x42, 0x43]);
+});
+
+// ---------------------------------------------------------------- webview scripts on a fake DOM
+
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { installDom } = require("./webview-logic-dom");
+
+/** Bundle a few webview exports into one module, so they share common.ts (and its one acquireVsCodeApi). */
+function loadWebview(exports) {
+  const root = path.join(__dirname, "..");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sve-entry-"));
+  const entry = path.join(dir, "entry.ts");
+  fs.writeFileSync(
+    entry,
+    Object.entries(exports)
+      .map(([file, names]) => `export { ${names.join(", ")} } from ${JSON.stringify(path.join(root, file))};`)
+      .join("\n"),
+  );
+  try {
+    return loadTs(entry);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Three pages whose decodes the test settles by hand. */
+function manualPages(document, tag) {
+  const settle = [];
+  const pages = [0, 1, 2].map((i) => ({
+    label: `p${i}`,
+    width: 10,
+    height: 10,
+    draw: () =>
+      new Promise((resolve, reject) => {
+        settle[i] = {
+          ok: () => {
+            const canvas = document.createElement("canvas");
+            canvas.dataset.page = `${tag}:${i}`;
+            resolve(canvas);
+          },
+          fail: (m) => reject(new Error(m)),
+        };
+      }),
+  }));
+  return { pages, settle };
+}
+
+const flushAll = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test("image viewer: a late failure of a page the user left does not replace the viewer", async () => {
+  const dom = installDom();
+  const { onLoad, showImageViewer } = loadWebview({
+    "src/webview/common.ts": ["onLoad"],
+    "src/webview/imageview.ts": ["showImageViewer"],
+  });
+  const { pages, settle } = manualPages(dom.document, "a");
+  onLoad(() => showImageViewer("a.heic", pages));
+  const loading = dom.message({ type: "load", name: "a.heic", ext: "heic", kind: "heic", bytes: new Uint8Array() });
+  await flushAll();
+  // Page 1 is still decoding when the user moves to page 2, which renders.
+  dom.fire(dom.document.body, "keydown", { key: "ArrowRight" });
+  await flushAll();
+  settle[1].ok();
+  await flushAll();
+  settle[0].fail("page0 failed late");
+  await loading;
+  const app = dom.document.getElementById("app");
+  assert.doesNotMatch(app.textContent, /Can't preview/);
+  assert.equal(app.querySelector("canvas")?.dataset.page, "a:1");
+});
+
+test("image viewer: a late failure from a viewer a reload replaced does not replace the new one", async () => {
+  const dom = installDom();
+  const { onLoad, showImageViewer } = loadWebview({
+    "src/webview/common.ts": ["onLoad"],
+    "src/webview/imageview.ts": ["showImageViewer"],
+  });
+  const loads = [];
+  onLoad(() => {
+    const load = manualPages(dom.document, String(loads.length));
+    loads.push(load);
+    return showImageViewer("b.heic", load.pages);
+  });
+  const msg = { type: "load", name: "b.heic", ext: "heic", kind: "heic", bytes: new Uint8Array() };
+  const first = dom.message(msg);
+  await flushAll();
+  const second = dom.message(msg);
+  await flushAll();
+  loads[1].settle[0].ok();
+  await second;
+  loads[0].settle[0].fail("stale load failed");
+  await first;
+  const app = dom.document.getElementById("app");
+  assert.doesNotMatch(app.textContent, /Can't preview/);
+  assert.equal(app.querySelector("canvas")?.dataset.page, "1:0");
+  // A failure of the page on screen still reaches onLoad and is shown.
+  const third = manualPages(dom.document, "c");
+  const shown = showImageViewer("c.heic", third.pages);
+  await flushAll();
+  third.settle[0].fail("broken");
+  await assert.rejects(shown, /broken/);
+});
+
+test("HEIC: a wasm fetch that fails outright says the decoder could not be loaded", async () => {
+  const dom = installDom();
+  const script = dom.document.createElement("script");
+  script.setAttribute("data-wasm", "https://file+.vscode-resource/libheif.wasm");
+  dom.document.body.append(script);
+  const realFetch = globalThis.fetch;
+  const realError = console.error;
+  globalThis.fetch = async () => {
+    throw new TypeError("Failed to fetch");
+  };
+  console.error = () => {};
+  try {
+    loadTs("src/webview/heic.ts");
+    await dom.message({ type: "load", name: "x.heic", ext: "heic", kind: "heic", bytes: new Uint8Array(4) });
+    assert.match(dom.document.getElementById("app").textContent, /The HEIF decoder could not be loaded \(Failed to fetch\)/);
+  } finally {
+    globalThis.fetch = realFetch;
+    console.error = realError;
+  }
+});
+
+/** Boot grid.ts on the fake DOM with the elements of the grid page. */
+function bootGrid(state) {
+  const ids = ["grid-wrap", "grid", "tabs", "filename", "status", "search", "matches", "matlabBtn", "fx", "fname", "addRow", "addCol", "delRow", "delCol"];
+  const dom = installDom({ ids, tags: { search: "input", fx: "input", matlabBtn: "button" }, state });
+  loadTs("src/webview/grid.ts");
+  const $ = (id) => dom.document.getElementById(id);
+  const click = (el) => {
+    // A click in the grid: mousedown (which moves focus, so the formula bar blurs), then mouseup.
+    dom.fire(el, "mousedown", { button: 0, shiftKey: false });
+    dom.fire(el, "mouseup", { button: 0 });
+  };
+  const init = (sheets) => dom.message({ type: "init", sheets, fileName: "f.xlsx", fileType: "xlsx" });
+  return { dom, $, click, init };
+}
+
+test("formula bar: text typed for a sheet that an init removed is reported, not silently dropped", async () => {
+  const { dom, $, click, init } = bootGrid({ active: 1 });
+  const S1 = () => ({ name: "S1", cells: [["a", "b"], ["c", "d"]], editable: true });
+  await init([S1(), { name: "S2", cells: [["x", "y"]], editable: true }]);
+  $("fx").focus();
+  $("fx").value = "lost?";
+  // A revert arrives without S2 while the user is still typing.
+  await init([S1()]);
+  click($("grid").querySelector('td[data-row="1"][data-col="1"]'));
+  assert.equal(dom.posted.filter((m) => m.type === "editCell").length, 0);
+  assert.match($("status").textContent, /Edit discarded: the sheet "S2" was removed/);
+  // The next click clears the notice.
+  click($("grid").querySelector('td[data-row="0"][data-col="0"]'));
+  assert.doesNotMatch($("status").textContent, /discarded/);
+});
+
+test("formula bar: an edit follows its sheet when an init moves the sheet to another index", async () => {
+  const { dom, $, init } = bootGrid({ active: 1 });
+  const S2 = () => ({ name: "S2", cells: [["x", "y"]], editable: true });
+  await init([{ name: "S1", cells: [["a"]], editable: true }, S2()]);
+  $("fx").focus();
+  $("fx").value = "kept";
+  await init([S2()]);
+  $("grid-wrap").focus();
+  assert.deepEqual(
+    dom.posted.filter((m) => m.type === "editCell").map((m) => [m.sheet, m.row, m.col, m.value]),
+    [[0, 0, 0, "kept"]],
+  );
 });

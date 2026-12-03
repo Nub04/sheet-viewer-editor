@@ -21,7 +21,10 @@ export interface Archive {
   format: string;
   /** All entries in archive order. Listed once and cached: do not modify the array. */
   list(): Promise<ArchiveEntry[]>;
-  /** The entry with exactly this path (the first one if the name repeats). */
+  /**
+   * The entry with exactly this path, the first copy if the name repeats. The zip
+   * and tar readers read that same copy, so its declared size bounds what they return.
+   */
   entry(path: string): Promise<ArchiveEntry | undefined>;
   read(path: string): Promise<Uint8Array>;
   /**
@@ -93,7 +96,8 @@ class ZipArchive extends BaseArchive {
     // The filter sees every entry's metadata; returning false skips inflating it.
     unzipSync(this.bytes, {
       filter: (f) => {
-        entries.push({ path: f.name, size: f.originalSize, packed: f.size, dir: f.name.endsWith("/") });
+        // Some Windows tools write folder entries with a backslash at the end.
+        entries.push({ path: f.name, size: f.originalSize, packed: f.size, dir: /[/\\]$/.test(f.name) });
         return false;
       },
     });
@@ -101,7 +105,9 @@ class ZipArchive extends BaseArchive {
   }
 
   async read(path: string): Promise<Uint8Array> {
-    const data = unzipSync(this.bytes, { filter: (f) => f.name === path })[path];
+    // A name can repeat. Only its first copy is inflated, the one entry() describes.
+    let found = false;
+    const data = unzipSync(this.bytes, { filter: (f) => !found && f.name === path && (found = true) })[path];
     if (!data) throw new Error(`${path} is not in the archive.`);
     return data;
   }
@@ -110,11 +116,13 @@ class ZipArchive extends BaseArchive {
    * Each unzipSync call walks the whole central directory, so reading entries one
    * by one costs O(n) each. Here one pass inflates a whole batch of entries, and a
    * batch holds at most READ_BATCH_BYTES of declared size, which bounds memory.
+   * A stored entry is copied at its packed size, so a batch counts the larger of the two.
+   * As in read(), only the first copy of a repeated name is inflated.
    */
   async readMany(paths: Iterable<string>, each: EachEntry): Promise<void> {
     const wanted = await this.wanted(paths);
     const sizes = new Map<string, number>();
-    for (const e of await this.list()) if (!sizes.has(e.path)) sizes.set(e.path, e.size);
+    for (const e of await this.list()) if (!sizes.has(e.path)) sizes.set(e.path, Math.max(e.size, e.packed ?? 0));
     let i = 0;
     while (i < wanted.length) {
       const batch = new Set<string>();
@@ -123,7 +131,8 @@ class ZipArchive extends BaseArchive {
         size += sizes.get(wanted[i]) ?? 0;
         batch.add(wanted[i++]);
       }
-      const files = unzipSync(this.bytes, { filter: (f) => batch.has(f.name) });
+      const pending = new Set(batch);
+      const files = unzipSync(this.bytes, { filter: (f) => pending.delete(f.name) });
       for (const name of batch) {
         const data = files[name];
         delete files[name];
@@ -341,7 +350,55 @@ class SevenZipArchive extends BaseArchive {
   async read(path: string) {
     return run(this.bin, ["e", "-so", "-spd", "--", this.file, path]);
   }
+
+  /**
+   * One 7-Zip process per batch instead of one per entry (each process also
+   * unpacks a solid block from its start). 7-Zip writes the files to stdout one
+   * after another in archive order, so the output is cut at the listed sizes. A
+   * batch holds at most READ_BATCH_BYTES and a command line Windows accepts. If
+   * the output does not add up (a repeated name, say), that batch is read entry
+   * by entry instead.
+   */
+  async readMany(paths: Iterable<string>, each: EachEntry): Promise<void> {
+    const wanted = await this.wanted(paths);
+    const sizes = new Map<string, number>();
+    for (const e of await this.list()) if (!sizes.has(e.path)) sizes.set(e.path, e.size);
+    let i = 0;
+    while (i < wanted.length) {
+      const batch: string[] = [];
+      let bytes = 0;
+      let chars = this.file.length;
+      while (i < wanted.length) {
+        const size = sizes.get(wanted[i]) ?? 0;
+        const len = wanted[i].length + 3;
+        if (batch.length > 0 && (bytes + size > READ_BATCH_BYTES || chars + len > MAX_COMMAND_CHARS)) break;
+        batch.push(wanted[i++]);
+        bytes += size;
+        chars += len;
+      }
+      let out: Buffer | undefined;
+      if (batch.length > 1) {
+        out = await run(this.bin, ["e", "-so", "-spd", "--", this.file, ...batch]).catch(() => undefined);
+        if (out && out.length !== bytes) out = undefined;
+      }
+      let offset = 0;
+      for (const path of batch) {
+        let data: Uint8Array;
+        if (out) {
+          const size = sizes.get(path) ?? 0;
+          data = out.subarray(offset, offset + size);
+          offset += size;
+        } else {
+          data = await this.read(path);
+        }
+        if ((await each(path, data)) === false) return;
+      }
+    }
+  }
 }
+
+/** Room for 7-Zip's arguments on a Windows command line (32,767 characters at most). */
+const MAX_COMMAND_CHARS = 24_000;
 
 class BsdtarArchive extends BaseArchive {
   constructor(
@@ -460,6 +517,37 @@ export function planExtract(all: ArchiveEntry[], paths: string[] | undefined, ca
     jobs.push({ entry, segments });
   }
   return { jobs, unsafe, duplicates };
+}
+
+export interface WriteResult {
+  written: number;
+  /** Entries read but not written (a name too long for the disk, say). */
+  failed: number;
+  firstError?: string;
+}
+
+/**
+ * Read `paths` in one batched pass and hand each file to `write`. A failed write
+ * is counted and the rest still go; `cancelled` is checked before every file.
+ */
+export async function writeEntries(
+  archive: Archive,
+  paths: Iterable<string>,
+  write: (path: string, data: Uint8Array) => Promise<void>,
+  cancelled: () => boolean = () => false,
+): Promise<WriteResult> {
+  const result: WriteResult = { written: 0, failed: 0 };
+  await archive.readMany(paths, async (path, data) => {
+    if (cancelled()) return false;
+    try {
+      await write(path, data);
+      result.written++;
+    } catch (err) {
+      result.failed++;
+      result.firstError ??= err instanceof Error ? err.message : String(err);
+    }
+  });
+  return result;
 }
 
 /**
