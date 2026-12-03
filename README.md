@@ -156,7 +156,7 @@ In VS Code: open the Extensions view → `…` menu → **Install from VSIX…**
 Or from a terminal:
 
 ```bash
-code --install-extension sheet-viewer-editor-0.5.0.vsix
+code --install-extension sheet-viewer-editor-0.5.1.vsix
 ```
 
 ## Notes & limitations
@@ -184,6 +184,27 @@ code --install-extension sheet-viewer-editor-0.5.0.vsix
   and video playback need **Edit in PowerPoint**. Password-protected decks are
   not sent to PowerPoint. ICNS entries stored as JPEG 2000 are skipped, and WOFF2
   fonts show their rendering but not their character list.
+
+## Performance
+
+Bitwise operators alone do not speed up much in JavaScript. The gains come from packing whole numbers into one value and from compact arrays, so every change in the 0.5.1 pass was benchmarked before and after, and any change without a measurable gain was reverted. The search looked at the code that runs once per cell, per byte, or per sample. The figures below come from generated 50,000-row files on one WSL2 machine, best of several runs.
+
+| What | 0.5.0 | 0.5.1 |
+|------|------:|------:|
+| Parse a 50,000 x 10 CSV | 45.6 ms | 11.2 ms |
+| Memory kept by that CSV (JS heap) | 42.7 MB | 20.4 MB |
+| Process memory with that CSV open | 166 MB | 94 MB |
+| Save an edited 1000 x 500 `.mat` variable | 176 ms | 29 ms |
+| Peak process memory during that save | 536 MB | 143 MB |
+| Memory kept by an open `.mat` (JS heap) | 38.7 MB | 29.1 MB |
+| Memory kept by a 50,000-row `.xlsx` with shared strings | 46.6 MB | 33.8 MB |
+| Find with 167,463 matches | 95.9 ms | 21.3 ms |
+| Memory kept by those matches | 20.4 MB | 6.3 MB |
+| Checksum a 20 MB Word package on save | 31 ms | 1.5 ms |
+
+Search matches are stored as one number per cell, `row * width + col`. It is plain arithmetic, not a bit shift, because an Excel address needs 34 bits and JavaScript bit operators work on 32. A test checks a key above 2^32.
+
+A 50,000-row `.xlsx` still peaks near 290 MB of process memory while SheetJS reads it; only about 36 MB of that stays in the JS heap afterwards. These changes were tried and reverted because they made no measurable difference: numeric keys for the formula cache, one shared key string, the SheetJS `cellText` and `cellHTML` options, pre-sized `.mat` rows, and reading the workbook layout before the cells.
 
 ## Building from source
 

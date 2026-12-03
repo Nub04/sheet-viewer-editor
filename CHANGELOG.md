@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1
+
+- Faster and smaller, measured on 50,000-row files: CSV opens in about a quarter of the time and keeps half the memory, saving an edited `.mat` variable is about 6 times faster with a peak of 143 MB instead of 536 MB, an open `.mat` keeps 25% less memory, and an `.xlsx` with shared strings keeps 27% less. Find with many matches is about 4 times faster and holds a third of the memory. The Word save checksum uses Node's built-in CRC-32. The README's Performance section has the figures and the changes that were tried and reverted.
+
 ## 0.5.0
 
 - **PowerPoint slides come from PowerPoint.** On Windows, and in a WSL window on a Windows machine, the preview asks the installed PowerPoint to export each slide as an image, so slides look the same as in PowerPoint. The 1.1 MB JavaScript slide renderer is gone; the PowerPoint view is now a 12 KB script. Without PowerPoint the preview shows each slide's text.
