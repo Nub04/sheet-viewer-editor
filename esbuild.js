@@ -14,7 +14,7 @@ const webviewOut = path.join(dist, "webview");
 const WEBVIEWS = [
   "grid",
   "docx",
-  // "pptx" (rebuilt in the PowerPoint task)
+  "pptx",
   "epub",
   "xmind",
   "font",
@@ -29,7 +29,7 @@ const WEBVIEWS = [
 const STYLES = {
   grid: ["css/grid.css"],
   docx: ["common.css", "css/docx.css"],
-  // pptx: added in the PowerPoint task
+  pptx: ["common.css", "css/pptx.css"],
   epub: ["common.css", "css/epub.css"],
   xmind: ["common.css", "css/xmind.css"],
   font: ["common.css", "css/font.css"],
@@ -50,6 +50,21 @@ const shared = {
 };
 
 const builds = [
+  ...(production
+    ? []
+    : [
+        {
+          // Host-side PowerPoint helpers as a plain CommonJS file, so the tests can
+          // load them without VS Code. Not shipped in the production build.
+          ...shared,
+          entryPoints: { powerpoint: "src/preview/powerpoint.ts" },
+          outdir: dist,
+          format: "cjs",
+          platform: "node",
+          target: "node18",
+          external: [],
+        },
+      ]),
   {
     // Extension host. SheetJS and the Word editor are separate files loaded
     // on first use, so activation stays small.
@@ -91,6 +106,8 @@ function copyStatic() {
   const heif = path.join(root, "node_modules", "libheif-js", "libheif-wasm");
   fs.copyFileSync(path.join(heif, "libheif.js"), path.join(webviewOut, "libheif.js"));
   fs.copyFileSync(path.join(heif, "libheif.wasm"), path.join(webviewOut, "libheif.wasm"));
+  // Slide exporter: shipped next to the extension bundle, run by the host through PowerShell.
+  fs.copyFileSync(path.join(root, "scripts", "export-slides.ps1"), path.join(dist, "export-slides.ps1"));
   for (const [name, parts] of Object.entries(STYLES)) {
     let css = parts.map((p) => fs.readFileSync(path.join(media, p), "utf8")).join("\n");
     if (production) css = css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s*\n\s*/g, "\n");

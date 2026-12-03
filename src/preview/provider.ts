@@ -6,6 +6,7 @@ import * as path from "path";
 import { createHash } from "crypto";
 import { Archive, openArchive, safeSegments } from "./archive";
 import { extensionOf, isObject, nonce } from "../util";
+import type * as DocxEdit from "../docx/edit";
 
 const KIND_BY_EXT: Record<string, string> = {
   docx: "docx",
@@ -112,6 +113,93 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
       }
     };
 
+    // Word "Edit text". The listing and the save both carry a digest of the file
+    // bytes, so a save never overwrites a file that changed after it was listed.
+    const docxEditor = (): typeof DocxEdit => require(path.join(__dirname, "docxedit.js"));
+    const documentFile = (): DocxEdit.DocumentFile => ({
+      read: () => this.readFile(uri),
+      write: async (bytes) => vscode.workspace.fs.writeFile(uri, bytes),
+    });
+    // The most recent save, kept in memory so that it can be undone. Only that save can be undone.
+    let lastSave: DocxEdit.SavedVersion | undefined;
+
+    const sendParagraphs = async () => {
+      try {
+        const bytes = await this.readFile(uri);
+        const edit = docxEditor();
+        await post({ type: "docxParas", paras: await edit.listParas(bytes), digest: edit.documentDigest(bytes) });
+      } catch (err) {
+        // The reason shows in the edit panel; the document preview is left as it is.
+        await post({ type: "docxParas", paras: [], digest: "", error: err instanceof Error ? err.message : String(err) });
+      }
+    };
+
+    const restoreSave = async (version: DocxEdit.SavedVersion) => {
+      if (lastSave !== version) {
+        void vscode.window.showInformationMessage("Only the most recent save can be undone.");
+        return;
+      }
+      try {
+        if ((await docxEditor().restoreVersion(documentFile(), version)) === "changed") {
+          void vscode.window.showWarningMessage(`${name} changed after it was saved, so the save was not undone.`);
+          return;
+        }
+        lastSave = undefined;
+        await load();
+      } catch (err) {
+        void vscode.window
+          .showErrorMessage(`Could not restore ${name}: ${err instanceof Error ? err.message : String(err)}`, "Try again")
+          .then((choice) => {
+            if (choice === "Try again") return restoreSave(version);
+          });
+      }
+    };
+
+    const saveParagraphs = async (edits: Record<string, unknown>, digest: unknown) => {
+      try {
+        const result = await docxEditor().saveParagraphEdits(documentFile(), edits, digest);
+        switch (result.status) {
+          case "unchanged":
+            await post({ type: "docxSaved", ok: true });
+            return;
+          case "stale":
+            await sendParagraphs();
+            await post({
+              type: "docxSaved",
+              ok: false,
+              message: "The file changed on disk after its text was listed, so nothing was saved. The list has been reloaded.",
+            });
+            return;
+          case "saved": {
+            const { version } = result;
+            lastSave = version;
+            await post({ type: "docxSaved", ok: true });
+            // Not awaited: the save is complete, and the offer to undo stays up while the user keeps working.
+            void vscode.window.showInformationMessage(`Saved ${name}.`, "Undo save").then((choice) => {
+              if (choice === "Undo save") return restoreSave(version);
+            });
+            return;
+          }
+          case "failed": {
+            const { version } = result;
+            if (version) {
+              // The write failed part way and the previous bytes could not be put back: offer to restore them.
+              lastSave = version;
+              void vscode.window
+                .showErrorMessage(`Saving ${name} failed partway: ${result.message}`, "Restore previous version")
+                .then((choice) => {
+                  if (choice === "Restore previous version") return restoreSave(version);
+                });
+            }
+            await post({ type: "docxSaved", ok: false, message: result.message });
+            return;
+          }
+        }
+      } catch (err) {
+        await post({ type: "docxSaved", ok: false, message: err instanceof Error ? err.message : String(err) });
+      }
+    };
+
     const messageSub = panel.webview.onDidReceiveMessage(async (msg) => {
       if (!isObject(msg) || typeof msg.type !== "string") return;
       try {
@@ -120,17 +208,10 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
             await load();
             break;
           case "docxParas":
-            if (kind === "docx") {
-              const edit = require(path.join(__dirname, "docxedit.js"));
-              await post({ type: "docxParas", paras: await edit.listParas(await this.readFile(uri)) });
-            }
+            if (kind === "docx") await sendParagraphs();
             break;
           case "docxSave":
-            if (kind === "docx" && isObject(msg.edits)) {
-              const edit = require(path.join(__dirname, "docxedit.js"));
-              await vscode.workspace.fs.writeFile(uri, await edit.applyEdits(await this.readFile(uri), msg.edits));
-              vscode.window.setStatusBarMessage("Saved " + name, 4000);
-            }
+            if (kind === "docx" && isObject(msg.edits)) await saveParagraphs(msg.edits, msg.digest);
             break;
           case "entry":
             if (kind === "archive" && typeof msg.path === "string") await this.previewEntry(await getArchive(), msg.path, post);

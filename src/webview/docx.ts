@@ -3,7 +3,7 @@ import { renderAsync } from "docx-preview";
 import { app, button, el, getState, onLoad, saveState, toolbar, vscode } from "./common";
 import { installTextEditor } from "./docxedit";
 
-installTextEditor();
+const textEditor = installTextEditor();
 
 onLoad(async (msg) => {
   const saved = getState();
@@ -12,6 +12,7 @@ onLoad(async (msg) => {
   const { bar, right } = toolbar(msg.name);
   const zoomLabel = el("span", { class: "tb-label" });
   right.append(
+    button("✎ Edit text", "Edit the text of this document", () => textEditor.open()),
     button("−", "Zoom out", () => setZoom(zoom / 1.1)),
     zoomLabel,
     button("+", "Zoom in", () => setZoom(zoom * 1.1)),

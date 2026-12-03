@@ -30,6 +30,9 @@ export class SheetDocument implements vscode.CustomDocument {
   /** Fires when the model changed outside the webview (undo, redo, revert, paste, structure). */
   readonly onModelChanged = this._onModelChanged.event;
 
+  /** Each kind of warning is shown at most once per document, so one cannot hide the other. */
+  private readonly shownWarnings = new Set<string>();
+
   private constructor(
     readonly uri: vscode.Uri,
     public model: Model,
@@ -75,7 +78,17 @@ export class SheetDocument implements vscode.CustomDocument {
     const wb = workbook();
     const type = wb.fileTypeOf(target.path);
     const model = wb.FILE_TYPES.has(type) ? wb.retarget(this.model, type) : this.model;
-    await vscode.workspace.fs.writeFile(target, wb.serializeModel(model));
+    const result = wb.serializeModel(model);
+    await vscode.workspace.fs.writeFile(target, result.bytes);
+    if (result.warning) this.warnOnce("formatting", result.warning);
+    if (result.formulaWarning) this.warnOnce("formula", result.formulaWarning);
+  }
+
+  private warnOnce(kind: string, message: string): void {
+    if (this.shownWarnings.has(kind)) return;
+    this.shownWarnings.add(kind);
+    // Not awaited: the save should not wait for the user to dismiss the message.
+    void vscode.window.showWarningMessage(message);
   }
 
   async revert(): Promise<void> {
@@ -85,7 +98,9 @@ export class SheetDocument implements vscode.CustomDocument {
   }
 
   async backup(destination: vscode.Uri): Promise<vscode.CustomDocumentBackup> {
-    await vscode.workspace.fs.writeFile(destination, workbook().serializeModel(this.model));
+    // An .xlsx/.xlsm backup holds the original package and the cell text, so restoring it is exact
+    // and later saves still keep the formatting. Other formats back up as a normal save.
+    await vscode.workspace.fs.writeFile(destination, workbook().backupBytes(this.model));
     return {
       id: destination.toString(),
       delete: async () => {
@@ -259,33 +274,18 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     if (op !== "addRow" && op !== "addCol" && op !== "delRow" && op !== "delCol") return;
     if ((op === "delRow" || op === "delCol") && index === undefined) return;
     const before = sheet.cells.map((r) => r.slice());
-    const after = sheet.cells.map((r) => r.slice());
-    const width = after.reduce((m, r) => Math.max(m, r.length), 1);
-    switch (op as StructuralOp) {
-      case "addRow": {
-        const at = Math.min(index ?? after.length, after.length);
-        after.splice(at, 0, new Array(after[0]?.length || width).fill(""));
-        break;
-      }
-      case "addCol": {
-        const at = Math.min(index ?? width, width);
-        for (const r of after) if (at <= r.length) r.splice(at, 0, "");
-        break;
-      }
-      case "delRow":
-        if (after.length > 1 && index! < after.length) after.splice(index!, 1);
-        break;
-      case "delCol":
-        if (width > 1 && index! < width) for (const r of after) if (index! < r.length) r.splice(index!, 1);
-        break;
-    }
+    const { cells: after, movesCells } = workbook().structuralEdit(before, op as StructuralOp, index);
+    // Cells that moved are counted, so the next save rewrites this sheet instead of patching it.
+    const shift = movesCells ? 1 : 0;
     doc.applyEdit({
       label: op,
       redo: () => {
         sheet.cells = after.map((r) => r.slice());
+        sheet.shifts = (sheet.shifts ?? 0) + shift;
       },
       undo: () => {
         sheet.cells = before.map((r) => r.slice());
+        sheet.shifts = (sheet.shifts ?? 0) - shift;
       },
     });
     doc.notifyModelChanged();

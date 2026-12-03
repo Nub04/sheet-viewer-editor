@@ -195,17 +195,15 @@
     "build": "node esbuild.js --production",
     "watch": "node esbuild.js --watch",
     "typecheck": "tsc -p .",
-    "test": "node esbuild.js && node --test test/",
+    "test": "node esbuild.js && node --test \"test/*.test.js\"",
     "package": "vsce package --no-dependencies --allow-missing-repository"
   },
   "dependencies": {
     "ag-psd": "31.0.3",
-    "chart.js": "4.5.1",
     "docx-preview": "0.4.1",
     "fflate": "0.8.3",
     "jszip": "3.10.2",
     "libheif-js": "1.23.5",
-    "pptxviewjs": "1.1.9",
     "utif": "3.1.0",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },

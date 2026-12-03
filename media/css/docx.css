@@ -12,3 +12,120 @@
 .docx-pages a {
   cursor: pointer;
 }
+
+/* "Edit text" panel: a full-window overlay over the preview. */
+#dx-panel {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: none;
+  flex-direction: column;
+  background: var(--vscode-editor-background, #1e1e1e);
+  color: var(--vscode-foreground, #cccccc);
+  font-family: var(--vscode-font-family, sans-serif);
+  font-size: var(--vscode-font-size, 13px);
+}
+#dx-panel.open {
+  display: flex;
+}
+#dx-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--vscode-panel-border, #3c3c3c);
+  background: var(--vscode-editorWidget-background, #252526);
+}
+#dx-head b {
+  flex: 1;
+}
+#dx-head button {
+  border: none;
+  border-radius: 3px;
+  padding: 4px 12px;
+  cursor: pointer;
+  font-size: 12px;
+  background: var(--vscode-button-secondaryBackground, #3a3d41);
+  color: var(--vscode-button-secondaryForeground, #fff);
+}
+#dx-head button.primary {
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #fff);
+}
+#dx-head button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+#dx-find {
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, #3c3c3c);
+  border-radius: 3px;
+  padding: 3px 6px;
+  width: 180px;
+}
+#dx-status {
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+  max-width: 420px;
+}
+#dx-status.error {
+  color: var(--vscode-errorForeground, #f48771);
+}
+#dx-list {
+  flex: 1;
+  overflow: auto;
+  padding: 10px 14px;
+}
+.dx-row {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 6px;
+  align-items: flex-start;
+}
+.dx-row.hide {
+  display: none;
+}
+.dx-tag {
+  flex: 0 0 110px;
+  opacity: 0.55;
+  font-size: 11px;
+  padding-top: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dx-main {
+  flex: 1;
+  min-width: 0;
+}
+.dx-row textarea {
+  box-sizing: border-box;
+  width: 100%;
+  resize: vertical;
+  min-height: 28px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, #3c3c3c);
+  border-radius: 3px;
+  padding: 4px 6px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: inherit;
+}
+.dx-row textarea.changed {
+  border-color: var(--vscode-focusBorder, #007fd4);
+}
+.dx-row.locked textarea {
+  opacity: 0.6;
+  cursor: default;
+}
+.dx-lock {
+  font-size: 11px;
+  opacity: 0.7;
+  padding: 2px 2px 0;
+}
+#dx-note {
+  opacity: 0.7;
+  padding: 0 12px 8px;
+  font-size: 12px;
+}

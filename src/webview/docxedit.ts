@@ -1,99 +1,128 @@
-// "Edit text" panel for the Word preview: lists every paragraph in a text box;
-// changed paragraphs are sent to the host, which writes them into the file.
-import { vscode } from "./common";
+// "Edit text" panel for the Word preview. Each paragraph is a box. The changed
+// boxes go to the host, which rewrites only the changed characters and keeps
+// the formatting of the rest. The panel stays open until the host confirms the
+// save, so a refused save leaves the user's edits in place to read.
+import type { Paragraph } from "../docx/edit";
+import { el, vscode } from "./common";
 
-const CSS = `
-#dx-btn{position:fixed;top:8px;right:14px;z-index:50;background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff);border:none;border-radius:3px;padding:4px 12px;cursor:pointer;font-size:12px}
-#dx-btn:hover{background:var(--vscode-button-hoverBackground,#1177bb)}
-#dx-panel{position:fixed;inset:0;z-index:60;display:none;flex-direction:column;background:var(--vscode-editor-background);color:var(--vscode-foreground);font-family:var(--vscode-font-family,sans-serif);font-size:var(--vscode-font-size,13px)}
-#dx-panel.open{display:flex}
-#dx-head{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--vscode-panel-border,#3c3c3c);background:var(--vscode-editorWidget-background,#252526)}
-#dx-head b{flex:1}
-#dx-head button{border:none;border-radius:3px;padding:4px 12px;cursor:pointer;font-size:12px;background:var(--vscode-button-secondaryBackground,#3a3d41);color:var(--vscode-button-secondaryForeground,#fff)}
-#dx-head button.primary{background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff)}
-#dx-find{background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border,#3c3c3c);border-radius:3px;padding:3px 6px;width:180px}
-#dx-list{flex:1;overflow:auto;padding:10px 14px}
-.dx-row{display:flex;gap:8px;margin-bottom:6px;align-items:flex-start}
-.dx-tag{flex:0 0 110px;opacity:.55;font-size:11px;padding-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dx-row textarea{flex:1;resize:vertical;min-height:28px;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border,#3c3c3c);border-radius:3px;padding:4px 6px;font-family:var(--vscode-editor-font-family,monospace);font-size:inherit}
-.dx-row textarea.changed{border-color:var(--vscode-focusBorder,#007fd4)}
-.dx-row.hide{display:none}
-#dx-note{opacity:.7;padding:0 12px 8px;font-size:12px}`;
-
-interface Paragraph {
-  i: number;
-  text: string;
-  style: string;
-  lock: boolean;
+export interface TextEditor {
+  /** Ask the host for the paragraphs; the panel opens when they arrive. */
+  open(): void;
 }
 
-export function installTextEditor(): void {
-  const style = document.createElement("style");
-  style.textContent = CSS;
-  document.head.appendChild(style);
+const NOTE =
+  "Each box is one paragraph. Only the characters you change are rewritten. Formatting is kept everywhere else, including bold, italic and links. Where the change starts, the new text takes the formatting of the text before it. Pictures, footnote marks, tracked deletions and fields are not changed by an edit that spans them, so edit each side separately. Boxes marked read-only cannot be edited safely, and the reason is shown. Edits are written straight to the file, and the last save can be undone.";
 
-  const btn = document.createElement("button");
-  btn.id = "dx-btn";
-  btn.textContent = "✎ Edit text";
-  btn.title = "Edit the text of this document";
-  const panel = document.createElement("div");
-  panel.id = "dx-panel";
-  panel.innerHTML =
-    '<div id="dx-head"><b>Edit text</b><input id="dx-find" placeholder="Filter…"><button id="dx-cancel">Cancel</button><button id="dx-save" class="primary">Save to file</button></div>' +
-    "<div id=\"dx-note\">Each box is one paragraph. Styles, tables, images and page layout stay as they are. Formatting inside an edited paragraph (bold or italic words) is reduced to the first run's formatting.</div><div id=\"dx-list\"></div>";
-  document.body.append(btn, panel);
+/** Installs the panel once (the page is loaded once) and returns the opener for the toolbar button. */
+export function installTextEditor(): TextEditor {
+  const panel = el("div", { id: "dx-panel" });
+  const find = el("input", { id: "dx-find", placeholder: "Filter…" });
+  const status = el("span", { id: "dx-status", role: "status" });
+  const cancel = el("button", { id: "dx-cancel" }, "Cancel");
+  const save = el("button", { id: "dx-save", class: "primary" }, "Save to file");
+  const list = el("div", { id: "dx-list" });
+  panel.append(
+    el("div", { id: "dx-head" }, el("b", null, "Edit text"), find, status, cancel, save),
+    el("div", { id: "dx-note" }, NOTE),
+    list,
+  );
+  document.body.append(panel);
 
-  btn.addEventListener("click", () => vscode.postMessage({ type: "docxParas" }));
+  // Digest of the file bytes the paragraphs were listed from. The host refuses to save over a different file.
+  let listedDigest = "";
 
-  window.addEventListener("message", (ev) => {
-    const msg = ev.data;
-    if (!msg || msg.type !== "docxParas") return;
-    showParagraphs(panel, (msg.paras || []) as Paragraph[]);
-  });
+  const close = () => panel.classList.remove("open");
 
-  // Filter rows by their current text.
-  panel.addEventListener("input", (ev) => {
-    const target = ev.target as HTMLInputElement;
-    if (target.id !== "dx-find") return;
-    const q = target.value.toLowerCase();
-    panel.querySelectorAll<HTMLElement>(".dx-row").forEach((row) => {
-      const text = row.querySelector("textarea")!.value.toLowerCase();
-      row.classList.toggle("hide", !!q && !text.includes(q));
+  function setStatus(text: string, isError = false): void {
+    status.textContent = text;
+    status.classList.toggle("error", isError);
+  }
+
+  function saveEdits(): void {
+    const edits: Record<string, string> = {};
+    list.querySelectorAll<HTMLTextAreaElement>("textarea.changed").forEach((ta) => {
+      edits[ta.dataset.i!] = ta.value;
     });
-  });
-
-  panel.addEventListener("click", (ev) => {
-    const id = (ev.target as HTMLElement).id;
-    if (id === "dx-cancel") panel.classList.remove("open");
-    if (id === "dx-save") {
-      const edits: Record<string, string> = {};
-      panel.querySelectorAll<HTMLTextAreaElement>("textarea.changed").forEach((ta) => {
-        edits[ta.dataset.i!] = ta.value;
-      });
-      if (Object.keys(edits).length) vscode.postMessage({ type: "docxSave", edits });
-      panel.classList.remove("open");
+    if (Object.keys(edits).length === 0) {
+      close();
+      return;
     }
-  });
-}
+    save.disabled = true;
+    setStatus("Saving…");
+    vscode.postMessage({ type: "docxSave", edits, digest: listedDigest });
+  }
 
-function showParagraphs(panel: HTMLElement, paras: Paragraph[]): void {
-  const list = panel.querySelector("#dx-list")!;
-  list.textContent = "";
-  for (const p of paras) {
-    if (p.lock) continue;
-    const row = document.createElement("div");
-    row.className = "dx-row";
-    const tag = document.createElement("div");
-    tag.className = "dx-tag";
-    tag.textContent = p.style || "Normal";
+  /** A row for one paragraph. `typed` is text the user had entered before a reload. */
+  function row(p: Paragraph, typed?: string): HTMLElement {
     const ta = document.createElement("textarea");
-    ta.value = p.text;
+    ta.value = typed ?? p.text;
+    ta.readOnly = p.lock;
     ta.dataset.i = String(p.i);
     ta.dataset.orig = p.text;
     ta.rows = Math.max(1, Math.min(12, Math.ceil(p.text.length / 90) + (p.text.split("\n").length - 1)));
+    ta.classList.toggle("changed", ta.value !== p.text);
     ta.addEventListener("input", () => ta.classList.toggle("changed", ta.value !== ta.dataset.orig));
-    row.append(tag, ta);
-    list.append(row);
+
+    const main = el("div", { class: "dx-main" }, ta);
+    if (p.lock) main.append(el("div", { class: "dx-lock" }, `Read only, because ${p.reason ?? "it cannot be edited safely"}`));
+    const label = p.style || "Normal";
+    return el("div", { class: p.lock ? "dx-row locked" : "dx-row" }, el("div", { class: "dx-tag", title: label }, label), main);
   }
-  panel.classList.add("open");
+
+  /**
+   * Rebuild the list from the host. When the panel is already open (a refused
+   * save reloads it), text the user typed is kept for paragraphs that did not change.
+   */
+  function showParagraphs(paras: Paragraph[], digest: string, error?: string): void {
+    const wasOpen = panel.classList.contains("open");
+    const typed = new Map<string, { original: string; value: string }>();
+    if (wasOpen) {
+      list.querySelectorAll<HTMLTextAreaElement>("textarea.changed").forEach((ta) => {
+        typed.set(ta.dataset.i!, { original: ta.dataset.orig!, value: ta.value });
+      });
+    }
+    listedDigest = digest;
+    list.textContent = "";
+    find.value = "";
+    for (const p of paras) {
+      const kept = typed.get(String(p.i));
+      list.append(row(p, kept && kept.original === p.text ? kept.value : undefined));
+    }
+    setStatus(error ?? "", error !== undefined);
+    panel.classList.add("open");
+  }
+
+  // Result of a save. Success closes the panel; a refusal keeps it open with the reason.
+  function finishSave(result: { ok: boolean; message?: string }): void {
+    save.disabled = false;
+    if (result.ok) close();
+    else setStatus(result.message ?? "The save failed.", true);
+  }
+
+  cancel.addEventListener("click", close);
+  save.addEventListener("click", saveEdits);
+  panel.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") close();
+  });
+
+  // Filter rows by their current text.
+  find.addEventListener("input", () => {
+    const q = find.value.toLowerCase();
+    list.querySelectorAll<HTMLElement>(".dx-row").forEach((rowEl) => {
+      const text = rowEl.querySelector("textarea")!.value.toLowerCase();
+      rowEl.classList.toggle("hide", !!q && !text.includes(q));
+    });
+  });
+
+  window.addEventListener("message", (ev) => {
+    const msg = ev.data;
+    if (msg?.type === "docxParas") showParagraphs((msg.paras || []) as Paragraph[], String(msg.digest ?? ""), msg.error);
+    else if (msg?.type === "docxSaved") finishSave(msg);
+  });
+
+  return {
+    open() {
+      vscode.postMessage({ type: "docxParas" });
+    },
+  };
 }
