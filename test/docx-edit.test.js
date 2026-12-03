@@ -329,7 +329,7 @@ const DELETION = '<w:del w:id="7" w:author="Ann"><w:r><w:delText>old</w:delText>
 
 test("an edit that spans a picture is refused, and edits on either side still work", async () => {
   const bytes = buildDocx(para(run("Before ") + DRAWING + run(" after")));
-  await assert.rejects(edit.applyEdits(bytes, { 0: "Earlier later" }), /across a picture, footnote mark or tracked deletion/);
+  await assert.rejects(edit.applyEdits(bytes, { 0: "Earlier later" }), /across a picture, equation, footnote mark, comment, bookmark or tracked deletion/);
 
   // Text on either side of the picture is edited in place, and the picture stays where it was.
   const before = documentOf(await edit.applyEdits(bytes, { 0: "Earlier  after" }));
@@ -524,7 +524,7 @@ test("a failed write puts the previous bytes back, and the save reports the fail
   const { state, file } = fakeFile(original, { failures: 1, partial: 100 });
   const result = await edit.saveParagraphEdits(file, { 0: "Hello there" }, edit.documentDigest(original));
   assert.equal(result.status, "failed");
-  assert.match(result.message, /disk full.*previous contents were restored/);
+  assert.match(result.message, /^disk full\. The previous contents were written back\.$/);
   assert.equal(result.version, undefined);
   assert.ok(sameBytes(state.content, original));
 });
@@ -537,7 +537,8 @@ test("when the write and the restore both fail, the previous bytes stay in memor
   assert.match(result.message, /Restore previous version/);
   assert.equal(state.content.length, 100, "the file is left partly written");
   assert.ok(sameBytes(result.version.previous, original));
-  // A later restore has no digest to compare, because the partly written file is not a saved version.
+  // The version carries the digest of the partly written file, so a restore checks it like any other.
+  assert.equal(typeof result.version.savedDigest, "string");
   assert.equal(await edit.restoreVersion(file, result.version), "restored");
   assert.ok(sameBytes(state.content, original));
 });

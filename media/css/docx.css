@@ -82,6 +82,9 @@
   gap: 8px;
   margin-bottom: 6px;
   align-items: flex-start;
+  /* Rows off screen are not laid out or painted; a long document has thousands. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 30px;
 }
 .dx-row.hide {
   display: none;
@@ -99,11 +102,15 @@
   flex: 1;
   min-width: 0;
 }
-.dx-row textarea {
+/* A row shows its text in a plain block and becomes a textarea when focused; both look the same. */
+.dx-text,
+.dx-row textarea,
+#dx-stray textarea {
+  display: block;
   box-sizing: border-box;
   width: 100%;
-  resize: vertical;
   min-height: 28px;
+  margin: 0;
   background: var(--vscode-input-background);
   color: var(--vscode-input-foreground);
   border: 1px solid var(--vscode-input-border, #3c3c3c);
@@ -111,13 +118,59 @@
   padding: 4px 6px;
   font-family: var(--vscode-editor-font-family, monospace);
   font-size: inherit;
+  line-height: 1.4;
 }
-.dx-row textarea.changed {
+.dx-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  cursor: text;
+}
+.dx-row textarea {
+  resize: vertical;
+  overflow: hidden;
+}
+.dx-main > .changed {
   border-color: var(--vscode-focusBorder, #007fd4);
 }
-.dx-row.locked textarea {
+.dx-row.locked .dx-text {
   opacity: 0.6;
   cursor: default;
+}
+#dx-warn,
+#dx-stray {
+  display: none;
+  margin: 0 12px 8px;
+  padding: 6px 8px;
+  border-radius: 3px;
+  font-size: 12px;
+  border: 1px solid var(--vscode-inputValidation-warningBorder, #b89500);
+  background: var(--vscode-inputValidation-warningBackground, #352a05);
+}
+#dx-warn.open,
+#dx-stray.open {
+  display: block;
+}
+#dx-stray {
+  max-height: 35vh;
+  overflow: auto;
+}
+.dx-stray-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.dx-stray-item {
+  margin-bottom: 6px;
+}
+#dx-stray button {
+  border: none;
+  border-radius: 3px;
+  padding: 2px 10px;
+  cursor: pointer;
+  background: var(--vscode-button-secondaryBackground, #3a3d41);
+  color: var(--vscode-button-secondaryForeground, #fff);
 }
 .dx-lock {
   font-size: 11px;

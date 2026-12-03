@@ -8,8 +8,16 @@
 // lock: true and a reason instead.
 import { createHash } from "crypto";
 import { unzipSync, zipSync } from "fflate";
+import { replaceEntries } from "./zip";
+
+export { crc32 } from "./zip";
+
+// The panel's draft logic lives in its own import-free module so the webview
+// can bundle it; it is re-exported here so the tests reach it.
+export * from "./draft";
 
 const DOCUMENT_PATH = "word/document.xml";
+const SETTINGS_PATH = "word/settings.xml";
 
 /** Limits on one save, so a runaway request cannot write an enormous document. */
 export const MAX_PARAGRAPH_CHARS = 100_000;
@@ -80,16 +88,50 @@ const SKIPPED_CONTENT = new Set(["w:p", "w:pPr"]);
 const DELETION = new Set(["w:del", "w:moveFrom"]);
 const FIELD_ELEMENTS = new Set(["w:fldSimple"]);
 const FIELD_RUN_CHILDREN = new Set(["w:fldChar", "w:instrText"]);
+/** Office Math. Its text is not listed, and it is never entered. */
+const MATH_ELEMENTS = new Set(["m:oMath", "m:oMathPara"]);
 /** Elements that draw something. Their contents are not text of the paragraph. */
-const OBJECT_ELEMENTS = new Set(["w:drawing", "w:pict", "w:object", "mc:AlternateContent"]);
+const OBJECT_ELEMENTS = new Set(["w:drawing", "w:pict", "w:object", "mc:AlternateContent", ...MATH_ELEMENTS]);
 /** Glyphs and hyphens that the text view does not show as text. */
 const GLYPH_ELEMENTS = new Set(["w:sym", "w:noBreakHyphen", "w:softHyphen", "w:ptab", "w:cr"]);
+/**
+ * Range markers. An edit that spans one would move its end and shrink or empty
+ * the range (a comment, a bookmark that a cross-reference points to, an
+ * editing permission), so a marker inside the range of text is an anchor.
+ */
+const RANGE_MARKERS: Record<string, { kind: string; start: boolean }> = {
+  "w:bookmarkStart": { kind: "bookmark", start: true },
+  "w:bookmarkEnd": { kind: "bookmark", start: false },
+  "w:commentRangeStart": { kind: "comment", start: true },
+  "w:commentRangeEnd": { kind: "comment", start: false },
+  "w:permStart": { kind: "perm", start: true },
+  "w:permEnd": { kind: "perm", start: false },
+};
+
+const ATTRIBUTE_PATTERNS = new Map<string, RegExp>();
+
+/** The value of attribute `name` on a start tag, written with either quote style. */
+function attr(tag: string, name: string): string | undefined {
+  let pattern = ATTRIBUTE_PATTERNS.get(name);
+  if (!pattern) {
+    pattern = new RegExp(`\\s${name.replace(/[.:]/g, "\\$&")}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`);
+    ATTRIBUTE_PATTERNS.set(name, pattern);
+  }
+  const match = pattern.exec(tag);
+  return match ? (match[1] ?? match[2]) : undefined;
+}
+
+/** An on/off property such as <w:vanish/>: on unless w:val says otherwise. */
+const isOn = (tag: string) => !/^(0|false|off)$/i.test(attr(tag, "w:val") ?? "true");
+
+const localName = (name: string) => name.slice(name.indexOf(":") + 1);
 
 /**
  * mc:Fallback repeats the content of mc:Choice, and a reader only uses the
  * first mc:Choice of an mc:AlternateContent, so the other branches are skipped.
  */
 function isSkippedBranch(parent: XmlNode, child: XmlNode): boolean {
+  if (child.name.charCodeAt(0) !== 109 /* "m" */) return false; // called for every node, so the common case is cheap
   if (child.name === "mc:Fallback") return true;
   return child.name === "mc:Choice" && parent.children.find((c) => c.name === "mc:Choice") !== child;
 }
@@ -98,17 +140,52 @@ interface ParagraphNode {
   node: XmlNode;
   /** True inside a tracked deletion, whose text is not visible. */
   deleted: boolean;
+  /** Set inside a content control whose text must not be edited here. */
+  controlLock: string | undefined;
+}
+
+/**
+ * Why the text of a content control (w:sdt) must not be edited here, or
+ * undefined when it may be: text bound to a data store (Word would put the
+ * stored value back), a control locked against editing, or placeholder text.
+ */
+function contentControlLock(xml: string, sdt: XmlNode): string | undefined {
+  const props = sdt.children.find((c) => c.name === "w:sdtPr");
+  if (!props) return undefined;
+  for (const child of props.children) {
+    const tag = xml.slice(child.start, child.openEnd);
+    switch (localName(child.name)) {
+      case "dataBinding":
+        return "its text comes from document properties or form data (a bound content control), and Word would put the stored value back.";
+      case "lock": {
+        const value = attr(tag, "w:val");
+        if (value === "contentLocked" || value === "sdtContentLocked") return "it is in a content control that is locked against editing.";
+        break;
+      }
+      case "showingPlcHdr":
+        if (isOn(tag)) return "it shows the placeholder text of a content control. Fill it in in Word.";
+        break;
+    }
+  }
+  return undefined;
 }
 
 /**
  * Every w:p in document order, a paragraph before the paragraphs nested in it
  * (text boxes, content controls). Both listing and saving use this, so indices agree.
  */
-function findParagraphs(parent: XmlNode, deleted: boolean, out: ParagraphNode[]): ParagraphNode[] {
+function findParagraphs(
+  xml: string,
+  parent: XmlNode,
+  deleted: boolean,
+  controlLock: string | undefined,
+  out: ParagraphNode[],
+): ParagraphNode[] {
   for (const child of parent.children) {
     if (isSkippedBranch(parent, child)) continue;
-    if (child.name === "w:p") out.push({ node: child, deleted });
-    findParagraphs(child, deleted || DELETION.has(child.name), out);
+    if (child.name === "w:p") out.push({ node: child, deleted, controlLock });
+    const lock = child.name === "w:sdt" ? (controlLock ?? contentControlLock(xml, child)) : controlLock;
+    findParagraphs(xml, child, deleted || DELETION.has(child.name), lock, out);
   }
   return out;
 }
@@ -122,7 +199,7 @@ function walkContent(parent: XmlNode, visit: (node: XmlNode) => void): void {
   for (const child of parent.children) {
     if (SKIPPED_CONTENT.has(child.name) || isSkippedBranch(parent, child)) continue;
     visit(child);
-    if (child.name !== "w:r" && !DELETION.has(child.name)) walkContent(child, visit);
+    if (child.name !== "w:r" && !DELETION.has(child.name) && !MATH_ELEMENTS.has(child.name)) walkContent(child, visit);
   }
 }
 
@@ -144,6 +221,23 @@ const normalizeNewText = (text: string) => text.replace(/\r\n?/g, "\n").replace(
 /** Attribute names written on a start tag, e.g. ["w:type", "w:clear"]. */
 const attributeNames = (tag: string): string[] => [...tag.matchAll(/([\w:.-]+)\s*=/g)].map((m) => m[1]);
 
+/** A tracked formatting change inside run properties. New text must not claim it. */
+const RPR_CHANGE = /<w:rPrChange\b[^>]*\/>|<w:rPrChange\b[^>]*>[\s\S]*?<\/w:rPrChange>/g;
+const HIDDEN = /<w:(?:vanish|specVanish)\b[^>]*>/g;
+
+/** True when run properties hide the text (w:vanish or w:specVanish switched on). */
+function isHidden(rPr: string): boolean {
+  if (!rPr.includes("anish")) return false; // vanish or specVanish; most runs have neither
+  for (const match of rPr.replace(RPR_CHANGE, "").matchAll(HIDDEN)) if (isOn(match[0])) return true;
+  return false;
+}
+
+/** Run properties for a newly inserted run: a copy without the tracked formatting change. */
+function newRunProperties(rPr: string): string {
+  const stripped = rPr.replace(RPR_CHANGE, "");
+  return /^<w:rPr\b[^>]*>\s*<\/w:rPr>$/.test(stripped) || /^<w:rPr\b[^>]*\/>$/.test(stripped) ? "" : stripped;
+}
+
 interface RunInfo {
   /** "text": rewritable text run. "mixed": text shares a run with other content, so the paragraph is locked. "other": no text. */
   kind: "text" | "mixed" | "other";
@@ -154,9 +248,14 @@ interface RunInfo {
   hasField: boolean;
   hasObject: boolean;
   hasGlyph: boolean;
+  /** The run's text is hidden (w:vanish), so it must not be the source of new text's formatting. */
+  hidden: boolean;
   /** Set when the rewrite could not reproduce the run exactly; the reason is shown to the user. */
   unmodelled: string | undefined;
 }
+
+const isXmlSpace = (code: number) => code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
+const hasEdgeSpace = (text: string) => text !== "" && (isXmlSpace(text.charCodeAt(0)) || isXmlSpace(text.charCodeAt(text.length - 1)));
 
 function describeRun(xml: string, run: XmlNode): RunInfo {
   const info: RunInfo = {
@@ -167,6 +266,7 @@ function describeRun(xml: string, run: XmlNode): RunInfo {
     hasField: false,
     hasObject: false,
     hasGlyph: false,
+    hidden: false,
     unmodelled: undefined,
   };
   let special = false;
@@ -185,8 +285,15 @@ function describeRun(xml: string, run: XmlNode): RunInfo {
           break;
         }
         const decoded = decodeXml(raw);
-        // A literal carriage return would come back as a line break, so keep it locked.
+        // A literal carriage return, line feed or tab would come back as a line break or tab element, so keep it locked.
         if (decoded.includes("\r")) info.unmodelled ??= "its text holds a carriage return that the editor cannot keep.";
+        else if (decoded.includes("\n") || decoded.includes("\t")) {
+          info.unmodelled ??= "its text holds a line feed or tab written as a plain character, which the editor cannot keep.";
+        }
+        // Without xml:space="preserve", spaces at either end may not be shown, so the text the editor lists may not be what Word shows.
+        if (hasEdgeSpace(decoded) && attr(xml.slice(child.start, child.openEnd), "xml:space") !== "preserve") {
+          info.unmodelled ??= "its text has spaces at the start or end that the file does not mark to be kept, so Word may not show them.";
+        }
         info.text += decoded;
         break;
       }
@@ -195,7 +302,7 @@ function describeRun(xml: string, run: XmlNode): RunInfo {
         break;
       case "w:br": {
         const tag = xml.slice(child.start, child.openEnd);
-        const type = /\bw:type="([^"]*)"/.exec(tag)?.[1] ?? "textWrapping";
+        const type = attr(tag, "w:type") ?? "textWrapping";
         // A bare line break is rebuilt exactly; one with settings such as w:clear would lose them.
         if (attributeNames(tag).some((name) => name !== "w:type")) {
           info.unmodelled ??= "it has a line break with settings (such as clear) that the editor cannot keep.";
@@ -218,6 +325,7 @@ function describeRun(xml: string, run: XmlNode): RunInfo {
   }
   if (info.text === "") info.kind = "other";
   else info.kind = special ? "mixed" : "text";
+  info.hidden = info.text !== "" && isHidden(info.rPr);
   return info;
 }
 
@@ -234,8 +342,8 @@ interface ParagraphModel {
   text: string;
   segments: Segment[];
   /**
-   * Model offsets of content that is not text (pictures, footnote marks,
-   * tracked deletions). An edit may not span one of these.
+   * Model offsets of content that is not text (pictures, equations, footnote
+   * marks, tracked deletions, comment and bookmark ends). An edit may not span one of these.
    */
   anchors: number[];
   /** Why the paragraph cannot be edited, or undefined when it can. */
@@ -252,7 +360,7 @@ function collectFieldMarks(parent: XmlNode, xml: string, out: FieldMark[]): Fiel
   for (const child of parent.children) {
     if (isSkippedBranch(parent, child) || DELETION.has(child.name)) continue;
     if (child.name === "w:fldChar") {
-      const type = /\bw:fldCharType="([^"]*)"/.exec(xml.slice(child.start, child.openEnd))?.[1];
+      const type = attr(xml.slice(child.start, child.openEnd), "w:fldCharType");
       if (type === "begin") out.push({ offset: child.start, delta: 1 });
       else if (type === "end") out.push({ offset: child.start, delta: -1 });
     }
@@ -261,18 +369,59 @@ function collectFieldMarks(parent: XmlNode, xml: string, out: FieldMark[]): Fiel
   return out;
 }
 
+/** A range marker met while walking a paragraph. */
+interface RangeMark {
+  key: string;
+  start: boolean;
+  offset: number;
+  /** Word's own "last edit position" bookmark, which nothing refers to. */
+  ignorable: boolean;
+}
+
+/**
+ * Offsets of range markers that an edit must not cross. A range that opens and
+ * closes at the same offset, or Word's _GoBack bookmark, holds no text and is not an anchor.
+ */
+function rangeAnchors(marks: RangeMark[]): number[] {
+  const ignored = new Set<string>();
+  for (const mark of marks) {
+    if (!mark.start) continue;
+    const end = marks.find((m) => !m.start && m.key === mark.key);
+    if (mark.ignorable || (end && end.offset === mark.offset)) ignored.add(mark.key);
+  }
+  return marks.filter((m) => !ignored.has(m.key)).map((m) => m.offset);
+}
+
 function modelParagraph(xml: string, para: ParagraphNode, insideField: boolean): ParagraphModel {
   let text = "";
   const segments: Segment[] = [];
   const anchors: number[] = [];
+  const marks: RangeMark[] = [];
   let fieldFound = false;
   let objectFound = false;
   let glyphFound = false;
   let mixedFound = false;
+  let hiddenFound = false;
   let unmodelled: string | undefined;
+  let controlLock = para.controlLock;
 
   walkContent(para.node, (node) => {
     if (FIELD_ELEMENTS.has(node.name)) fieldFound = true;
+    if (node.name === "w:sdt") {
+      controlLock ??= contentControlLock(xml, node);
+      return;
+    }
+    const marker = RANGE_MARKERS[node.name];
+    if (marker) {
+      const tag = xml.slice(node.start, node.openEnd);
+      marks.push({
+        key: `${marker.kind}:${attr(tag, "w:id") ?? ""}`,
+        start: marker.start,
+        offset: text.length,
+        ignorable: node.name === "w:bookmarkStart" && attr(tag, "w:name") === "_GoBack",
+      });
+      return;
+    }
     if (DELETION.has(node.name)) {
       anchors.push(text.length);
       return;
@@ -289,6 +438,7 @@ function modelParagraph(xml: string, para: ParagraphNode, insideField: boolean):
     objectFound ||= info.hasObject;
     glyphFound ||= info.hasGlyph;
     unmodelled ??= info.unmodelled;
+    hiddenFound ||= info.hidden;
     if (info.kind === "mixed") mixedFound = true;
     if (info.kind !== "text" && info.hasContent) anchors.push(text.length);
     if (info.kind === "text") {
@@ -297,14 +447,18 @@ function modelParagraph(xml: string, para: ParagraphNode, insideField: boolean):
     text += info.text;
   });
 
+  anchors.push(...rangeAnchors(marks));
+
   let lock: string | undefined;
   if (para.deleted) lock = "its text is a tracked deletion.";
   else if (fieldFound) lock = "it contains a field (such as a page number, date or cross-reference) whose text Word generates.";
   else if (insideField) lock = "it is part of a field (such as a date or cross-reference) whose result Word regenerates.";
+  else if (controlLock) lock = controlLock;
   else if (unmodelled) lock = unmodelled;
+  else if (hiddenFound) lock = "it contains hidden text, which new text could take its formatting from and disappear.";
   else if (mixedFound) lock = "its text shares a run with a picture, shape, symbol or other special character.";
   else if (glyphFound) lock = "it contains a symbol, special hyphen or positional tab that the text view does not show.";
-  else if (objectFound && text === "") lock = "it holds a picture, shape or text box and no text.";
+  else if (objectFound && text === "") lock = "it holds a picture, equation, shape or text box and no text.";
   return { text, segments, anchors, lock };
 }
 
@@ -313,19 +467,24 @@ interface AnalysedParagraph {
   model: ParagraphModel;
 }
 
-/** Every paragraph with its text model and lock state. Listing and saving both use this. */
-function analyseParagraphs(xml: string): AnalysedParagraph[] {
+/**
+ * Every paragraph with its text model and lock state. Listing and saving both
+ * use this. `documentLock` locks every paragraph (a protected document).
+ */
+function analyseParagraphs(xml: string, documentLock?: string): AnalysedParagraph[] {
   const root = parseXml(xml);
   const marks = collectFieldMarks(root, xml, []);
   let depth = 0;
   let nextMark = 0;
-  return findParagraphs(root, false, []).map((para) => {
+  return findParagraphs(xml, root, false, undefined, []).map((para) => {
     // Marks are in document order, so every mark before this paragraph has been seen.
     while (nextMark < marks.length && marks[nextMark].offset < para.node.start) {
       depth = Math.max(0, depth + marks[nextMark].delta);
       nextMark++;
     }
-    return { para, model: modelParagraph(xml, para, depth > 0) };
+    const model = modelParagraph(xml, para, depth > 0);
+    if (documentLock && !para.deleted) model.lock = documentLock;
+    return { para, model };
   });
 }
 
@@ -333,7 +492,25 @@ function styleOf(xml: string, para: XmlNode): string {
   const props = para.children.find((c) => c.name === "w:pPr");
   const style = props?.children.find((c) => c.name === "w:pStyle");
   if (!style) return "";
-  return /\bw:val="([^"]*)"/.exec(xml.slice(style.start, style.openEnd))?.[1] ?? "";
+  return attr(xml.slice(style.start, style.openEnd), "w:val") ?? "";
+}
+
+/** Paragraph-mark properties that describe the mark itself (revisions, hiding), not the text typed into it. */
+const MARK_ONLY_PROPERTIES = new Set(["w:ins", "w:del", "w:moveFrom", "w:moveTo", "w:rPrChange", "w:vanish", "w:specVanish", "w:webHidden"]);
+
+/**
+ * Run properties for text typed into an empty paragraph: the paragraph mark's
+ * formatting (pPr/rPr), as Word applies it when typing on a blank formatted line.
+ */
+function paragraphMarkProperties(xml: string, para: XmlNode): string {
+  const props = para.children.find((c) => c.name === "w:pPr");
+  const markProps = props?.children.find((c) => c.name === "w:rPr");
+  if (!markProps) return "";
+  const kept = markProps.children
+    .filter((c) => !MARK_ONLY_PROPERTIES.has(c.name))
+    .map((c) => xml.slice(c.start, c.end))
+    .join("");
+  return kept ? `<w:rPr>${kept}</w:rPr>` : "";
 }
 
 // ---------------------------------------------------------------------------
@@ -401,13 +578,13 @@ function insertAt(xml: string, para: ParagraphNode, segments: Segment[], at: num
     return [replaceRun(inside, inside.text.slice(0, local) + middle + inside.text.slice(local))];
   }
   const before = segments.find((s) => s.start + s.text.length === at);
-  if (before) return [{ start: before.run.end, end: before.run.end, text: runXml(before.openTag, before.rPr, middle) }];
+  if (before) return [{ start: before.run.end, end: before.run.end, text: runXml(before.openTag, newRunProperties(before.rPr), middle) }];
   const after = segments.find((s) => s.start === at);
-  if (after) return [{ start: after.run.start, end: after.run.start, text: runXml(after.openTag, after.rPr, middle) }];
+  if (after) return [{ start: after.run.start, end: after.run.start, text: runXml(after.openTag, newRunProperties(after.rPr), middle) }];
 
-  // The paragraph has no text yet: add a run at its end.
+  // The paragraph has no text yet: add a run at its end, formatted like the paragraph mark.
   const node = para.node;
-  const run = runXml("<w:r>", "", middle);
+  const run = runXml("<w:r>", paragraphMarkProperties(xml, node), middle);
   if (node.selfClosing) {
     const openTag = xml.slice(node.start, node.openEnd).replace(/\/>$/, ">");
     return [{ start: node.start, end: node.end, text: `${openTag}${run}</w:p>` }];
@@ -436,7 +613,7 @@ function planParagraphEdit(xml: string, para: ParagraphNode, model: ParagraphMod
   // Content strictly inside the changed text would be lost or moved, so the edit is refused.
   if (model.anchors.some((at) => prefix < at && at < oldEnd)) {
     throw new Error(
-      `Paragraph ${number} can't be edited across a picture, footnote mark or tracked deletion. Edit the text on each side of it separately.`,
+      `Paragraph ${number} can't be edited across a picture, equation, footnote mark, comment, bookmark or tracked deletion. Edit the text on each side of it separately.`,
     );
   }
   const middle = next.slice(prefix, next.length - suffix);
@@ -458,9 +635,12 @@ function applySplices(xml: string, splices: Splice[]): string {
   return out + xml.slice(pos);
 }
 
-/** Apply `edits` (paragraph index -> new text) to the document XML string. */
-export function applyParagraphEdits(xml: string, edits: Record<string, unknown>): string {
-  const paragraphs = analyseParagraphs(xml);
+/**
+ * Apply `edits` (paragraph index -> new text) to the document XML string.
+ * `documentLock`, when set, refuses every change (a protected document).
+ */
+export function applyParagraphEdits(xml: string, edits: Record<string, unknown>, documentLock?: string): string {
+  const paragraphs = analyseParagraphs(xml, documentLock);
   const splices: Splice[] = [];
   let totalChars = 0;
   for (const [key, value] of Object.entries(edits)) {
@@ -498,35 +678,90 @@ export interface Paragraph {
   reason?: string;
 }
 
+export interface DocumentListing {
+  paras: Paragraph[];
+  /** A note for the whole document, such as track changes being on. */
+  warning?: string;
+}
+
+/** Inflates only the parts the editor reads. */
+const readParts = (bytes: Uint8Array) =>
+  unzipSync(bytes, { filter: (file) => file.name === DOCUMENT_PATH || file.name === SETTINGS_PATH });
+
 function documentXmlOf(files: Record<string, Uint8Array>): string {
   const entry = files[DOCUMENT_PATH];
   if (!entry) throw new Error("This file has no word/document.xml, so it is not a Word document.");
   return new TextDecoder("utf-8", { fatal: true }).decode(entry);
 }
 
+const PROTECTION_REASONS: Record<string, string> = {
+  readOnly: "the document is protected as read-only in Word.",
+  comments: "the document is protected in Word so that only comments can be added.",
+  trackedChanges: "the document is protected in Word so that every change is tracked, and edits saved here would not be.",
+  forms: "the document is protected in Word so that only its form fields can be filled in.",
+};
+
+/** Document-wide restrictions from word/settings.xml: enforced protection locks everything; track changes gives a warning. */
+export function documentRestrictions(settingsXml: string | undefined): { lock?: string; warning?: string } {
+  if (!settingsXml) return {};
+  const result: { lock?: string; warning?: string } = {};
+  const protection = /<w:documentProtection\b[^>]*>/.exec(settingsXml)?.[0];
+  if (protection) {
+    const enforced = /^(1|true|on)$/i.test(attr(protection, "w:enforcement") ?? "");
+    const kind = attr(protection, "w:edit") ?? "none";
+    if (enforced && kind !== "none") result.lock = PROTECTION_REASONS[kind] ?? "the document is protected against editing in Word.";
+  }
+  const tracking = /<w:trackRevisions\b[^>]*>/.exec(settingsXml)?.[0];
+  if (tracking && isOn(tracking)) {
+    result.warning = "Track changes is on in this document, but edits saved here are written directly and are not tracked.";
+  }
+  return result;
+}
+
+const restrictionsOf = (files: Record<string, Uint8Array>) =>
+  documentRestrictions(files[SETTINGS_PATH] ? new TextDecoder("utf-8").decode(files[SETTINGS_PATH]) : undefined);
+
 /** Hash of the file bytes, used to detect a change on disk between listing and saving. */
 export function documentDigest(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-export async function listParas(bytes: Uint8Array): Promise<Paragraph[]> {
-  const xml = documentXmlOf(unzipSync(bytes, { filter: (file) => file.name === DOCUMENT_PATH }));
-  return analyseParagraphs(xml).map(({ para, model }, i) => ({
+/** The paragraphs of the document and any document-wide warning. */
+export async function listDocument(bytes: Uint8Array): Promise<DocumentListing> {
+  const files = readParts(bytes);
+  const xml = documentXmlOf(files);
+  const { lock, warning } = restrictionsOf(files);
+  const paras = analyseParagraphs(xml, lock).map(({ para, model }, i) => ({
     i,
     text: model.text,
     style: styleOf(xml, para.node),
     lock: model.lock !== undefined,
     ...(model.lock !== undefined ? { reason: model.lock } : {}),
   }));
+  return warning ? { paras, warning } : { paras };
 }
 
-/** Apply `edits` and return the new file. Every other zip entry keeps its content. */
+export async function listParas(bytes: Uint8Array): Promise<Paragraph[]> {
+  return (await listDocument(bytes)).paras;
+}
+
+/**
+ * Apply `edits` and return the new file. Only word/document.xml is rewritten:
+ * every other entry is copied byte for byte, still compressed.
+ */
 export async function applyEdits(bytes: Uint8Array, edits: Record<string, unknown>): Promise<Uint8Array> {
-  const files = unzipSync(bytes);
+  const files = readParts(bytes);
   const xml = documentXmlOf(files);
-  const next = applyParagraphEdits(xml, edits);
+  const next = applyParagraphEdits(xml, edits, restrictionsOf(files).lock);
   if (next === xml) return bytes;
-  files[DOCUMENT_PATH] = new TextEncoder().encode(next);
+  const documentBytes = new TextEncoder().encode(next);
+  return replaceEntries(bytes, { [DOCUMENT_PATH]: documentBytes }) ?? rebuildPackage(bytes, documentBytes);
+}
+
+/** The slow path for archives replaceEntries does not handle: inflate everything and zip it again. */
+function rebuildPackage(bytes: Uint8Array, documentBytes: Uint8Array): Uint8Array {
+  const files: Record<string, Uint8Array> = unzipSync(bytes);
+  files[DOCUMENT_PATH] = documentBytes;
   return zipSync(files, { level: 6 });
 }
 
@@ -540,10 +775,10 @@ export interface DocumentFile {
   write(bytes: Uint8Array): Promise<void>;
 }
 
-/** The bytes a save replaced. savedDigest is missing when the write failed part way, so it cannot be checked. */
+/** The bytes a save replaced, and the digest the file must still have for them to be written back. */
 export interface SavedVersion {
   previous: Uint8Array;
-  savedDigest?: string;
+  savedDigest: string;
 }
 
 export type SaveResult =
@@ -552,31 +787,57 @@ export type SaveResult =
   /** The file changed after the paragraphs were listed, so nothing was written. */
   | { status: "stale" }
   | { status: "saved"; version: SavedVersion }
-  /** The write failed. The previous bytes were written back when `version` is undefined. */
+  /** The write failed. `version` is set only when the file was left changed and the previous bytes can be put back. */
   | { status: "failed"; message: string; version?: SavedVersion };
 
 const errorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
+/** The message as a sentence, so advice can follow it. */
+function asSentence(message: string): string {
+  const text = message.trim() || "The file could not be written.";
+  return /[.!?]$/.test(text) ? text : `${text}.`;
+}
+
+/** Digest of the file as it is now, or undefined when it cannot be read. */
+async function digestOnDisk(file: DocumentFile): Promise<string | undefined> {
+  try {
+    return documentDigest(await file.read());
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * Apply `edits` to the file, if it still matches `listedDigest`. A failed write
- * is undone by writing the previous bytes back.
+ * Apply `edits` to the file, if it still matches `listedDigest`.
+ *
+ * When the write fails, the file is read back first: a locked or read-only
+ * file is usually left exactly as it was, and then nothing more is done. If
+ * the file did change, the previous bytes are written back. Only when that
+ * also fails is a version returned, carrying the digest of what is on disk
+ * now, so a later restore never overwrites a file that changed again.
  */
 export async function saveParagraphEdits(file: DocumentFile, edits: Record<string, unknown>, listedDigest: unknown): Promise<SaveResult> {
   const before = await file.read();
-  if (listedDigest !== documentDigest(before)) return { status: "stale" };
+  const beforeDigest = documentDigest(before);
+  if (listedDigest !== beforeDigest) return { status: "stale" };
   const after = await applyEdits(before, edits);
   if (after === before) return { status: "unchanged" };
   try {
     await file.write(after);
   } catch (err) {
+    const reason = asSentence(errorMessage(err));
+    if ((await digestOnDisk(file)) === beforeDigest) return { status: "failed", message: `${reason} The file was not changed.` };
     try {
       await file.write(before);
-      return { status: "failed", message: `${errorMessage(err)} The previous contents were restored.` };
+      return { status: "failed", message: `${reason} The previous contents were written back.` };
     } catch {
+      const onDisk = await digestOnDisk(file);
+      if (onDisk === beforeDigest) return { status: "failed", message: `${reason} The file was not changed.` };
       return {
         status: "failed",
-        message: `${errorMessage(err)} The file may be incomplete. Use "Restore previous version" to bring back its earlier contents.`,
-        version: { previous: before },
+        message: `${reason} The file may be incomplete. Use "Restore previous version" to bring back its earlier contents.`,
+        // When the file cannot even be read, a restore is allowed only if it turns out to hold the new bytes in full.
+        version: { previous: before, savedDigest: onDisk ?? documentDigest(after) },
       };
     }
   }
@@ -585,10 +846,55 @@ export async function saveParagraphEdits(file: DocumentFile, edits: Record<strin
 
 /**
  * Write a saved version's previous bytes back. Refused when the file no longer
- * holds what was saved, so a later change by someone else is not overwritten.
+ * holds what the save left there, so a later change by someone else is not overwritten.
  */
 export async function restoreVersion(file: DocumentFile, version: SavedVersion): Promise<"restored" | "changed"> {
-  if (version.savedDigest !== undefined && documentDigest(await file.read()) !== version.savedDigest) return "changed";
+  if (documentDigest(await file.read()) !== version.savedDigest) return "changed";
   await file.write(version.previous);
   return "restored";
+}
+
+/**
+ * The editing session of one open document. Listing, saving and undoing run
+ * one at a time, in order, so an undo cannot interleave with a save, and the
+ * session remembers which save is the latest (the only one that can be undone).
+ */
+export class EditSession {
+  private tail: Promise<unknown> = Promise.resolve();
+  private latest: SavedVersion | undefined;
+
+  constructor(private readonly file: DocumentFile) {}
+
+  private serial<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.tail.then(task, task);
+    this.tail = result.catch(() => undefined);
+    return result;
+  }
+
+  /** The paragraphs of the file as it is now, with the digest a save must quote. */
+  list(): Promise<DocumentListing & { digest: string }> {
+    return this.serial(async () => {
+      const bytes = await this.file.read();
+      return { ...(await listDocument(bytes)), digest: documentDigest(bytes) };
+    });
+  }
+
+  save(edits: Record<string, unknown>, listedDigest: unknown): Promise<SaveResult> {
+    return this.serial(async () => {
+      const result = await saveParagraphEdits(this.file, edits, listedDigest);
+      if (result.status === "saved") this.latest = result.version;
+      else if (result.status === "failed" && result.version) this.latest = result.version;
+      return result;
+    });
+  }
+
+  /** Undo `version`. "superseded" when a later save has replaced it, so only the latest can be undone. */
+  restore(version: SavedVersion): Promise<"restored" | "changed" | "superseded"> {
+    return this.serial(async () => {
+      if (this.latest !== version) return "superseded";
+      const result = await restoreVersion(this.file, version);
+      if (result === "restored") this.latest = undefined;
+      return result;
+    });
+  }
 }
