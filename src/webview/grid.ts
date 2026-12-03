@@ -632,6 +632,8 @@ function runSearch(): void {
     }
   }
   matchesEl.textContent = q ? (matches.length ? `${matches.length} found` : "no matches") : "";
+  // The marks changed, so the next render must redraw even if the visible window did not.
+  lastWindow = "";
 }
 
 function stepMatch(dir: number): void {

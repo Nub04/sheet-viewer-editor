@@ -479,3 +479,19 @@ test("grid search: a hit whose row * width + col is past 32 bits is found and se
   assert.equal($("matches").textContent, "1/1");
   assert.equal($("fname").textContent, "XFD300000");
 });
+
+test("grid search: hits already on screen are marked as soon as the search runs", async () => {
+  const { dom, $, init } = bootGrid({});
+  await init([{ name: "S1", cells: [["id", "city"], ["1", "rome"], ["2", "oslo"], ["3", "oslo"]], editable: true }]);
+  $("search").value = "oslo";
+  dom.fire($("search"), "input");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const marked = () => $("grid").querySelectorAll("td.match").map((td) => [Number(td.dataset.row), Number(td.dataset.col)]);
+  assert.equal($("matches").textContent, "1/2");
+  assert.deepEqual(marked(), [[2, 1], [3, 1]]);
+  // A new query replaces the marks without a scroll or a model refresh.
+  $("search").value = "rome";
+  dom.fire($("search"), "input");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.deepEqual(marked(), [[1, 1]]);
+});
