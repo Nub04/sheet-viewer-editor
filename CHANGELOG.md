@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.2
+
+- Find marks matches that are already on screen as soon as you type. Before, the first match was selected but the highlights only appeared after scrolling. Found while testing on Windows.
+
 ## 0.5.1
 
 - Faster and smaller, measured on 50,000-row files: CSV opens in about a quarter of the time and keeps half the memory, saving an edited `.mat` variable is about 6 times faster with a peak of 143 MB instead of 536 MB, an open `.mat` keeps 25% less memory, and an `.xlsx` with shared strings keeps 27% less. Find with many matches is about 4 times faster and holds a third of the memory. The Word save checksum uses Node's built-in CRC-32. The README's Performance section has the figures and the changes that were tried and reverted.

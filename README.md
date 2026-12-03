@@ -156,7 +156,7 @@ In VS Code: open the Extensions view → `…` menu → **Install from VSIX…**
 Or from a terminal:
 
 ```bash
-code --install-extension sheet-viewer-editor-0.5.1.vsix
+code --install-extension sheet-viewer-editor-0.5.2.vsix
 ```
 
 ## Notes & limitations
