@@ -33,8 +33,12 @@ export function rgbaToCanvas(width: number, height: number, rgba: ArrayLike<numb
   return canvas;
 }
 
+/** Undoes the listeners and observer of the viewer on screen; set by showImageViewer. */
+let teardown: (() => void) | undefined;
+
 /**
- * Render the viewer into #app.
+ * Render the viewer into #app. A new call (the file changed on disk) first tears
+ * down the previous viewer, so listeners and decoded canvases do not pile up.
  * @param details extra [label, value] rows for the "Details" table
  * @param extra   extra element appended to the side panel after the table
  */
@@ -44,15 +48,20 @@ export async function showImageViewer(
   details: [string, string][] = [],
   extra?: HTMLElement,
 ): Promise<void> {
+  teardown?.();
+  const listeners = new AbortController();
+  let disposed = false;
   const saved = getState();
-  let current: number = Math.min(saved.page ?? 0, pages.length - 1);
+  let current: number = Math.max(0, Math.min(saved.page ?? 0, pages.length - 1));
   let zoom: Zoom = saved.zoom ?? "fit";
   let bg: string = saved.bg && BACKGROUNDS.includes(saved.bg) ? saved.bg : "checker";
   const drawn = new Map<number, HTMLCanvasElement>();
+  /** Decodes in progress, so that two requests for one page share a decode. */
+  const decoding = new Map<number, Promise<HTMLCanvasElement>>();
 
   const { bar, left, right } = toolbar(name);
-  const prev = button("◀", "Previous page", () => show(current - 1));
-  const next = button("▶", "Next page", () => show(current + 1));
+  const prev = button("◀", "Previous page", () => void show(current - 1));
+  const next = button("▶", "Next page", () => void show(current + 1));
   const pageLabel = el("span", { class: "tb-label" });
   if (pages.length > 1) left.append(prev, pageLabel, next);
 
@@ -84,7 +93,7 @@ export async function showImageViewer(
       thumbs!.append(
         el(
           "div",
-          { class: "thumb", "data-i": i, onclick: () => show(i), title: page.label },
+          { class: "thumb", "data-i": i, onclick: () => void show(i), title: page.label },
           el("span", null, `${i + 1}. ${page.label}`),
           el("span", { class: "muted" }, `${page.width}×${page.height}`),
         ),
@@ -135,7 +144,8 @@ export async function showImageViewer(
     }
   }
 
-  async function show(index: number): Promise<void> {
+  /** Show a page. Only the first call (`initial`) passes a decode failure on to the caller. */
+  async function show(index: number, initial = false): Promise<void> {
     if (index < 0 || index >= pages.length) return;
     current = index;
     pageLabel.textContent = `${current + 1}/${pages.length}`;
@@ -145,23 +155,50 @@ export async function showImageViewer(
       ?.querySelectorAll<HTMLElement>(".thumb")
       .forEach((t) => t.classList.toggle("on", Number(t.dataset.i) === current));
     renderInfo();
-    let canvas = drawn.get(current);
+    let canvas = drawn.get(index);
     if (!canvas) {
       stage.replaceChildren(el("div", { class: "loading" }, "Decoding…"));
-      canvas = await pages[current].draw();
-      drawn.set(current, canvas);
+      let pending = decoding.get(index);
+      if (!pending) {
+        pending = Promise.resolve().then(() => pages[index].draw());
+        decoding.set(index, pending);
+      }
+      try {
+        canvas = await pending;
+        // Cached under the page that was asked for, not the one on screen now.
+        if (!disposed) drawn.set(index, canvas);
+      } catch (err) {
+        // A failed page shows its error; the other pages stay usable.
+        if (!disposed && current === index) {
+          stage.replaceChildren(
+            el("div", { class: "error" }, el("strong", null, "Can't show this page. "), err instanceof Error ? err.message : String(err)),
+          );
+        }
+        if (initial) throw err;
+        return;
+      } finally {
+        decoding.delete(index);
+      }
     }
-    // Ignore the result if the user moved on while decoding.
-    if (current === index) {
+    // Ignore the result if the user moved on while decoding, or a newer viewer replaced this one.
+    if (!disposed && current === index) {
       stage.replaceChildren(canvas);
       applyZoom();
       persist();
     }
   }
 
-  new ResizeObserver(() => {
+  const resizeObserver = new ResizeObserver(() => {
     if (zoom === "fit") applyZoom();
-  }).observe(viewport);
+  });
+  resizeObserver.observe(viewport);
+  teardown = () => {
+    disposed = true;
+    listeners.abort();
+    resizeObserver.disconnect();
+    drawn.clear();
+    decoding.clear();
+  };
 
   viewport.addEventListener(
     "wheel",
@@ -173,13 +210,18 @@ export async function showImageViewer(
     { passive: false },
   );
 
-  document.addEventListener("keydown", (ev) => {
-    if (ev.key === "ArrowRight" || ev.key === "PageDown") show(current + 1);
-    else if (ev.key === "ArrowLeft" || ev.key === "PageUp") show(current - 1);
-    else if (ev.key === "+" || ev.key === "=") setZoom(effectiveZoom() * 1.25);
-    else if (ev.key === "-") setZoom(effectiveZoom() / 1.25);
-    else if (ev.key === "0") setZoom("fit");
-  });
+  document.addEventListener(
+    "keydown",
+    (ev) => {
+      if (ev.key === "ArrowRight" || ev.key === "PageDown") void show(current + 1);
+      else if (ev.key === "ArrowLeft" || ev.key === "PageUp") void show(current - 1);
+      else if (ev.key === "+" || ev.key === "=") setZoom(effectiveZoom() * 1.25);
+      else if (ev.key === "-") setZoom(effectiveZoom() / 1.25);
+      else if (ev.key === "0") setZoom("fit");
+    },
+    { signal: listeners.signal },
+  );
 
-  await show(current);
+  // A failure on the first page goes to the caller (onLoad shows it in place of the viewer).
+  await show(current, true);
 }

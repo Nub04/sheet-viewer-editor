@@ -3,6 +3,7 @@
 // WOFF2 is rendered by the browser but not parsed (no character list).
 
 import { app, el, formatBytes, getState, onLoad, saveState, toolbar } from "./common";
+import { parseCmap, parseNameTable, parseSfnt, parseWoff, type FontTables } from "./fontTables";
 
 const NAME_LABELS: Record<number, string> = {
   1: "Family",
@@ -45,168 +46,7 @@ const FEATURE_TABLES = ["GSUB", "GPOS", "fvar", "COLR", "SVG ", "CBDT", "sbix"];
 
 type View = "specimen" | "glyphs";
 
-interface FontTables {
-  tags: string[];
-  get(tag: string): Promise<DataView | undefined>;
-}
-
 const formatSize = (n: number) => (Number.isFinite(n) ? formatBytes(n) : "");
-
-// ---------------------------------------------------------------- parsing
-
-function readTag(view: DataView, offset: number): string {
-  return String.fromCharCode(
-    view.getUint8(offset),
-    view.getUint8(offset + 1),
-    view.getUint8(offset + 2),
-    view.getUint8(offset + 3),
-  );
-}
-
-async function inflate(data: Uint8Array): Promise<Uint8Array> {
-  const stream = new Blob([data as any]).stream().pipeThrough(new DecompressionStream("deflate"));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
-}
-
-/** Table directory of an SFNT font starting at `base` (non-zero inside a TTC). */
-function parseSfnt(bytes: Uint8Array, base = 0): FontTables {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const numTables = view.getUint16(base + 4);
-  const tables = new Map<string, DataView>();
-  for (let i = 0; i < numTables; i++) {
-    const rec = base + 12 + i * 16;
-    const offset = view.getUint32(rec + 8);
-    const length = view.getUint32(rec + 12);
-    if (offset + length <= bytes.length) {
-      tables.set(readTag(view, rec), new DataView(bytes.buffer, bytes.byteOffset + offset, length));
-    }
-  }
-  return { tags: [...tables.keys()], get: async (tag) => tables.get(tag) };
-}
-
-/** Table directory of a WOFF 1 file; tables are inflated lazily. */
-function parseWoff(bytes: Uint8Array): FontTables {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const numTables = view.getUint16(12);
-  const entries = new Map<string, { offset: number; compLength: number; origLength: number }>();
-  for (let i = 0; i < numTables; i++) {
-    const rec = 44 + i * 20;
-    entries.set(readTag(view, rec), {
-      offset: view.getUint32(rec + 4),
-      compLength: view.getUint32(rec + 8),
-      origLength: view.getUint32(rec + 12),
-    });
-  }
-  const cache = new Map<string, DataView>();
-  return {
-    tags: [...entries.keys()],
-    get: async (tag) => {
-      if (cache.has(tag)) return cache.get(tag);
-      const entry = entries.get(tag);
-      if (!entry) return undefined;
-      let data = bytes.subarray(entry.offset, entry.offset + entry.compLength);
-      if (entry.compLength < entry.origLength) data = await inflate(data);
-      const table = new DataView(data.buffer, data.byteOffset, data.byteLength);
-      cache.set(tag, table);
-      return table;
-    },
-  };
-}
-
-/** Name table -> map of nameID to the best-scoring (platform/language) string. */
-function parseNameTable(table: DataView): Map<number, string> {
-  const count = table.getUint16(2);
-  const stringBase = table.getUint16(4);
-  const best = new Map<number, { score: number; value: string }>();
-  for (let i = 0; i < count; i++) {
-    const rec = 6 + i * 12;
-    const platform = table.getUint16(rec);
-    const encoding = table.getUint16(rec + 2);
-    const language = table.getUint16(rec + 4);
-    const nameId = table.getUint16(rec + 6);
-    const length = table.getUint16(rec + 8);
-    const start = stringBase + table.getUint16(rec + 10);
-    if (start + length > table.byteLength) continue;
-
-    let value = "";
-    let score = 0;
-    if (platform === 3 || platform === 0) {
-      // UTF-16BE
-      for (let j = 0; j + 1 < length; j += 2) value += String.fromCharCode(table.getUint16(start + j));
-      score = platform === 3 && (language === 1033 || language === 0) ? 3 : 2;
-      if (platform === 3 && encoding === 0) score -= 1;
-    } else if (platform === 1 && encoding === 0) {
-      // Mac Roman, treated as Latin-1
-      for (let j = 0; j < length; j++) value += String.fromCharCode(table.getUint8(start + j));
-      score = 1;
-    }
-    if (!value) continue;
-    const current = best.get(nameId);
-    if (!current || score > current.score) best.set(nameId, { score, value });
-  }
-  return new Map([...best].map(([id, v]) => [id, v.value]));
-}
-
-/** Code points mapped to a glyph by the best cmap subtable (format 4 or 12). */
-function parseCmap(table: DataView): number[] {
-  const numTables = table.getUint16(2);
-  let subtable = -1;
-  let bestScore = -1;
-  for (let i = 0; i < numTables; i++) {
-    const rec = 4 + i * 8;
-    const platform = table.getUint16(rec);
-    const encoding = table.getUint16(rec + 2);
-    const offset = table.getUint32(rec + 4);
-    if (offset >= table.byteLength) continue;
-    const format = table.getUint16(offset);
-    let score = -1;
-    if (format === 12 && ((platform === 3 && encoding === 10) || platform === 0)) score = 3;
-    else if (format === 4 && ((platform === 3 && encoding === 1) || platform === 0)) score = 2;
-    else if (format === 4 && platform === 3 && encoding === 0) score = 1;
-    if (score > bestScore) {
-      bestScore = score;
-      subtable = offset;
-    }
-  }
-  if (subtable < 0) return [];
-
-  const codes: number[] = [];
-  const format = table.getUint16(subtable);
-  if (format === 4) {
-    const segCountX2 = table.getUint16(subtable + 6);
-    const endCodes = subtable + 14;
-    const startCodes = endCodes + segCountX2 + 2;
-    const idDeltas = startCodes + segCountX2;
-    const idRangeOffsets = idDeltas + segCountX2;
-    for (let seg = 0; seg < segCountX2; seg += 2) {
-      const end = table.getUint16(endCodes + seg);
-      const start = table.getUint16(startCodes + seg);
-      const delta = table.getInt16(idDeltas + seg);
-      const rangeOffset = table.getUint16(idRangeOffsets + seg);
-      for (let code = start; code <= end && code !== 65535; code++) {
-        let glyph: number;
-        if (rangeOffset === 0) {
-          glyph = (code + delta) & 65535;
-        } else {
-          const at = idRangeOffsets + seg + rangeOffset + (code - start) * 2;
-          glyph = at + 1 < table.byteLength ? table.getUint16(at) : 0;
-          if (glyph) glyph = (glyph + delta) & 65535;
-        }
-        if (glyph) codes.push(code);
-      }
-    }
-  } else if (format === 12) {
-    const groups = table.getUint32(subtable + 12);
-    for (let g = 0; g < groups; g++) {
-      const rec = subtable + 16 + g * 12;
-      const start = table.getUint32(rec);
-      // Cap each group so a bogus range cannot hang the page.
-      const end = Math.min(table.getUint32(rec + 4), start + 131072);
-      for (let code = start; code <= end; code++) codes.push(code);
-    }
-  }
-  return codes;
-}
 
 // ---------------------------------------------------------------- info table
 
@@ -323,15 +163,29 @@ function infoTable(rows: [string, string][]): HTMLElement {
 
 // ---------------------------------------------------------------- entry
 
+let currentFace: FontFace | undefined;
+let loads = 0;
+
 onLoad(async (msg) => {
+  const load = ++loads;
   const bytes = msg.bytes;
   const magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
 
   // Register the font from raw bytes; the page never loads a URL for it.
   const family = `preview-${Date.now()}`;
   const face = new FontFace(family, bytes.slice().buffer);
-  await face.load();
+  try {
+    await face.load();
+  } catch (err) {
+    if (load === loads) throw err;
+  }
+  // A newer version of the file arrived while this one was loading.
+  if (load !== loads) return;
   (document.fonts as any).add(face);
+  // The previous version of the file (reloaded after a change on disk) is dropped,
+  // along with its copy of the font bytes.
+  if (currentFace) (document.fonts as any).delete(currentFace);
+  currentFace = face;
 
   let tables: FontTables | undefined;
   let format = msg.ext.toUpperCase();
@@ -341,7 +195,7 @@ onLoad(async (msg) => {
     format = "WOFF2";
   } else if (magic === "ttcf") {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    tables = parseSfnt(bytes, view.getUint32(12)); // first font in the collection
+    tables = parseSfnt(bytes, bytes.length >= 16 ? view.getUint32(12) : bytes.length); // first font in the collection
     format = "TrueType Collection (first font shown)";
   } else {
     tables = parseSfnt(bytes);

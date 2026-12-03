@@ -40,6 +40,8 @@ const ROWHEAD_W = 52;
 const MIN_COL_W = 64;
 const MAX_COL_W = 320;
 const ROW_OVERSCAN = 12;
+/** Same limit as the host (src/sheet/provider.ts): a larger paste is refused. */
+const MAX_PASTE_CELLS = 1_000_000;
 const COL_OVERSCAN = 4;
 
 const wrap = document.getElementById("grid-wrap") as HTMLDivElement;
@@ -115,10 +117,22 @@ function rowCount(s = sheet()): number {
   return s ? s.cells.length : 0;
 }
 
+/**
+ * Widest row per sheet. Scanning every row costs O(rows) and runs on every key
+ * press, so the result is kept until the sheet object is replaced (each init
+ * sends new ones); setLocal widens it when a write lands past the last column.
+ * Code that writes cells must go through setLocal to keep it right.
+ */
+const colCounts = new WeakMap<Sheet, number>();
+
 function colCount(s = sheet()): number {
   if (!s) return 0;
-  let n = 1;
-  for (const row of s.cells) if (row.length > n) n = row.length;
+  let n = colCounts.get(s);
+  if (n === undefined) {
+    n = 1;
+    for (const row of s.cells) if (row.length > n) n = row.length;
+    colCounts.set(s, n);
+  }
   return n;
 }
 
@@ -451,12 +465,13 @@ function onEditKey(ev: KeyboardEvent): void {
 }
 
 /** Write a value into the local copy of the sheet (the host gets its own message). */
-function setLocal(r: number, c: number, value: string): void {
+function setLocal(r: number, c: number, value: string, s: Sheet = sheet()!): void {
   engine = null;
-  const s = sheet()!;
   while (s.cells.length <= r) s.cells.push([]);
   while (s.cells[r].length <= c) s.cells[r].push("");
   s.cells[r][c] = value;
+  const cols = colCounts.get(s);
+  if (cols !== undefined && c + 1 > cols) colCounts.set(s, c + 1);
 }
 
 function commitEdit(): void {
@@ -482,8 +497,19 @@ function pasteBlock(r: number, c: number, values: string[][]): void {
   render(true);
 }
 
+/**
+ * The host refuses a paste of more than MAX_PASTE_CELLS cells (clearing is a paste
+ * of blanks). Applying it here anyway would leave the view out of step with the file.
+ */
+function refuseLargePaste(cells: number, what: string): boolean {
+  if (cells <= MAX_PASTE_CELLS) return false;
+  statusEl.textContent = `${what} too large: ${cells.toLocaleString()} cells (limit ${MAX_PASTE_CELLS.toLocaleString()}).`;
+  return true;
+}
+
 function clearSelection(): void {
   const { r1, r2, c1, c2 } = selection();
+  if (refuseLargePaste((r2 - r1 + 1) * (c2 - c1 + 1), "Selection")) return;
   const blank: string[][] = [];
   for (let r = r1; r <= r2; r++) blank.push(new Array(c2 - c1 + 1).fill(""));
   pasteBlock(r1, c1, blank);
@@ -611,31 +637,44 @@ searchEl.addEventListener("keydown", (ev) => {
   ev.stopPropagation();
 });
 
+/** The cell the formula bar edits, fixed when it gains focus (header clicks move the cursor before it blurs). */
+let fxTarget: { sheet: number; r: number; c: number } | null = null;
+
+/** Write the formula bar's text into its cell, if it changed. Leaving the bar commits, like Excel. */
+function commitFormulaBar(): void {
+  const target = fxTarget;
+  if (!fxInput || !target) return;
+  const value = fxInput.value;
+  const s = sheets[target.sheet];
+  if (!s || !s.editable || (s.cells[target.r]?.[target.c] ?? "") === value) return;
+  setLocal(target.r, target.c, value, s);
+  vscode.postMessage({ type: "editCell", sheet: target.sheet, row: target.r, col: target.c, value });
+  if (target.sheet === active) render(true);
+}
+
 if (fxInput) {
+  fxInput.addEventListener("focus", () => {
+    fxTarget = { sheet: active, r: cursor.r, c: cursor.c };
+  });
   fxInput.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {
       ev.preventDefault();
-      const s = sheet();
-      if (s && s.editable) {
-        const { r, c } = cursor;
-        const before = rawValue(r, c);
-        const value = fxInput.value;
-        if (before !== value) {
-          setLocal(r, c, value);
-          vscode.postMessage({ type: "editCell", sheet: active, row: r, col: c, value });
-          render(true);
-        }
-      }
+      commitFormulaBar();
+      fxTarget = null;
       wrap.focus({ preventScroll: true });
       updateStatus();
     } else if (ev.key === "Escape") {
       ev.preventDefault();
+      // Escape is the only way to leave the bar without saving.
+      fxTarget = null;
       fxInput.value = rawValue(cursor.r, cursor.c);
       wrap.focus({ preventScroll: true });
     }
     ev.stopPropagation();
   });
   fxInput.addEventListener("blur", () => {
+    commitFormulaBar();
+    fxTarget = null;
     fxInput.value = rawValue(cursor.r, cursor.c);
   });
 }
@@ -796,10 +835,18 @@ document.addEventListener("paste", (ev) => {
   if (text == null) return;
   ev.preventDefault();
   const block = parseTsv(text);
+  // Widest row and cell count by loop: spreading a 300,000-row block into Math.max overflows the stack.
+  let widest = 0;
+  let cells = 0;
+  for (const row of block) {
+    if (row.length > widest) widest = row.length;
+    cells += row.length;
+  }
+  if (refuseLargePaste(cells, "Paste")) return;
   const { r1, c1 } = selection();
   pasteBlock(r1, c1, block);
   anchor = { r: r1, c: c1 };
-  cursor = clampPos(r1 + block.length - 1, c1 + Math.max(...block.map((r) => r.length)) - 1);
+  cursor = clampPos(r1 + block.length - 1, c1 + widest - 1);
   render(true);
   updateStatus();
 });
@@ -821,6 +868,17 @@ if (matlabBtn) {
     vscode.postMessage({ type: "openInMatlab" });
   };
 }
+
+// A cell being typed into survives an init (menu undo or redo, revert): this
+// listener runs before the init handler and keeps the text, the one after it
+// reopens the editor if the cell still exists. Escape still cancels, Enter commits.
+let editAcrossInit: { sheet: number; r: number; c: number; value: string; caret: number | null } | null = null;
+window.addEventListener("message", (ev) => {
+  if (ev.data?.type !== "init" || !editing) return;
+  const { r, c, input } = editing;
+  editAcrossInit = { sheet: active, r, c, value: input.value, caret: input.selectionStart };
+  editing = null;
+});
 
 window.addEventListener("message", (ev) => {
   const msg = ev.data;
@@ -852,6 +910,51 @@ window.addEventListener("message", (ev) => {
     scrollIntoView(cursor.r, cursor.c);
     render(true);
   }
+  updateStatus();
+});
+
+window.addEventListener("message", (ev) => {
+  if (ev.data?.type !== "init" || !editAcrossInit) return;
+  const kept = editAcrossInit;
+  editAcrossInit = null;
+  const s = sheet();
+  if (!s || !s.editable || active !== kept.sheet || kept.r >= rowCount() || kept.c >= colWidths.length) return;
+  cursor = { r: kept.r, c: kept.c };
+  startEdit(kept.value);
+  const input = editing?.input;
+  if (input && kept.caret != null) input.setSelectionRange(kept.caret, kept.caret);
+});
+
+// Undo or redo of a cell edit: the host sends only the changed cells
+// ({type:"cells", sheet, updates:[[row, col, value], ...]}), not the whole model.
+window.addEventListener("message", (ev) => {
+  const msg = ev.data;
+  if (!msg || msg.type !== "cells" || !Array.isArray(msg.updates)) return;
+  const s = sheets[msg.sheet];
+  if (!s) return;
+  const applied: [number, number][] = [];
+  for (const u of msg.updates) {
+    const ok = Array.isArray(u) && Number.isInteger(u[0]) && Number.isInteger(u[1]) && u[0] >= 0 && u[1] >= 0;
+    if (!ok || typeof u[2] !== "string") continue;
+    setLocal(u[0], u[1], u[2], s);
+    applied.push([u[0], u[1]]);
+  }
+  engine = null;
+  if (msg.sheet !== active || applied.length === 0) return;
+  if (searchEl.value) runSearch();
+  if (editing) {
+    // A full render would commit the cell being typed into; refresh the others in place.
+    for (const [r, c] of applied) {
+      if (r === editing.r && c === editing.c) continue;
+      const td = cellEl(r, c);
+      if (td) td.textContent = displayValue(r, c, rawValue(r, c));
+    }
+  } else if (applied.some(([, c]) => c >= colWidths.length)) {
+    showSheet(); // a new column: measure the columns again
+  } else {
+    render(true);
+  }
+  updateFormulaBar();
   updateStatus();
 });
 

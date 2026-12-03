@@ -114,6 +114,15 @@ export interface LoadMessage {
   [key: string]: unknown;
 }
 
+export interface LoadOptions {
+  /**
+   * Gets the host's "error" messages first. Return true when the view showed
+   * the error itself (for example in a banner, keeping what is on screen);
+   * otherwise the whole panel is replaced by the error.
+   */
+  onError?: (message: string) => boolean;
+}
+
 /**
  * Wire up the message loop: `onLoad` runs for every "load" message (the file
  * is re-sent when it changes on disk), `onOther` receives everything else.
@@ -122,12 +131,14 @@ export interface LoadMessage {
 export function onLoad(
   load: (msg: LoadMessage) => void | Promise<void>,
   onOther?: (msg: any) => void | Promise<void>,
+  options: LoadOptions = {},
 ): void {
   window.addEventListener("message", async (ev) => {
     const msg = ev.data;
     if (!msg || typeof msg.type !== "string") return;
     if (msg.type === "error") {
-      showError(String(msg.message));
+      const message = String(msg.message);
+      if (!options.onError?.(message)) showError(message);
       return;
     }
     try {

@@ -237,6 +237,12 @@ class Book {
 
   // ----- resources as blob: URLs -----
 
+  /** Revoke every blob: URL made for this book's resources. */
+  dispose(): void {
+    for (const url of this.resourceUrls.values()) if (url) URL.revokeObjectURL(url);
+    this.resourceUrls.clear();
+  }
+
   private mimeFor(path: string): string {
     const declared = this.manifestByPath.get(path)?.type;
     if (declared) return declared;
@@ -338,7 +344,13 @@ class Book {
 
 // ---------- the viewer ----------
 
+/** Releases the book on screen: its listeners and blob: URLs. Set by each load. */
+let closeBook: (() => void) | undefined;
+
 onLoad(async (msg) => {
+  // The file is sent again when it changes on disk; let go of the previous book first.
+  closeBook?.();
+  closeBook = undefined;
   const book = new Book(msg.bytes, msg.name);
   const spine = book.spine;
 
@@ -508,7 +520,15 @@ onLoad(async (msg) => {
     frame.src = currentUrl;
   }
 
-  document.addEventListener("keydown", onKeydown);
+  const listeners = new AbortController();
+  document.addEventListener("keydown", onKeydown, { signal: listeners.signal });
+  closeBook = () => {
+    listeners.abort();
+    frame.onload = null;
+    if (currentUrl) URL.revokeObjectURL(currentUrl);
+    currentUrl = undefined;
+    book.dispose();
+  };
   applyTheme();
   showChapter(chapter, "", saved.scroll);
 });

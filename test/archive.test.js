@@ -1,0 +1,261 @@
+// Host-side archive reading (src/preview/archive.ts): tar PAX names, batched zip
+// reads for Extract, extract planning, safe names, text previews.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { zipSync, strToU8 } = require("fflate");
+const { loadTs } = require("./helpers/bundle");
+
+const {
+  openArchive,
+  parsePax,
+  planExtract,
+  retryingOpener,
+  safeSegments,
+  textPreview,
+} = loadTs("src/preview/archive.ts");
+
+const enc = new TextEncoder();
+
+// ---------------------------------------------------------------- tar building
+
+function tarHeader(name, size, type = "0") {
+  const h = new Uint8Array(512);
+  const put = (off, len, text) => h.set(enc.encode(text).subarray(0, len), off);
+  put(0, 100, name);
+  put(100, 8, "0000644\0");
+  put(124, 12, size.toString(8).padStart(11, "0") + "\0");
+  put(136, 12, (1700000000).toString(8).padStart(11, "0") + "\0");
+  put(156, 1, type);
+  put(257, 6, "ustar\0");
+  put(263, 2, "00");
+  return h;
+}
+
+function padded(bytes) {
+  const out = new Uint8Array(Math.ceil(bytes.length / 512) * 512);
+  out.set(bytes);
+  return out;
+}
+
+/** One PAX record; its length prefix counts bytes, including the prefix itself. */
+function paxRecord(key, value) {
+  const body = enc.encode(` ${key}=${value}\n`).length;
+  let len = body + 1;
+  while (String(len).length + body !== len) len = String(len).length + body;
+  return `${len} ${key}=${value}\n`;
+}
+
+function tar(members) {
+  const parts = [];
+  for (const m of members) {
+    const data = typeof m.data === "string" ? enc.encode(m.data) : m.data || new Uint8Array();
+    parts.push(tarHeader(m.name, data.length, m.type), padded(data));
+  }
+  parts.push(new Uint8Array(1024));
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+const open = (ext, bytes) => openArchive(ext, undefined, async () => bytes);
+
+// ---------------------------------------------------------------- tar
+
+test("PAX records are measured in bytes, so non-ASCII names keep their bounds", async () => {
+  const longName = "日本語のファイル名がとても長い場合のテスト.txt";
+  const pax = paxRecord("path", longName) + paxRecord("uname", "ユーザー") + paxRecord("mtime", "1700000000.5");
+  const bytes = tar([
+    { name: "PaxHeader/x", type: "x", data: pax },
+    { name: "short-ascii-name.txt", data: "hello" },
+    { name: "PaxHeader/y", type: "x", data: paxRecord("path", "docs/résumé-日本語.txt") },
+    { name: "docs/resume.txt", data: "second" },
+  ]);
+  const a = await open("tar", bytes);
+  const paths = (await a.list()).map((e) => e.path);
+  assert.deepEqual(paths, [longName, "docs/résumé-日本語.txt"]);
+  assert.equal(new TextDecoder().decode(await a.read(longName)), "hello");
+  assert.deepEqual(safeSegments(longName), [longName]);
+});
+
+test("parsePax reads every record and stops at a malformed one", () => {
+  const text = paxRecord("path", "ünï/cödé.txt") + paxRecord("size", "5") + "garbage";
+  assert.deepEqual(parsePax(enc.encode(text)), { path: "ünï/cödé.txt", size: "5" });
+  assert.deepEqual(parsePax(enc.encode("99 path=short\n")), {});
+});
+
+test("GNU long-link headers are not listed as entries", async () => {
+  const bytes = tar([
+    { name: "././@LongLink", type: "K", data: "a/very/long/link/target\0" },
+    { name: "link", type: "2" },
+    { name: "file.txt", data: "x" },
+  ]);
+  const paths = (await (await open("tar", bytes)).list()).map((e) => e.path);
+  assert.deepEqual(paths, ["link", "file.txt"]);
+});
+
+// ---------------------------------------------------------------- zip
+
+function bigZip(count) {
+  const files = {};
+  for (let i = 0; i < count; i++) files[`dir${i % 10}/file${i}.txt`] = strToU8(`content of ${i}`);
+  return zipSync(files, { level: 1 });
+}
+
+test("readMany reads a 10,000-entry zip in batched passes, not one scan per entry", async () => {
+  const a = await open("zip", bigZip(10000));
+  const all = (await a.list()).map((e) => e.path);
+  const got = [];
+  let start = Date.now();
+  await a.readMany(all, (path, data) => {
+    got.push([path, data]);
+  });
+  const batched = Date.now() - start;
+  assert.deepEqual(
+    got.map(([p]) => p),
+    all,
+    "every entry arrives once, in archive order",
+  );
+  for (const [path, data] of got) {
+    assert.equal(new TextDecoder().decode(data), `content of ${path.match(/file(\d+)/)[1]}`);
+  }
+  // Each read() walks the whole central directory. All 10,000 entries read in
+  // batches must cost less than 200 single reads (measured: about 50 ms against 370 ms).
+  start = Date.now();
+  for (const path of all.slice(0, 200)) await a.read(path);
+  const single200 = Date.now() - start;
+  assert.ok(batched < single200, `readMany of 10,000 took ${batched} ms; 200 read() calls took ${single200} ms`);
+});
+
+test("readMany skips folders and missing names and stops when the callback returns false", async () => {
+  const bytes = zipSync({ "a/": new Uint8Array(), "a/1.txt": strToU8("1"), "a/2.txt": strToU8("2"), "b.txt": strToU8("b") });
+  const a = await open("zip", bytes);
+  const got = [];
+  await a.readMany(["a/", "a/1.txt", "nope", "b.txt", "a/2.txt"], (path) => {
+    got.push(path);
+  });
+  assert.deepEqual(got, ["a/1.txt", "a/2.txt", "b.txt"]);
+  const first = [];
+  await a.readMany(["a/1.txt", "a/2.txt", "b.txt"], (path) => {
+    first.push(path);
+    return false;
+  });
+  assert.deepEqual(first, ["a/1.txt"]);
+});
+
+test("the listing is read once and entries are found by path", async () => {
+  const a = await open("zip", bigZip(100));
+  assert.equal(await a.list(), await a.list());
+  assert.equal((await a.entry("dir3/file3.txt")).size, "content of 3".length);
+  assert.equal(await a.entry("missing"), undefined);
+});
+
+// ---------------------------------------------------------------- extract planning
+
+test("folder selections extract zips with backslash paths and tars with absolute paths", () => {
+  // The webview sends the raw path of every file under the selected folder.
+  const zipEntries = [
+    { path: "folder\\a.txt", size: 1, dir: false },
+    { path: "folder\\b.txt", size: 1, dir: false },
+    { path: "other.txt", size: 1, dir: false },
+  ];
+  const plan = planExtract(zipEntries, ["folder\\a.txt", "folder\\b.txt"], false);
+  assert.deepEqual(
+    plan.jobs.map((j) => j.segments),
+    [
+      ["folder", "a.txt"],
+      ["folder", "b.txt"],
+    ],
+  );
+  const tarEntries = [
+    { path: "/etc/x.conf", size: 1, dir: false },
+    { path: "./etc/y.conf", size: 1, dir: false },
+  ];
+  // A folder path ending in "/" also matches, after normalizing both sides.
+  assert.equal(planExtract(tarEntries, ["etc/"], false).jobs.length, 2);
+  assert.equal(planExtract(tarEntries, ["/etc/x.conf"], false).jobs.length, 1);
+  // No selection means everything.
+  assert.equal(planExtract(zipEntries, undefined, false).jobs.length, 3);
+});
+
+test("extract planning counts unsafe paths and, on case-folding disks, duplicate names", () => {
+  const entries = [
+    { path: "Readme.txt", size: 1, dir: false },
+    { path: "README.TXT", size: 1, dir: false },
+    { path: "../evil", size: 1, dir: false },
+    { path: "link", size: 0, dir: false, special: "symbolic link" },
+    { path: "d/", size: 0, dir: true },
+  ];
+  const folded = planExtract(entries, undefined, true);
+  assert.deepEqual(folded.jobs.map((j) => j.entry.path), ["Readme.txt"]);
+  assert.equal(folded.duplicates, 1);
+  assert.equal(folded.unsafe, 1);
+  const exact = planExtract(entries, undefined, false);
+  assert.equal(exact.jobs.length, 2);
+  assert.equal(exact.duplicates, 0);
+});
+
+test("safeSegments renames Windows device names and trailing dots and spaces", () => {
+  assert.deepEqual(safeSegments("CON"), ["_CON"]);
+  assert.deepEqual(safeSegments("dir/aux.txt"), ["dir", "_aux.txt"]);
+  assert.deepEqual(safeSegments("nul.tar.gz"), ["_nul.tar.gz"]);
+  assert.deepEqual(safeSegments("com1"), ["_com1"]);
+  assert.deepEqual(safeSegments("console.log"), ["console.log"]);
+  assert.deepEqual(safeSegments("trail. "), ["trail__"]);
+  assert.deepEqual(safeSegments("a:b.txt"), ["a_b.txt"]);
+  assert.deepEqual(safeSegments("folder\\inner\\a.txt"), ["folder", "inner", "a.txt"]);
+  assert.equal(safeSegments("..\\..\\evil"), undefined);
+  assert.equal(safeSegments("C:\\x"), undefined);
+});
+
+// ---------------------------------------------------------------- text preview
+
+test("text previews cut at a character boundary, for 3-byte characters too", () => {
+  const MAX = 2 * 1024 * 1024;
+  for (const ch of ["a", "é", "日", "😀"]) {
+    const bytes = enc.encode(ch.repeat(Math.ceil((2.5 * 1024 * 1024) / enc.encode(ch).length)));
+    const text = textPreview(bytes, MAX);
+    assert.notEqual(text, undefined, `${ch} text was taken for binary`);
+    assert.ok(enc.encode(text).length <= MAX && enc.encode(text).length > MAX - 4);
+  }
+  assert.equal(textPreview(new Uint8Array([0x41, 0, 0x42]), MAX), undefined);
+  assert.equal(textPreview(new Uint8Array([0xff, 0xfe, 0x41]), MAX), undefined);
+});
+
+// ---------------------------------------------------------------- reopening
+
+test("a failed open is not remembered, and reset opens again", async () => {
+  let calls = 0;
+  let fail = true;
+  const opener = retryingOpener(async () => {
+    calls++;
+    if (fail) throw new Error("7-Zip is not installed");
+    return calls;
+  });
+  await assert.rejects(opener.get(), /7-Zip/);
+  fail = false;
+  assert.equal(await opener.get(), 2);
+  assert.equal(await opener.get(), 2, "a success is kept");
+  opener.reset();
+  assert.equal(await opener.get(), 3);
+});
+
+test("a late failure of an older open does not clear a newer one", async () => {
+  let rejectOld;
+  let n = 0;
+  const opener = retryingOpener(() => {
+    n++;
+    return n === 1 ? new Promise((_, reject) => (rejectOld = reject)) : Promise.resolve("new");
+  });
+  const old = opener.get();
+  opener.reset();
+  assert.equal(await opener.get(), "new");
+  rejectOld(new Error("old"));
+  await assert.rejects(old);
+  assert.equal(await opener.get(), "new");
+  assert.equal(n, 2);
+});

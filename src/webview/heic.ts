@@ -1,15 +1,25 @@
 // HEIC/HEIF preview. The libheif decoder is a global (dist/webview/libheif.js,
-// loaded by a separate script tag); its wasm bytes arrive in the load message.
-import { onLoad } from "./common";
+// loaded by a separate script tag). The page fetches libheif.wasm from the URL in
+// that tag's data-wasm attribute, once per webview, instead of the host posting
+// the 1.4 MB file with every load.
+import { onLoad, type LoadMessage } from "./common";
 import { showImageViewer, rgbaToCanvas, type ImagePage } from "./imageview";
 
 declare const libheif: (module: any) => void;
 
 let decoderPromise: Promise<any> | undefined;
 
-/** Start libheif once; later loads reuse the same instance. */
-function getDecoder(wasm: Uint8Array): Promise<any> {
-  return (decoderPromise ??= new Promise((resolve, reject) => {
+async function wasmBytes(msg: LoadMessage): Promise<Uint8Array> {
+  if (msg.wasm) return msg.wasm;
+  const url = document.querySelector<HTMLScriptElement>("script[data-wasm]")?.dataset.wasm;
+  if (!url) throw new Error("The HEIF decoder is missing from this install.");
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`The HEIF decoder could not be loaded (HTTP ${response.status}).`);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+function startDecoder(wasm: Uint8Array): Promise<any> {
+  return new Promise((resolve, reject) => {
     const module: any = {
       wasmBinary: wasm,
       // Resolve on a microtask: the module object is "thenable"-like and must not be resolved from inside its own callback.
@@ -21,7 +31,19 @@ function getDecoder(wasm: Uint8Array): Promise<any> {
     } catch (err) {
       reject(err);
     }
-  }));
+  });
+}
+
+/** Start libheif once; later loads reuse it. A failed start is forgotten, so the next load tries again. */
+function getDecoder(msg: LoadMessage): Promise<any> {
+  if (!decoderPromise) {
+    const starting = wasmBytes(msg).then(startDecoder);
+    decoderPromise = starting;
+    starting.catch(() => {
+      if (decoderPromise === starting) decoderPromise = undefined;
+    });
+  }
+  return decoderPromise;
 }
 
 function toPage(image: any, label: string): ImagePage {
@@ -43,8 +65,7 @@ function toPage(image: any, label: string): ImagePage {
 }
 
 onLoad(async (msg) => {
-  if (!msg.wasm) throw new Error("The HEIF decoder is missing from this install.");
-  const lib = await getDecoder(msg.wasm);
+  const lib = await getDecoder(msg);
   const images: any[] = new lib.HeifDecoder().decode(msg.bytes);
   if (!images || images.length === 0) {
     throw new Error("No images could be decoded. The file may be damaged or use an unsupported codec.");

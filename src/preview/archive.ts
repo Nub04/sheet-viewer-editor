@@ -14,17 +14,81 @@ export interface ArchiveEntry {
   special?: string;
 }
 
+/** Called once per entry by `readMany`; returning false stops the reading. */
+export type EachEntry = (path: string, data: Uint8Array) => boolean | void | Promise<boolean | void>;
+
 export interface Archive {
   format: string;
+  /** All entries in archive order. Listed once and cached: do not modify the array. */
   list(): Promise<ArchiveEntry[]>;
+  /** The entry with exactly this path (the first one if the name repeats). */
+  entry(path: string): Promise<ArchiveEntry | undefined>;
   read(path: string): Promise<Uint8Array>;
+  /**
+   * Read many entries in as few passes over the archive as possible. `each` runs
+   * for every requested file entry that exists, in archive order.
+   */
+  readMany(paths: Iterable<string>, each: EachEntry): Promise<void>;
 }
 
-class ZipArchive implements Archive {
-  format = "zip";
-  constructor(private bytes: Uint8Array) {}
+/** A zip is inflated in passes of at most this much declared (uncompressed) size. */
+export const READ_BATCH_BYTES = 64 * 1024 * 1024;
 
-  async list(): Promise<ArchiveEntry[]> {
+/** Caches the listing and a path index; subclasses only say how to list and read. */
+abstract class BaseArchive implements Archive {
+  abstract readonly format: string;
+  private listing?: Promise<ArchiveEntry[]>;
+  private index?: Map<string, ArchiveEntry>;
+
+  protected abstract listEntries(): Promise<ArchiveEntry[]>;
+  abstract read(path: string): Promise<Uint8Array>;
+
+  list(): Promise<ArchiveEntry[]> {
+    if (!this.listing) {
+      const listing = this.listEntries();
+      this.listing = listing;
+      // A failed listing (a tool timing out, say) is not remembered.
+      listing.catch(() => {
+        if (this.listing === listing) this.listing = undefined;
+      });
+    }
+    return this.listing;
+  }
+
+  async entry(path: string): Promise<ArchiveEntry | undefined> {
+    if (!this.index) {
+      const index = new Map<string, ArchiveEntry>();
+      for (const e of await this.list()) if (!index.has(e.path)) index.set(e.path, e);
+      this.index = index;
+    }
+    return this.index.get(path);
+  }
+
+  /** One read per entry. Fine for tar (reads are slices); the zip reader overrides it. */
+  async readMany(paths: Iterable<string>, each: EachEntry): Promise<void> {
+    for (const path of await this.wanted(paths)) {
+      if ((await each(path, await this.read(path))) === false) return;
+    }
+  }
+
+  /** The requested paths that are readable files, once each, in archive order. */
+  protected async wanted(paths: Iterable<string>): Promise<string[]> {
+    const want = new Set(paths);
+    const out: string[] = [];
+    for (const e of await this.list()) {
+      if (!e.dir && !e.special && want.delete(e.path)) out.push(e.path);
+    }
+    return out;
+  }
+}
+
+class ZipArchive extends BaseArchive {
+  format = "zip";
+  constructor(private bytes: Uint8Array) {
+    super();
+  }
+
+  protected async listEntries(): Promise<ArchiveEntry[]> {
     const entries: ArchiveEntry[] = [];
     // The filter sees every entry's metadata; returning false skips inflating it.
     unzipSync(this.bytes, {
@@ -40,6 +104,32 @@ class ZipArchive implements Archive {
     const data = unzipSync(this.bytes, { filter: (f) => f.name === path })[path];
     if (!data) throw new Error(`${path} is not in the archive.`);
     return data;
+  }
+
+  /**
+   * Each unzipSync call walks the whole central directory, so reading entries one
+   * by one costs O(n) each. Here one pass inflates a whole batch of entries, and a
+   * batch holds at most READ_BATCH_BYTES of declared size, which bounds memory.
+   */
+  async readMany(paths: Iterable<string>, each: EachEntry): Promise<void> {
+    const wanted = await this.wanted(paths);
+    const sizes = new Map<string, number>();
+    for (const e of await this.list()) if (!sizes.has(e.path)) sizes.set(e.path, e.size);
+    let i = 0;
+    while (i < wanted.length) {
+      const batch = new Set<string>();
+      let size = 0;
+      while (i < wanted.length && (batch.size === 0 || size + (sizes.get(wanted[i]) ?? 0) <= READ_BATCH_BYTES)) {
+        size += sizes.get(wanted[i]) ?? 0;
+        batch.add(wanted[i++]);
+      }
+      const files = unzipSync(this.bytes, { filter: (f) => batch.has(f.name) });
+      for (const name of batch) {
+        const data = files[name];
+        delete files[name];
+        if (data && (await each(name, data)) === false) return;
+      }
+    }
   }
 }
 
@@ -60,29 +150,37 @@ function tarNumber(bytes: Uint8Array, off: number, len: number): number {
   return (s && parseInt(s, 8)) || 0;
 }
 
-/** PAX extended header records: "<len> key=value\n". */
-function parsePax(text: string): Record<string, string> {
+/**
+ * PAX extended header records: "<len> key=value\n", where <len> counts bytes, not
+ * characters. Parsed on the raw bytes so that non-ASCII values keep their bounds.
+ */
+export function parsePax(bytes: Uint8Array): Record<string, string> {
+  const utf8 = new TextDecoder("utf-8");
   const out: Record<string, string> = {};
   let pos = 0;
-  while (pos < text.length) {
-    const space = text.indexOf(" ", pos);
-    if (space < 0) break;
-    const len = parseInt(text.slice(pos, space), 10);
-    if (!len) break;
-    const record = text.slice(space + 1, pos + len - 1);
-    const eq = record.indexOf("=");
-    if (eq > 0) out[record.slice(0, eq)] = record.slice(eq + 1);
+  while (pos < bytes.length) {
+    let space = pos;
+    let len = 0;
+    while (space < bytes.length && bytes[space] >= 0x30 && bytes[space] <= 0x39) len = len * 10 + bytes[space++] - 0x30;
+    // A record holds at least its length, the space and the newline.
+    if (space === pos || bytes[space] !== 0x20 || len < space - pos + 2 || pos + len > bytes.length) break;
+    const record = bytes.subarray(space + 1, pos + len - 1);
+    const eq = record.indexOf(0x3d);
+    if (eq > 0) out[utf8.decode(record.subarray(0, eq))] = utf8.decode(record.subarray(eq + 1));
     pos += len;
   }
   return out;
 }
 
-class TarArchive implements Archive {
+class TarArchive extends BaseArchive {
   private records?: { entry: ArchiveEntry; offset: number }[];
+  private offsets?: Map<string, { entry: ArchiveEntry; offset: number }>;
   constructor(
     private bytes: Uint8Array,
     readonly format: string,
-  ) {}
+  ) {
+    super();
+  }
 
   private scan() {
     if (this.records) return this.records;
@@ -114,11 +212,12 @@ class TarArchive implements Archive {
         continue;
       }
       if (type === "x") {
-        pax = { ...pax, ...parsePax(new TextDecoder().decode(b.subarray(dataStart, dataStart + size))) };
+        pax = { ...pax, ...parsePax(b.subarray(dataStart, dataStart + size)) };
         off = next;
         continue;
       }
-      if (type === "g") {
+      // "g": PAX global header; "K": GNU long link target. Neither is an entry.
+      if (type === "g" || type === "K") {
         off = next;
         continue;
       }
@@ -147,12 +246,16 @@ class TarArchive implements Archive {
     return records;
   }
 
-  async list(): Promise<ArchiveEntry[]> {
+  protected async listEntries(): Promise<ArchiveEntry[]> {
     return this.scan().map((r) => r.entry);
   }
 
   async read(path: string): Promise<Uint8Array> {
-    const r = this.scan().find((x) => x.entry.path === path);
+    if (!this.offsets) {
+      this.offsets = new Map();
+      for (const r of this.scan()) if (!this.offsets.has(r.entry.path)) this.offsets.set(r.entry.path, r);
+    }
+    const r = this.offsets.get(path);
     if (!r || r.entry.dir || r.entry.special) throw new Error(`${path} cannot be read from the archive.`);
     return this.bytes.subarray(r.offset, r.offset + r.entry.size);
   }
@@ -224,13 +327,15 @@ function parseBsdtarList(text: string): ArchiveEntry[] {
   return entries;
 }
 
-class SevenZipArchive implements Archive {
+class SevenZipArchive extends BaseArchive {
   constructor(
     private bin: string,
     private file: string,
     readonly format: string,
-  ) {}
-  async list() {
+  ) {
+    super();
+  }
+  protected async listEntries() {
     return parse7zList((await run(this.bin, ["l", "-slt", "--", this.file])).toString("utf8"));
   }
   async read(path: string) {
@@ -238,12 +343,14 @@ class SevenZipArchive implements Archive {
   }
 }
 
-class BsdtarArchive implements Archive {
+class BsdtarArchive extends BaseArchive {
   constructor(
     private file: string,
     readonly format: string,
-  ) {}
-  async list() {
+  ) {
+    super();
+  }
+  protected async listEntries() {
     return parseBsdtarList((await run("bsdtar", ["-tvf", this.file])).toString("utf8"));
   }
   async read(path: string) {
@@ -275,16 +382,122 @@ export async function openArchive(
   return new ZipArchive(bytes);
 }
 
+/** Names Windows maps to devices, with or without an extension ("nul.tar.gz"). */
+const WINDOWS_DEVICE = /^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(\.|$)/i;
+
 /**
  * Split an entry path into safe path segments, or undefined if it would leave
- * the target folder (`..`, drive letters). Characters Windows rejects become `_`.
+ * the target folder (`..`, drive letters). The rules apply on every platform,
+ * because a Linux or WSL host may be writing to a Windows drive:
+ * - characters Windows rejects become `_`;
+ * - trailing dots and spaces, which Windows drops, become `_`;
+ * - device names such as CON or nul.txt get a `_` prefix.
  */
 export function safeSegments(entryPath: string): string[] | undefined {
   const out: string[] = [];
   for (const seg of entryPath.replace(/\\/g, "/").split("/")) {
     if (seg === "" || seg === ".") continue;
     if (seg === ".." || /^[a-zA-Z]:$/.test(seg)) return undefined;
-    out.push(seg.replace(/[<>:"|?*\u0000-\u001f]/g, "_"));
+    let safe = seg.replace(/[<>:"|?*\u0000-\u001f]/g, "_").replace(/[. ]+$/, (tail) => "_".repeat(tail.length));
+    if (WINDOWS_DEVICE.test(safe)) safe = "_" + safe;
+    out.push(safe);
   }
   return out.length ? out : undefined;
+}
+
+export interface ExtractJob {
+  entry: ArchiveEntry;
+  segments: string[];
+}
+
+export interface ExtractPlan {
+  jobs: ExtractJob[];
+  /** Entries whose path would leave the target folder. */
+  unsafe: number;
+  /** Entries that would land on a file another entry already writes. */
+  duplicates: number;
+}
+
+/** "a\\b", "./a/b" and "/a/b" all become "a/b". */
+function normalizedPath(path: string): string {
+  return path.replace(/\\/g, "/").split("/").filter((s) => s && s !== ".").join("/");
+}
+
+/**
+ * Pick the files to extract and where each goes.
+ * @param paths exact entry paths (the webview sends the raw path of every file
+ *   under a selected folder); a path ending in "/" also takes everything below
+ *   it. Undefined or empty means everything.
+ * @param caseInsensitive the target file system folds case, so "README" and
+ *   "readme" would overwrite each other: the later one is skipped.
+ */
+export function planExtract(all: ArchiveEntry[], paths: string[] | undefined, caseInsensitive: boolean): ExtractPlan {
+  let chosen = all;
+  if (paths && paths.length) {
+    const exact = new Set(paths);
+    const folders = paths.filter((p) => p.endsWith("/")).map((p) => normalizedPath(p) + "/");
+    chosen = all.filter(
+      (e) => exact.has(e.path) || (folders.length > 0 && folders.some((f) => (normalizedPath(e.path) + "/").startsWith(f))),
+    );
+  }
+  const jobs: ExtractJob[] = [];
+  const targets = new Set<string>();
+  let unsafe = 0;
+  let duplicates = 0;
+  for (const entry of chosen) {
+    if (entry.dir || entry.special) continue;
+    const segments = safeSegments(entry.path);
+    if (!segments) {
+      unsafe++;
+      continue;
+    }
+    const key = caseInsensitive ? segments.join("/").toLowerCase() : segments.join("/");
+    if (targets.has(key)) {
+      duplicates++;
+      continue;
+    }
+    targets.add(key);
+    jobs.push({ entry, segments });
+  }
+  return { jobs, unsafe, duplicates };
+}
+
+/**
+ * Decode the start of an entry as UTF-8 text, or undefined if it looks binary.
+ * A cut inside a multi-byte character is moved back to the character's start.
+ */
+export function textPreview(bytes: Uint8Array, max: number): string | undefined {
+  if (bytes.subarray(0, 8000).includes(0)) return undefined;
+  let cut = Math.min(bytes.length, max);
+  if (cut < bytes.length) {
+    for (let back = 0; back < 3 && cut > 0 && (bytes[cut] & 0xc0) === 0x80; back++) cut--;
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, cut));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A lazily opened value that is opened again after a failure (7-Zip installed
+ * after the first try, a file that was being written) or after `reset`.
+ */
+export function retryingOpener<T>(open: () => Promise<T>): { get(): Promise<T>; reset(): void } {
+  let current: Promise<T> | undefined;
+  return {
+    get() {
+      if (!current) {
+        const opening = open();
+        current = opening;
+        opening.catch(() => {
+          if (current === opening) current = undefined;
+        });
+      }
+      return current;
+    },
+    reset() {
+      current = undefined;
+    },
+  };
 }

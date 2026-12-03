@@ -19,24 +19,37 @@ body {
   background: var(--vscode-editor-background);
   overflow: hidden;
 }
-#toolbar {
+/* Toolbar, formula bar, grid and sheet tabs stack in a column: the grid takes
+   whatever height the bars leave, so a larger font or a wrapped toolbar never
+   hides its first rows. */
+body {
   display: flex;
+  flex-direction: column;
+}
+#toolbar {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 6px;
   padding: 5px 8px;
-  height: 37px;
+  min-height: 37px;
   border-bottom: 1px solid var(--border);
   background: var(--headbg);
   white-space: nowrap;
 }
+/* The file name takes the free space and shortens with an ellipsis; a zero basis
+   keeps a long name from pushing the buttons onto a second toolbar row. */
 #filename {
+  flex: 1 1 0;
+  min-width: 6em;
   font-weight: 600;
   opacity: 0.9;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 #spacer {
-  flex: 1;
+  flex: none;
 }
 #toolbar button {
   background: var(--vscode-button-secondaryBackground, #3a3d41);
@@ -78,8 +91,9 @@ body {
   font-variant-numeric: tabular-nums;
 }
 #grid-wrap {
-  position: absolute;
-  inset: 63px 0 30px;
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow: auto;
   outline: none;
 }
@@ -116,7 +130,6 @@ table.sheet thead th {
   background: var(--headbg);
   text-align: center;
   font-weight: 600;
-  opacity: 0.9;
   user-select: none;
 }
 table.sheet thead th.pad {
@@ -127,9 +140,10 @@ table.sheet th.rowhead {
   left: 0;
   z-index: 2;
   background: var(--headbg);
+  /* Dimmed text, opaque cell: cells scrolled under the header must not show through. */
+  color: var(--vscode-descriptionForeground, #9d9d9d);
   text-align: center;
   font-weight: 500;
-  opacity: 0.75;
   user-select: none;
   cursor: pointer;
 }
@@ -145,8 +159,7 @@ table.sheet th.corner {
   cursor: pointer;
 }
 th.head-active {
-  color: var(--vscode-foreground);
-  opacity: 1 !important;
+  color: var(--vscode-list-activeSelectionForeground, var(--vscode-foreground));
   background: var(--sel) !important;
 }
 table.sheet td {
@@ -181,10 +194,7 @@ table.sheet td.match {
   user-select: text;
 }
 #tabs {
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  right: 0;
+  flex: none;
   height: 30px;
   display: flex;
   align-items: stretch;
@@ -219,15 +229,12 @@ table.sheet td.match {
   font-style: italic;
 }
 #fbar {
-  position: absolute;
-  top: 37px;
-  left: 0;
-  right: 0;
-  height: 26px;
+  flex: none;
+  min-height: 26px;
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 0 8px;
+  padding: 1px 8px;
   border-bottom: 1px solid var(--border);
   background: var(--vscode-editor-background);
 }

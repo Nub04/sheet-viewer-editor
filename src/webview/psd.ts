@@ -79,9 +79,10 @@ onLoad(async (msg) => {
   const list = el("div", { class: "layers" });
   for (const flat of layers) list.append(layerRow(flat));
   const panel = el("div", null, el("h3", { style: { marginTop: "14px" } }, `Layers (${layers.length})`), list);
-  const style = document.createElement("style");
-  style.textContent = LAYER_CSS;
-  document.head.append(style);
+  // Added once: the file is loaded again whenever it changes on disk.
+  if (!document.getElementById("psd-layer-css")) {
+    document.head.append(el("style", { id: "psd-layer-css" }, LAYER_CSS));
+  }
 
   await showImageViewer(
     msg.name,
