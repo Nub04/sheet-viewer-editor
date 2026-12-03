@@ -12,6 +12,7 @@ const firstPara = (bytes) => {
   const xml = documentOf(bytes);
   return xml.slice(xml.indexOf("<w:p>"), xml.indexOf("</w:p>") + 6).replace(/ xml:space="preserve"/g, "");
 };
+const FN = '<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/></w:r>';
 const plainRun = (text, rPr = "") => `<w:r>${rPr ? `<w:rPr>${rPr}</w:rPr>` : ""}<w:t>${text}</w:t></w:r>`;
 
 // ---------------------------------------------------------------------------
@@ -54,6 +55,18 @@ test("words replaced on both sides of a short formatted word keep that word's ru
   assert.equal(firstPara(out), "<w:p>" + plainRun("cccccc ") + plainRun("X", "<w:b/>") + plainRun(" dddddd") + "</w:p>");
 });
 
+test("text inserted at the end of a run next to an edit in the following run keeps the first run's formatting", async () => {
+  const bytes = buildDocx(para(run("Hello") + run(" world", "<w:b/>")));
+  const out = await edit.applyEdits(bytes, { 0: "HelloXY kxrld" });
+  assert.equal(firstPara(out), "<w:p>" + plainRun("Hello") + plainRun("XY") + plainRun(" kxrld", "<w:b/>") + "</w:p>");
+});
+
+test("text inserted before a footnote mark next to an edit after it stays before the mark", async () => {
+  const bytes = buildDocx(para(run("Hello") + FN + run(" world", "<w:b/>")));
+  const out = await edit.applyEdits(bytes, { 0: "HelloXY kxrld" });
+  assert.equal(firstPara(out), "<w:p>" + plainRun("Hello") + plainRun("XY") + FN + plainRun(" kxrld", "<w:b/>") + "</w:p>");
+});
+
 test("many edits around a formatted run (well over a hundred characters changed) keep it", async () => {
   const words = (prefix) => Array.from({ length: 12 }, (_, i) => `${prefix}${String(i).padStart(2, "0")}xyzw`).join(" ");
   const left = words("left");
@@ -92,7 +105,6 @@ test("a long paragraph retyped almost entirely is planned quickly as one change"
 // Changes beside an anchor go to the text before it, whatever the typed text starts with.
 // ---------------------------------------------------------------------------
 
-const FN = '<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/></w:r>';
 
 test("text appended right after a footnote's text goes before the mark, whether or not it starts with the next character", async () => {
   const bytes = buildDocx(para(run("Claim here") + FN + run(" continues.")));

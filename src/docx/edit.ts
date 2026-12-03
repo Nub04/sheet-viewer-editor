@@ -767,7 +767,9 @@ function placeHunk(s: string, h: Hunk, lo: number, hi: number, anchors: readonly
  * Merges hunks split by a short run of equal characters, as diff tools do for
  * readability, when the run is no longer than the changes on both sides of it.
  * Only two kinds of merge happen, so no character ever moves into another run:
- * - inside one run, where merging changes nothing about formatting;
+ * - two hunks that would each put their text into the same run on their own
+ *   (an insertion at a run boundary belongs to the run before it, as insertAt
+ *   places it), where merging changes nothing about formatting;
  * - across an anchor (a picture, footnote mark, comment or bookmark), so that
  *   retyping a phrase around one counts as one change and is refused, instead
  *   of a scatter of letters that happen to match leaving the anchor among them.
@@ -775,7 +777,16 @@ function placeHunk(s: string, h: Hunk, lo: number, hi: number, anchors: readonly
  */
 function mergeCloseHunks(old: string, hunks: Hunk[], model: ParagraphModel): Hunk[] {
   const size = (h: Hunk) => Math.max(h.to - h.from, h.text.length);
-  const inOneRun = (from: number, to: number) => model.segments.some((s) => s.start <= from && to <= s.start + s.text.length);
+  const { segments } = model;
+  /** The one run whose formatting a hunk's text takes on its own, if there is one. */
+  const runOf = (h: Hunk): Segment | undefined => {
+    if (h.from < h.to) return segments.find((s) => s.start <= h.from && h.to <= s.start + s.text.length);
+    return (
+      segments.find((s) => s.start < h.from && h.from < s.start + s.text.length) ??
+      segments.find((s) => s.start + s.text.length === h.from) ??
+      segments.find((s) => s.start === h.from)
+    );
+  };
   const acrossAnchor = (from: number, to: number) => model.anchors.some((at) => from < at && at < to);
   const out: Hunk[] = [];
   for (const hunk of hunks) {
@@ -784,7 +795,8 @@ function mergeCloseHunks(old: string, hunks: Hunk[], model: ParagraphModel): Hun
       const last = out[out.length - 1];
       const gap = h.from - last.to;
       if (gap > size(last) || gap > size(h)) break;
-      if (!inOneRun(last.from, h.to) && !acrossAnchor(last.from, h.to)) break;
+      const run = runOf(last);
+      if (!(run && run === runOf(h)) && !acrossAnchor(last.from, h.to)) break;
       out.pop();
       h = { from: last.from, to: h.to, text: last.text + old.slice(last.to, h.from) + h.text };
     }
