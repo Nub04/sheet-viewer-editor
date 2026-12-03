@@ -211,6 +211,26 @@ test("saves and undos of one document run in order: an undo clicked during a lat
   assert.equal(await session.restore(b.ticket), "superseded");
 });
 
+test("closing the preview keeps the previous bytes of a save that failed partway, so the file can still be restored", async () => {
+  const original = buildDocx(para(run("Version zero")));
+  const { state, file } = memoryFile(original, {
+    onWrite: (bytes, s) => {
+      if (s.writes <= 2) {
+        s.content = bytes.slice(0, 60);
+        throw new Error("disk full");
+      }
+    },
+  });
+  const session = new edit.EditSession(file);
+  const failed = await session.save({ 0: "Version one" }, (await session.list()).digest);
+  assert.equal(failed.status, "failed");
+  assert.ok(failed.ticket);
+  session.dispose();
+  assert.equal(await session.restore(failed.ticket), "restored");
+  assert.ok(sameBytes(state.content, original));
+  assert.equal(await session.restore(failed.ticket), "closed", "and then the bytes are released");
+});
+
 test("an undo offer holds no file bytes; the session keeps only the latest save's and drops them on dispose", async () => {
   const original = buildDocx(para(run("Version zero")));
   const { file } = memoryFile(original);

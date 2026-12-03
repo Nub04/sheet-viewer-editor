@@ -127,7 +127,11 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     // undone. Undo offers hold a ticket, not bytes; closing the preview releases them.
     let docxSession: DocxEdit.EditSession | undefined;
     const editSession = () => (docxSession ??= new (docxEditor().EditSession)(documentFile()));
-    panel.onDidDispose(() => docxSession?.dispose());
+    let docxPanelClosed = false;
+    panel.onDidDispose(() => {
+      docxPanelClosed = true;
+      docxSession?.dispose();
+    });
 
     /** Sends the paragraphs to the edit panel. Returns the listing error, if there was one. */
     const sendParagraphs = async (): Promise<string | undefined> => {
@@ -160,7 +164,9 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
           );
           return;
         }
-        await load();
+        // A failed save can still be restored after its preview was closed; there is then nothing to reload.
+        if (docxPanelClosed) void vscode.window.showInformationMessage(`Restored the previous version of ${name}.`);
+        else await load();
       } catch (err) {
         void vscode.window
           .showErrorMessage(`Could not restore ${name}: ${err instanceof Error ? err.message : String(err)}`, "Try again")

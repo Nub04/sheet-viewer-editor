@@ -590,12 +590,14 @@ interface Hunk {
 }
 
 /**
- * Most edit operations a paragraph diff looks for. An edit with more (a
- * paragraph largely retyped) becomes one change from the first to the last
- * changed character, so a long paragraph never costs more than
- * O(length × MAX_DIFF_EDITS) to compare.
+ * Limits on the paragraph diff: the most single-character edits it looks for
+ * (dozens of replaced words fit easily), and the most character comparisons
+ * it makes. An edit beyond either (a long paragraph largely retyped) becomes
+ * one change from the first to the last changed character. The trace kept
+ * for the result grows with the square of the edits: at most about 4 MB.
  */
-const MAX_DIFF_EDITS = 64;
+const MAX_DIFF_EDITS = 1000;
+const MAX_DIFF_WORK = 20_000_000;
 
 /**
  * The changes that turn `a` into `b`, as separate hunks with unchanged text
@@ -607,7 +609,7 @@ function diffHunks(a: string, b: string): Hunk[] {
   const bEnd = b.length - suffix;
   const whole: Hunk[] = [{ from: prefix, to: aEnd, text: b.slice(prefix, bEnd) }];
   if (prefix === aEnd || prefix === bEnd) return whole; // a plain insertion or deletion
-  const inner = myersHunks(a, prefix, aEnd, b, prefix, bEnd, MAX_DIFF_EDITS);
+  const inner = myersHunks(a, prefix, aEnd, b, prefix, bEnd, MAX_DIFF_EDITS, MAX_DIFF_WORK);
   if (!inner) return whole;
   // A hunk edge between the halves of a surrogate pair moves outwards (the text
   // beside it is equal in both strings), and hunks that then touch are merged.
@@ -633,7 +635,8 @@ function diffHunks(a: string, b: string): Hunk[] {
 /**
  * Myers' O(ND) difference of a[aStart, aEnd) and b[bStart, bEnd), as the
  * changed ranges between the runs of equal characters, in order. Undefined
- * when more than `maxEdits` single-character edits are needed.
+ * when more than `maxEdits` single-character edits or more than `maxWork`
+ * steps are needed.
  */
 function myersHunks(
   a: string,
@@ -643,25 +646,31 @@ function myersHunks(
   bStart: number,
   bEnd: number,
   maxEdits: number,
+  maxWork: number,
 ): { aFrom: number; aTo: number; bFrom: number; bTo: number }[] | undefined {
   const n = aEnd - aStart;
   const m = bEnd - bStart;
   const max = Math.min(n + m, maxEdits);
   const offset = max + 1;
   const v = new Int32Array(2 * max + 3);
+  // trace[d] is v for diagonals -d..d before step d, so it holds 2d+1 values.
   const trace: Int32Array[] = [];
+  let work = 0;
   for (let d = 0; d <= max; d++) {
-    trace.push(v.slice());
+    trace.push(v.slice(offset - d, offset + d + 1));
     for (let k = -d; k <= d; k += 2) {
       let x = k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1]) ? v[offset + k + 1] : v[offset + k - 1] + 1;
       let y = x - k;
+      const from = x;
       while (x < n && y < m && a.charCodeAt(aStart + x) === b.charCodeAt(bStart + y)) {
         x++;
         y++;
       }
+      work += x - from + 1;
       v[offset + k] = x;
-      if (x >= n && y >= m) return hunksFromTrace(trace, d, n, m, offset, aStart, bStart);
+      if (x >= n && y >= m) return hunksFromTrace(trace, d, n, m, aStart, bStart);
     }
+    if (work > maxWork) return undefined;
   }
   return undefined;
 }
@@ -672,7 +681,6 @@ function hunksFromTrace(
   edits: number,
   n: number,
   m: number,
-  offset: number,
   aStart: number,
   bStart: number,
 ): { aFrom: number; aTo: number; bFrom: number; bTo: number }[] {
@@ -680,10 +688,10 @@ function hunksFromTrace(
   let x = n;
   let y = m;
   for (let d = edits; d > 0; d--) {
-    const v = trace[d];
+    const v = trace[d]; // diagonal j is at v[j + d]
     const k = x - y;
-    const prevK = k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1]) ? k + 1 : k - 1;
-    const prevX = v[offset + prevK];
+    const prevK = k === -d || (k !== d && v[k - 1 + d] < v[k + 1 + d]) ? k + 1 : k - 1;
+    const prevX = v[prevK + d];
     const snakeX = prevK === k + 1 ? prevX : prevX + 1; // where the equal run after this edit starts
     if (x > snakeX) equal.push([snakeX, snakeX - k, x - snakeX]);
     x = prevX;
@@ -757,14 +765,18 @@ function placeHunk(s: string, h: Hunk, lo: number, hi: number, anchors: readonly
 
 /**
  * Merges hunks split by a short run of equal characters, as diff tools do for
- * readability: when the equal run is no longer than the changes on both sides
- * of it, the two changes and the run become one. Retyping a phrase then counts
- * as one change instead of a scatter of letters that happen to match (which
- * could leave a comment or bookmark around an arbitrary few of them), while
- * two separate edits with real text between them stay separate.
+ * readability, when the run is no longer than the changes on both sides of it.
+ * Only two kinds of merge happen, so no character ever moves into another run:
+ * - inside one run, where merging changes nothing about formatting;
+ * - across an anchor (a picture, footnote mark, comment or bookmark), so that
+ *   retyping a phrase around one counts as one change and is refused, instead
+ *   of a scatter of letters that happen to match leaving the anchor among them.
+ * Two separate edits with real text between them always stay separate.
  */
-function mergeCloseHunks(old: string, hunks: Hunk[]): Hunk[] {
+function mergeCloseHunks(old: string, hunks: Hunk[], model: ParagraphModel): Hunk[] {
   const size = (h: Hunk) => Math.max(h.to - h.from, h.text.length);
+  const inOneRun = (from: number, to: number) => model.segments.some((s) => s.start <= from && to <= s.start + s.text.length);
+  const acrossAnchor = (from: number, to: number) => model.anchors.some((at) => from < at && at < to);
   const out: Hunk[] = [];
   for (const hunk of hunks) {
     let h = hunk;
@@ -772,6 +784,7 @@ function mergeCloseHunks(old: string, hunks: Hunk[]): Hunk[] {
       const last = out[out.length - 1];
       const gap = h.from - last.to;
       if (gap > size(last) || gap > size(h)) break;
+      if (!inOneRun(last.from, h.to) && !acrossAnchor(last.from, h.to)) break;
       out.pop();
       h = { from: last.from, to: h.to, text: last.text + old.slice(last.to, h.from) + h.text };
     }
@@ -781,12 +794,12 @@ function mergeCloseHunks(old: string, hunks: Hunk[]): Hunk[] {
 }
 
 /** The hunks of an edit, each moved next to an anchor where the text allows (see placeHunk). */
-function planHunks(old: string, next: string, anchors: readonly number[]): Hunk[] {
-  const hunks = mergeCloseHunks(old, diffHunks(old, next));
+function planHunks(old: string, next: string, model: ParagraphModel): Hunk[] {
+  const hunks = mergeCloseHunks(old, diffHunks(old, next), model);
   for (let i = 0; i < hunks.length; i++) {
     const lo = i > 0 ? hunks[i - 1].to + 1 : 0;
     const hi = i + 1 < hunks.length ? hunks[i + 1].from - 1 : old.length;
-    hunks[i] = placeHunk(old, hunks[i], lo, hi, anchors);
+    hunks[i] = placeHunk(old, hunks[i], lo, hi, model.anchors);
   }
   return hunks;
 }
@@ -801,7 +814,7 @@ function planParagraphEdit(xml: string, para: ParagraphNode, model: ParagraphMod
     list.push({ from: from - seg.start, to: to - seg.start, text });
     runEdits.set(seg, list);
   };
-  for (const h of planHunks(model.text, next, model.anchors)) {
+  for (const h of planHunks(model.text, next, model)) {
     // Content strictly inside the changed text would be lost or moved, so the edit is refused.
     if (model.anchors.some((at) => h.from < at && at < h.to)) {
       throw new Error(
@@ -1134,11 +1147,13 @@ export type SessionSaveResult =
  * The editing session of one open document. Listing, saving and undoing run
  * one at a time, in order, so an undo cannot interleave with a save, and the
  * session keeps the previous bytes of the latest save only (the only one that
- * can be undone). Older saves answer "superseded"; after dispose(), "closed".
+ * can be undone). Older saves answer "superseded"; after dispose(), "closed",
+ * except a save that failed partway: the file may be incomplete, so its
+ * previous bytes are kept until they are restored.
  */
 export class EditSession {
   private tail: Promise<unknown> = Promise.resolve();
-  private latest: { id: number; version: SavedVersion } | undefined;
+  private latest: { id: number; version: SavedVersion; failed: boolean } | undefined;
   private nextId = 1;
   private closed = false;
 
@@ -1164,31 +1179,34 @@ export class EditSession {
       if (result.status === "unchanged" || result.status === "stale") return result;
       if (result.status === "failed" && !result.version) return { status: "failed", message: result.message };
       // A newer save replaces the latest one, and with it the bytes the older one kept.
-      const ticket = this.keep(result.version!);
+      const ticket = this.keep(result.version!, result.status === "failed");
       return result.status === "saved" ? { status: "saved", ticket } : { status: "failed", message: result.message, ticket };
     });
   }
 
-  private keep(version: SavedVersion): SaveTicket {
+  private keep(version: SavedVersion, failed: boolean): SaveTicket {
     const id = this.nextId++;
-    if (!this.closed) this.latest = { id, version };
+    if (!this.closed || failed) this.latest = { id, version, failed };
     return { id };
   }
 
   /** Undo the save `ticket` stands for. Only the latest save can be undone, and only once. */
   restore(ticket: SaveTicket): Promise<"restored" | "changed" | "superseded" | "closed"> {
     return this.serial(async () => {
-      if (this.closed) return "closed";
-      if (this.latest?.id !== ticket.id) return "superseded";
+      if (this.latest?.id !== ticket.id) return this.closed ? "closed" : "superseded";
       const result = await restoreVersion(this.file, this.latest.version);
       if (result === "restored") this.latest = undefined;
       return result;
     });
   }
 
-  /** The preview closed: release the kept bytes. Pending undo offers then answer "closed". */
+  /**
+   * The preview closed: release the bytes kept for undoing a save, so pending
+   * undo offers answer "closed". The bytes of a save that failed partway stay
+   * until restored, because the file may be incomplete without them.
+   */
   dispose(): void {
     this.closed = true;
-    this.latest = undefined;
+    if (!this.latest?.failed) this.latest = undefined;
   }
 }

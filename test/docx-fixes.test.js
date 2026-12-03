@@ -48,6 +48,23 @@ test("two edits on either side of a picture both apply, and the picture stays", 
   assert.equal(firstPara(out), "<w:p>" + plainRun("Left the side ") + PIC + plainRun(" right the side") + "</w:p>");
 });
 
+test("words replaced on both sides of a short formatted word keep that word's run", async () => {
+  const bytes = buildDocx(para(run("aaaaaa ") + run("X", "<w:b/>") + run(" bbbbbb")));
+  const out = await edit.applyEdits(bytes, { 0: "cccccc X dddddd" });
+  assert.equal(firstPara(out), "<w:p>" + plainRun("cccccc ") + plainRun("X", "<w:b/>") + plainRun(" dddddd") + "</w:p>");
+});
+
+test("many edits around a formatted run (well over a hundred characters changed) keep it", async () => {
+  const words = (prefix) => Array.from({ length: 12 }, (_, i) => `${prefix}${String(i).padStart(2, "0")}xyzw`).join(" ");
+  const left = words("left");
+  const right = words("rite");
+  const bytes = buildDocx(para(run(left + " ") + run("KEEP", "<w:i/>") + run(" " + right)));
+  const newLeft = words("LEFT");
+  const newRight = words("RITE");
+  const out = await edit.applyEdits(bytes, { 0: `${newLeft} KEEP ${newRight}` });
+  assert.equal(firstPara(out), "<w:p>" + plainRun(newLeft + " ") + plainRun("KEEP", "<w:i/>") + plainRun(" " + newRight) + "</w:p>");
+});
+
 test("a retyped phrase still counts as one change, so it is refused across an anchor", async () => {
   const bytes = buildDocx(para(run("See ") + '<w:bookmarkStart w:id="1" w:name="_Ref1"/>' + run("Figure 1") + '<w:bookmarkEnd w:id="1"/>' + run(" here")));
   await assert.rejects(edit.applyEdits(bytes, { 0: "Check Table 2 here" }), /can't be edited across/);
