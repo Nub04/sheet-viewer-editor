@@ -9,6 +9,7 @@ import * as os from "os";
 import * as path from "path";
 import { strFromU8, unzipSync } from "fflate";
 
+import { isProcessAlive } from "./sessionCache";
 export { isProcessAlive, sessionDir, sweepSessions } from "./sessionCache";
 
 export const EXPORT_TIMEOUT_MS = 120_000;
@@ -29,6 +30,8 @@ export type ExportEvent =
   /** The small copy of slide `index` for the thumbnail strip. Sent right before its "slide" line. */
   | { type: "thumb"; index: number; file: string }
   | { type: "cancelled" }
+  /** The script holds the machine-wide export lock: the wait for another window's export is over. */
+  | { type: "locked" }
   | { type: "error"; code: string; message: string };
 
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
@@ -68,6 +71,8 @@ export function parseExportLine(line: string): ExportEvent | undefined {
       return undefined;
     case "cancelled":
       return { type: "cancelled" };
+    case "locked":
+      return { type: "locked" };
     case "error":
       return {
         type: "error",
@@ -303,6 +308,8 @@ export interface ExportOptions {
   timeouts?: Partial<ExportTimeouts>;
   onInfo?: (info: { count: number; width: number; height: number }) => void | Promise<void>;
   onSlide: (slide: SlideEvent) => void | Promise<void>;
+  /** Called with the Windows-side work folder once it is known (remembered for the startup sweep). */
+  onWorkDir?: (work: WorkDir) => void;
 }
 
 const OLE_MAGIC = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
@@ -355,6 +362,8 @@ export function describeExportError(err: unknown): string {
         return "PowerPoint couldn't open this file. It may be damaged";
       case "timeout":
         return "PowerPoint took too long to export this deck";
+      case "busy":
+        return "PowerPoint is busy exporting a deck for another window";
       case "unavailable":
         return err.message;
     }
@@ -423,6 +432,11 @@ export class DeckExport {
     if (!/^[a-z]{3,4}$/.test(ext)) throw new ExportError("bad-ext", "Unsupported PowerPoint extension.");
 
     const work = await workDir(host);
+    try {
+      this.opts.onWorkDir?.(work);
+    } catch {
+      /* only a hint for the next start */
+    }
     this.throwIfCancelled();
     const scriptWin = await ensureScript(work, this.opts.scriptSource);
     this.throwIfCancelled();
@@ -439,6 +453,8 @@ export class DeckExport {
     try {
       await fs.promises.writeFile(deckLocal, bytes);
       await fs.promises.mkdir(outLocal, { recursive: true });
+      // Who started this run: if this host dies, the next start can tell these files are leftovers.
+      await fs.promises.writeFile(path.join(outLocal, OWNER_FILE), JSON.stringify(currentOwner(host.kind)));
       this.outLocal = outLocal;
       // No await between this check and the spawn inside spawnAndParse: a cancel
       // arriving earlier is honoured here, and one arriving later writes the flag.
@@ -458,6 +474,9 @@ export class DeckExport {
         String(this.opts.width),
         "-ThumbWidth",
         String(this.opts.thumbWidth ?? THUMB_WIDTH),
+        // The wait for another window's export, inside the limit before the "locked" line.
+        "-LockWaitMs",
+        String(lockWaitMs(this.timeouts.totalMs)),
       ];
       const summary = await this.spawnAndParse(host.powershell, args, outLocal);
       return { ...summary, ms: Date.now() - started };
@@ -473,7 +492,8 @@ export class DeckExport {
 
   /** Run the script in -Cleanup mode. Bounded; a stuck cleanup is left to the next export's orphan check. */
   private cleanup(powershell: string, scriptWin: string, deckWin: string, outWin: string): Promise<void> {
-    const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptWin, "-Cleanup", "-In", deckWin, "-Out", outWin];
+    const lockWait = String(Math.max(1_000, this.timeouts.cleanupMs - 10_000));
+    const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptWin, "-Cleanup", "-In", deckWin, "-Out", outWin, "-LockWaitMs", lockWait];
     return new Promise((resolve) => {
       try {
         execFile(powershell, args, { windowsHide: true, timeout: this.timeouts.cleanupMs }, () => resolve());
@@ -554,6 +574,10 @@ export class DeckExport {
 
       const parser = createLineParser((ev) => {
         switch (ev.type) {
+          case "locked":
+            // Waiting for another window's export is over: the open gets the full limit.
+            arm(this.timeouts.totalMs);
+            break;
           case "info": {
             const got = { count: ev.count, width: ev.width, height: ev.height };
             info = got;
@@ -598,8 +622,18 @@ export class DeckExport {
   }
 }
 
+/** The script's wait for the export lock: what is left of the pre-"locked" limit after start-up. */
+export function lockWaitMs(totalMs: number): number {
+  return Math.max(1_000, totalMs - 10_000);
+}
+
 /** Working folder on the Windows side (`local` for this process, `win` for PowerShell). */
-async function workDir(host: Host): Promise<{ local: string; win: string }> {
+export interface WorkDir {
+  local: string;
+  win: string;
+}
+
+async function workDir(host: Host): Promise<WorkDir> {
   if (host.kind === "win32") {
     const dir = path.join(os.tmpdir(), "sve-pptx");
     await fs.promises.mkdir(dir, { recursive: true });
@@ -613,7 +647,7 @@ async function workDir(host: Host): Promise<{ local: string; win: string }> {
 }
 
 /** Copy the script to the Windows side when it changed, so PowerShell never runs it from a UNC or extension path. */
-async function ensureScript(work: { local: string; win: string }, source: string): Promise<string> {
+async function ensureScript(work: WorkDir, source: string): Promise<string> {
   const want = await fs.promises.readFile(source);
   const dest = path.join(work.local, "export-slides.ps1");
   let current: Buffer | undefined;
@@ -652,11 +686,12 @@ export async function wslToWindowsPath(localPath: string): Promise<string> {
 /**
  * PowerShell command that opens one file with its Windows shell association (PowerPoint for a deck).
  * The path is a single-quoted literal with quotes doubled, so it can never become code.
- * Start-Process in Windows PowerShell 5.1 takes -FilePath; it has no -LiteralPath.
+ * Invoke-Item -LiteralPath, not Start-Process -FilePath: -FilePath is a wildcard, so
+ * "a [b].pptx" would open a sibling named "a b.pptx".
  */
 export function buildStartCommand(windowsPath: string): string {
   const literal = `'${windowsPath.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&")}'`;
-  return `Start-Process -FilePath ${literal}`;
+  return `Invoke-Item -LiteralPath ${literal}`;
 }
 
 /** Open the original deck in the user's own PowerPoint, through the Windows shell. */
@@ -669,6 +704,153 @@ export function openWithWindowsShell(powershell: string, windowsPath: string): P
       (err) => (err ? reject(new ExportError("open-shell", "PowerShell couldn't start the file.")) : resolve()),
     );
   });
+}
+
+// ---------------------------------------------------------------------------
+// Leftovers of a dead extension host on the Windows side.
+//
+// On WSL, killing the extension host also ends powershell.exe at its next stdout write,
+// so neither the script's finally nor this process's cleanup runs: the deck copy stays
+// open in PowerPoint with DisplayAlerts and AutomationSecurity changed. Every out-<id>
+// folder carries an owner file; at the next start, the folders whose owner is gone are
+// handed to the script's -Sweep mode (which closes the deck and restores the settings
+// from the run's state file) and then deleted.
+// ---------------------------------------------------------------------------
+
+export const OWNER_FILE = "owner.txt";
+
+/** The extension host that started an export. Only owners of the same kind (and WSL distro) are judged. */
+export interface ExportOwner {
+  kind: string;
+  /** WSL distro name. */
+  distro?: string;
+  /** Linux boot id: a different one means that host is gone (the distro restarted). */
+  boot?: string;
+  pid: number;
+  /** Process start time (Linux clock ticks), so a reused pid isn't taken for the owner. */
+  start?: string;
+}
+
+function readText(file: string): string | undefined {
+  try {
+    return fs.readFileSync(file, "utf8").trim();
+  } catch {
+    return undefined;
+  }
+}
+
+/** Start time of a Linux process (field 22 of /proc/<pid>/stat), or undefined. */
+export function processStart(pid: number | "self"): string | undefined {
+  const stat = readText(`/proc/${pid}/stat`);
+  if (!stat) return undefined;
+  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  return fields[19];
+}
+
+export function currentOwner(kind: string): ExportOwner {
+  if (kind !== "wsl") return { kind, pid: process.pid };
+  return {
+    kind,
+    distro: process.env.WSL_DISTRO_NAME ?? "",
+    boot: readText("/proc/sys/kernel/random/boot_id") ?? "",
+    pid: process.pid,
+    start: processStart("self"),
+  };
+}
+
+export interface OwnerProbe {
+  isAlive(pid: number): boolean;
+  startOf(pid: number): string | undefined;
+}
+
+const realOwnerProbe: OwnerProbe = { isAlive: isProcessAlive, startOf: (pid) => processStart(pid) };
+
+/** True only when `owner` is known to be gone. An owner this host can't judge (another kind or distro) is never dead. */
+export function ownerIsDead(owner: ExportOwner, me: ExportOwner, probe: OwnerProbe = realOwnerProbe): boolean {
+  if (!owner || typeof owner !== "object" || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) return false;
+  if (owner.kind !== me.kind) return false;
+  if (me.kind === "wsl") {
+    if (owner.distro !== me.distro) return false;
+    if (owner.boot !== me.boot) return true;
+  }
+  if (owner.pid === me.pid && owner.start === me.start) return false;
+  if (!probe.isAlive(owner.pid)) return true;
+  const start = owner.start ? probe.startOf(owner.pid) : undefined;
+  return start !== undefined && start !== owner.start;
+}
+
+const OUT_DIR_RE = /^out-([0-9a-f]{12})$/;
+const SWEEP_TIMEOUT_MS = 30_000;
+
+function stateEnded(outLocal: string): boolean | undefined {
+  const text = readText(path.join(outLocal, "state.txt"));
+  if (text === undefined) return undefined;
+  return /^ended=1$/m.test(text);
+}
+
+export interface LeftoverSweepOptions {
+  host: Host;
+  work: WorkDir;
+  /** Local path of the bundled export-slides.ps1. */
+  scriptSource: string;
+  me?: ExportOwner;
+  probe?: OwnerProbe;
+  timeoutMs?: number;
+}
+
+/**
+ * Remove the deck copies and out folders of dead extension hosts from the Windows work
+ * folder. PowerShell runs only when one of them may still have a deck open or settings
+ * changed (a state file without ended=1); it never starts PowerPoint. Returns the ids removed.
+ */
+export async function sweepExportLeftovers(opts: LeftoverSweepOptions): Promise<string[]> {
+  const { host, work } = opts;
+  if (host.kind === "unavailable") return [];
+  const me = opts.me ?? currentOwner(host.kind);
+  let names: string[];
+  try {
+    names = await fs.promises.readdir(work.local);
+  } catch {
+    return [];
+  }
+  const dead: string[] = [];
+  for (const name of names) {
+    const m = OUT_DIR_RE.exec(name);
+    if (!m) continue;
+    let owner: ExportOwner;
+    try {
+      owner = JSON.parse(await fs.promises.readFile(path.join(work.local, name, OWNER_FILE), "utf8"));
+    } catch {
+      continue; // no owner file: left to the script's one-day rule
+    }
+    if (ownerIsDead(owner, me, opts.probe)) dead.push(m[1]);
+  }
+  if (!dead.length) return [];
+  if (dead.some((id) => stateEnded(path.join(work.local, `out-${id}`)) === false)) {
+    try {
+      const scriptWin = await ensureScript(work, opts.scriptSource);
+      const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptWin, "-Sweep", "-Work", work.win, "-LockWaitMs", "20000"];
+      await new Promise<void>((resolve) => {
+        try {
+          execFile(host.powershell, args, { windowsHide: true, timeout: opts.timeoutMs ?? SWEEP_TIMEOUT_MS }, () => resolve());
+        } catch {
+          resolve();
+        }
+      });
+    } catch {
+      /* the next export's own orphan check tries again */
+    }
+  }
+  const removed: string[] = [];
+  for (const id of dead) {
+    const out = path.join(work.local, `out-${id}`);
+    // Still unhandled (its PowerShell may still be finishing, or the sweep couldn't run): next time.
+    if (stateEnded(out) === false) continue;
+    for (const ext of ["pptx", "pptm"]) await fs.promises.rm(path.join(work.local, `deck-${id}.${ext}`), { force: true }).catch(() => undefined);
+    await fs.promises.rm(out, { recursive: true, force: true }).catch(() => undefined);
+    removed.push(id);
+  }
+  return removed;
 }
 
 // ---------------------------------------------------------------------------
@@ -758,6 +940,8 @@ export interface DeckListener {
   done(result: { fromCache: boolean; ms: number }): void;
   /** What `SlideCacheOptions.scan` found, right after `start`. Not called when there is no scan result. */
   media?(media: unknown): void;
+  /** A non-fatal message: a Re-render failed, and the cached slides were sent again instead. */
+  notice?(message: string): void;
   /** `outline` reads the slide text from the deck bytes (shared by every listener), or is undefined if the deck couldn't be read. */
   fail(err: unknown, outline: (() => Promise<OutlineSlide[]>) | undefined): void;
 }
@@ -788,9 +972,11 @@ export interface SlideCacheOptions {
   /**
    * Runs once on the deck bytes an export reads (moving media). The result is passed to
    * listeners and stored in the manifest, so a cache hit never reads the deck for it.
-   * Must not throw (a throw counts as no result).
+   * A throw or a rejection counts as no result.
    */
   scan?: (bytes: Uint8Array) => unknown;
+  /** Called with the Windows-side work folder when an export resolves it. */
+  onWorkDir?: (work: WorkDir) => void;
 }
 
 class CacheJob {
@@ -803,6 +989,9 @@ class CacheJob {
   export?: DeckExport;
   settled: Promise<void> = Promise.resolve();
 
+  /** The job's own folder (j-<id>) under the session root. */
+  constructor(readonly dir: string) {}
+
   cancel(): void {
     this.cancelled = true;
     this.export?.cancel();
@@ -812,6 +1001,11 @@ class CacheJob {
 export class SlideCache {
   private readonly jobs = new Map<string, CacheJob>();
   private readonly running = new Set<CacheJob>();
+  /** The job folder each listener shows, and how many listeners show each folder. */
+  private readonly shown = new Map<DeckListener, string>();
+  private readonly refs = new Map<string, number>();
+  /** The folder of each key's manifest, as far as this cache has seen it. */
+  private readonly current = new Map<string, string>();
   private notInstalled?: ExportError;
   private closed = false;
 
@@ -831,6 +1025,7 @@ export class SlideCache {
     if (live && !live.cancelled && !live.finished) {
       // A second panel, or a Re-render while the deck is still exporting: share the job.
       live.listeners.add(listener);
+      this.show(listener, live.dir);
       if (live.info) {
         listener.start(live.info);
         if (live.media !== undefined) listener.media?.(live.media);
@@ -841,16 +1036,17 @@ export class SlideCache {
     if (!req.force) {
       const cached = readManifest(this.opts.root, req.key);
       if (cached) {
-        this.emitCached(cached, listener);
-        return { close: () => undefined };
+        this.emitCached(req.key, cached, listener);
+        return { close: () => this.unshow(listener) };
       }
     }
     if (this.closed) {
       listener.fail(new ExportError("cancelled", "The extension is shutting down."), undefined);
       return { close: () => undefined };
     }
-    const job = new CacheJob();
+    const job = new CacheJob(`j-${randomBytes(6).toString("hex")}`);
     job.listeners.add(listener);
+    this.show(listener, job.dir);
     this.jobs.set(req.key, job);
     this.running.add(job);
     job.settled = this.runJob(job, req)
@@ -889,12 +1085,58 @@ export class SlideCache {
       close: () => {
         job.listeners.delete(listener);
         if (job.listeners.size === 0 && !job.finished) job.cancel();
+        this.unshow(listener);
       },
     };
   }
 
-  private emitCached(m: Manifest, listener: DeckListener): void {
+  // A Re-render writes a new job folder and swaps the manifest. The older folder is
+  // deleted once no listener shows it and no manifest points to it, so URLs already
+  // sent to a webview stay valid while that panel still shows them.
+
+  private show(listener: DeckListener, dir: string): void {
+    const prev = this.shown.get(listener);
+    if (prev === dir) return;
+    this.shown.set(listener, dir);
+    this.refs.set(dir, (this.refs.get(dir) ?? 0) + 1);
+    if (prev !== undefined) this.release(prev);
+  }
+
+  private unshow(listener: DeckListener): void {
+    const prev = this.shown.get(listener);
+    if (prev === undefined) return;
+    this.shown.delete(listener);
+    this.release(prev);
+  }
+
+  private release(dir: string): void {
+    const n = (this.refs.get(dir) ?? 1) - 1;
+    if (n > 0) {
+      this.refs.set(dir, n);
+      return;
+    }
+    this.refs.delete(dir);
+    this.dropIfUnused(dir);
+  }
+
+  private dropIfUnused(dir: string): void {
+    if (this.closed || this.refs.has(dir) || !JOB_DIR_RE.test(dir)) return;
+    for (const d of this.current.values()) if (d === dir) return;
+    for (const job of this.running) if (job.dir === dir && !job.finished) return;
+    void fs.promises.rm(path.join(this.opts.root, dir), { recursive: true, force: true }).catch(() => undefined);
+  }
+
+  /** Record that `key`'s manifest now points to `dir`; the folder it pointed to before may go. */
+  private setCurrent(key: string, dir: string): void {
+    const old = this.current.get(key);
+    this.current.set(key, dir);
+    if (old !== undefined && old !== dir) this.dropIfUnused(old);
+  }
+
+  private emitCached(key: string, m: Manifest, listener: DeckListener): void {
     const dir = path.join(this.opts.root, m.dir);
+    this.setCurrent(key, m.dir);
+    this.show(listener, m.dir);
     listener.start({ count: m.count, width: m.width, height: m.height });
     if (m.media !== undefined) listener.media?.(m.media);
     for (const s of m.slides) {
@@ -906,74 +1148,92 @@ export class SlideCache {
   private async runJob(job: CacheJob, req: DeckRequest): Promise<void> {
     const { root } = this.opts;
     let bytes: Uint8Array | undefined;
+    let readFailed = false;
     const fail = (err: unknown) => {
       job.finished = true;
-      const deck = bytes;
+      // A failed Re-render keeps the slides already in the cache, with a notice.
+      const cached = req.force ? readManifest(root, req.key) : undefined;
+      if (cached) {
+        const why = `Re-render failed: ${describeExportError(err)}.`;
+        for (const l of [...job.listeners]) {
+          this.emitCached(req.key, cached, l);
+          l.notice?.(why);
+        }
+        return;
+      }
       let memo: Promise<OutlineSlide[]> | undefined;
-      const outline = deck ? () => (memo ??= extractOutline(deck)) : undefined;
+      // Read lazily: a job that failed before reading the deck reads it only if the outline is shown.
+      const outline = readFailed
+        ? undefined
+        : () => (memo ??= (bytes ? Promise.resolve(bytes) : req.read()).then((b) => extractOutline(b)));
       for (const l of [...job.listeners]) l.fail(err, outline);
     };
+    const cancelled = () => new ExportError("cancelled", "Export cancelled.");
 
-    try {
-      bytes = await req.read();
-    } catch (err) {
-      if (!job.cancelled) fail(err);
-      return;
-    }
-    if (job.cancelled) return;
     if (this.notInstalled) return fail(this.notInstalled);
-    if (this.opts.scan) {
-      try {
-        job.media = this.opts.scan(bytes);
-      } catch {
-        job.media = undefined;
-      }
-    }
-
-    const dirName = `j-${randomBytes(6).toString("hex")}`;
+    const dirName = job.dir;
     const dir = path.join(root, dirName);
-    const exp = new DeckExport({
-      bytes,
-      ext: req.ext,
-      width: this.opts.width,
-      thumbWidth: this.opts.thumbWidth,
-      host: this.opts.host(),
-      scriptSource: this.opts.scriptSource,
-      timeouts: this.opts.timeouts,
-      onInfo: async (info) => {
-        if (job.cancelled) return;
-        await fs.promises.mkdir(dir, { recursive: true });
-        job.info = info;
-        for (const l of [...job.listeners]) {
-          l.start(info);
-          if (job.media !== undefined) l.media?.(job.media);
-        }
-      },
-      onSlide: async (s) => {
-        if (job.cancelled) return;
-        if (!s.thumbPath) throw new ExportError("incomplete", `PowerPoint didn't export a thumbnail for slide ${s.index}.`);
-        const dest = path.join(dir, `slide${s.index}.png`);
-        const thumb = path.join(dir, `thumb${s.index}.png`);
-        // Copy, then delete the temp PNGs: copy+unlink also works across filesystems.
-        await fs.promises.copyFile(s.pngPath, dest);
-        await fs.promises.copyFile(s.thumbPath, thumb);
-        await fs.promises.rm(s.pngPath, { force: true }).catch(() => undefined);
-        await fs.promises.rm(s.thumbPath, { force: true }).catch(() => undefined);
-        const slide: DeckSlide = { index: s.index, path: dest, thumb, hidden: s.hidden, notes: s.notes };
-        job.slides.push(slide);
-        for (const l of [...job.listeners]) l.slide(slide);
-      },
-    });
-    job.export = exp;
-    if (job.cancelled) exp.cancel();
 
     try {
       const outcome = await runExclusive(async (): Promise<ExportSummary | Manifest> => {
+        if (job.cancelled) throw cancelled();
         // Checked again inside the queue: another job may have finished this key while this one waited.
-        if (!req.force && !job.cancelled) {
+        if (!req.force) {
           const cached = readManifest(root, req.key);
           if (cached) return cached;
         }
+        if (this.notInstalled) throw this.notInstalled;
+        // Read (and scan) only now: decks waiting in the queue are never held in memory.
+        try {
+          bytes = await req.read();
+        } catch (err) {
+          readFailed = true;
+          throw err;
+        }
+        if (job.cancelled) throw cancelled();
+        if (this.opts.scan) {
+          try {
+            job.media = await this.opts.scan(bytes);
+          } catch {
+            job.media = undefined;
+          }
+          if (job.cancelled) throw cancelled();
+        }
+        const exp = new DeckExport({
+          bytes,
+          ext: req.ext,
+          width: this.opts.width,
+          thumbWidth: this.opts.thumbWidth,
+          host: this.opts.host(),
+          scriptSource: this.opts.scriptSource,
+          timeouts: this.opts.timeouts,
+          onWorkDir: this.opts.onWorkDir,
+          onInfo: async (info) => {
+            if (job.cancelled) return;
+            await fs.promises.mkdir(dir, { recursive: true });
+            job.info = info;
+            for (const l of [...job.listeners]) {
+              l.start(info);
+              if (job.media !== undefined) l.media?.(job.media);
+            }
+          },
+          onSlide: async (s) => {
+            if (job.cancelled) return;
+            if (!s.thumbPath) throw new ExportError("incomplete", `PowerPoint didn't export a thumbnail for slide ${s.index}.`);
+            const dest = path.join(dir, `slide${s.index}.png`);
+            const thumb = path.join(dir, `thumb${s.index}.png`);
+            // Copy, then delete the temp PNGs: copy+unlink also works across filesystems.
+            await fs.promises.copyFile(s.pngPath, dest);
+            await fs.promises.copyFile(s.thumbPath, thumb);
+            await fs.promises.rm(s.pngPath, { force: true }).catch(() => undefined);
+            await fs.promises.rm(s.thumbPath, { force: true }).catch(() => undefined);
+            const slide: DeckSlide = { index: s.index, path: dest, thumb, hidden: s.hidden, notes: s.notes };
+            job.slides.push(slide);
+            for (const l of [...job.listeners]) l.slide(slide);
+          },
+        });
+        job.export = exp;
+        if (job.cancelled) exp.cancel();
         const summary = await exp.run();
         const info = job.info;
         if (!info || job.slides.length !== summary.count) {
@@ -981,6 +1241,7 @@ export class SlideCache {
         }
         // Still inside the queue, so a job waiting for the same key sees this manifest.
         const slides = [...job.slides].sort((a, b) => a.index - b.index);
+        const previous = manifestDir(root, req.key);
         await writeManifest(root, req.key, {
           version: MANIFEST_VERSION,
           dir: dirName,
@@ -996,11 +1257,15 @@ export class SlideCache {
           })),
           media: job.media,
         });
+        if (previous !== undefined && !this.current.has(req.key)) this.current.set(req.key, previous);
+        job.finished = true;
+        this.setCurrent(req.key, dirName);
         return summary;
       });
       if ("dir" in outcome) {
         job.finished = true;
-        for (const l of [...job.listeners]) this.emitCached(outcome, l);
+        for (const l of [...job.listeners]) this.emitCached(req.key, outcome, l);
+        this.dropIfUnused(dirName);
         return;
       }
       job.finished = true;
@@ -1012,6 +1277,16 @@ export class SlideCache {
       if (job.cancelled) return;
       fail(err);
     }
+  }
+}
+
+/** The job folder a key's manifest names, without validating the manifest. */
+function manifestDir(root: string, key: string): string | undefined {
+  try {
+    const dir = JSON.parse(fs.readFileSync(path.join(root, `${key}.json`), "utf8"))?.dir;
+    return typeof dir === "string" && JOB_DIR_RE.test(dir) ? dir : undefined;
+  } catch {
+    return undefined;
   }
 }
 

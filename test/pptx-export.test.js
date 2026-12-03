@@ -250,12 +250,15 @@ test("describeExportError gives a readable reason for each known code", () => {
   assert.match(lib.describeExportError(e("timeout")), /too long/);
 });
 
-test("buildStartCommand opens the file with -FilePath, and a quote in the path cannot end the literal", () => {
+test("buildStartCommand opens the file with Invoke-Item -LiteralPath, and a quote in the path cannot end the literal", () => {
   const cmd = lib.buildStartCommand("C:\\Users\\a b\\x'; Write-Output INJECTED; '.pptx");
-  assert.match(cmd, /^Start-Process -FilePath '/);
-  assert.doesNotMatch(cmd, /-LiteralPath/);
-  assert.equal(cmd, "Start-Process -FilePath 'C:\\Users\\a b\\x''; Write-Output INJECTED; ''.pptx'");
-  assert.equal(lib.buildStartCommand("C:\\a\u2019b.pptx"), "Start-Process -FilePath 'C:\\a\u2019\u2019b.pptx'");
+  assert.match(cmd, /^Invoke-Item -LiteralPath '/);
+  assert.equal(cmd, "Invoke-Item -LiteralPath 'C:\\Users\\a b\\x''; Write-Output INJECTED; ''.pptx'");
+  assert.equal(lib.buildStartCommand("C:\\a\u2019b.pptx"), "Invoke-Item -LiteralPath 'C:\\a\u2019\u2019b.pptx'");
+  // Review finding: Start-Process -FilePath globs, so "a [b].pptx" opened a sibling "a b.pptx".
+  const bracket = lib.buildStartCommand("C:\\d\\a [b].pptx");
+  assert.equal(bracket, "Invoke-Item -LiteralPath 'C:\\d\\a [b].pptx'");
+  assert.doesNotMatch(bracket, /Start-Process|-FilePath|-Path /);
 });
 
 test("an encrypted deck is refused before any temp copy or PowerShell start", posixOnly, async () => {
@@ -465,10 +468,158 @@ test("export-slides.ps1: both 'not installed' HRESULTs, exact work-folder match,
   assert.doesNotMatch(text, /\(Split-Path -Leaf \$dir\) -eq 'sve-pptx'/);
   // Quit needs: started by us, nothing open, not visible.
   assert.match(text, /function Test-MayQuit/);
-  assert.match(text, /\$app\.Visible -eq -1/);
+  assert.match(text, /\[int\]\$visible -eq -1/);
   assert.match(text, /\[switch\]\$Cleanup/);
   assert.match(text, /AddDays\(-1\)/);
   assert.match(text, /\$app\.AutomationSecurity = 3/);
+});
+
+test("export-slides.ps1 holds one machine-wide lock around the whole COM session (review finding: two windows left ppAlertsNone/ForceDisable)", () => {
+  const text = fs.readFileSync(scriptSource, "utf8");
+  assert.match(text, /\$LockName = 'Local\\sve-pptx-export'/);
+  assert.match(text, /\[System\.Threading\.Mutex\]::new\(\$false, \$LockName\)/);
+  // A holder that was killed leaves the mutex abandoned: that wait succeeds.
+  assert.match(text, /AbandonedMutexException/);
+  assert.match(text, /code = 'busy'/);
+  const lockAt = text.indexOf("$got = Enter-Lock $LockWaitMs");
+  const lockedAt = text.indexOf("Emit ([ordered]@{ type = 'locked' })");
+  const runningAt = text.indexOf("$started = @(Get-Process -Name POWERPNT");
+  const comAt = text.indexOf("$app = New-Object -ComObject PowerPoint.Application", lockAt);
+  const oldAt = text.indexOf("$oldAlerts = $app.DisplayAlerts");
+  assert.ok(lockAt > 0 && lockAt < lockedAt && lockedAt < runningAt && runningAt < comAt && comAt < oldAt, "lock, locked line, then PowerPoint");
+  // "Was it running" is read inside the lock (review finding: the quit race on wasRunning).
+  assert.doesNotMatch(text, /\$wasRunning/);
+  // Released last, after the settings are restored.
+  const finallyAt = text.lastIndexOf("} finally {");
+  assert.ok(text.indexOf("$app.DisplayAlerts = $oldAlerts", finallyAt) < text.indexOf("Exit-Lock", finallyAt));
+  // -Cleanup and -Sweep take the same lock.
+  const cleanupAt = text.indexOf("if ($Cleanup -or $Sweep) {");
+  assert.ok(cleanupAt > 0 && text.indexOf("Enter-Lock $LockWaitMs ''", cleanupAt) > cleanupAt);
+});
+
+test("export-slides.ps1: Test-MayQuit never quits on a COM value that wasn't read (review finding: $null passed the guard)", () => {
+  const text = fs.readFileSync(scriptSource, "utf8");
+  const fn = text.slice(text.indexOf("function Test-MayQuit"), text.indexOf("\n}\n", text.indexOf("function Test-MayQuit")));
+  assert.match(fn, /if \(\$null -eq \$presentations\) \{ return \$false \}/);
+  assert.match(fn, /if \(\$null -eq \$count -or \$null -eq \$visible\) \{ return \$false \}/);
+  assert.doesNotMatch(fn, /\[int\]\$app\.Presentations\.Count/, "no $null.Count (which is 0)");
+});
+
+test("export-slides.ps1: a run whose PowerShell is gone without ended=1 is an orphan: deck closed, settings restored, newest first", () => {
+  const text = fs.readFileSync(scriptSource, "utf8");
+  const fn = text.slice(text.indexOf("function Close-Orphans"), text.indexOf("function Remove-StaleItems"));
+  assert.match(fn, /Sort-Object CreationTimeUtc -Descending/);
+  assert.match(fn, /-not \$st\.ContainsKey\('pid'\) -or \$st\['ended'\] -eq '1' -or \(Test-RunAlive \$st\)/);
+  assert.match(fn, /\$app\.DisplayAlerts = \[int\]\$st\['alerts'\]/);
+  assert.match(fn, /\$app\.AutomationSecurity = \[int\]\$st\['security'\]/);
+  assert.match(fn, /'ended=1'/);
+  // Orphans are handled before this run reads the settings it will restore.
+  const main = text.slice(text.indexOf("$got = Enter-Lock"));
+  assert.ok(main.indexOf("Close-Orphans $app") < main.indexOf("$oldAlerts = $app.DisplayAlerts"));
+  // The run records its PowerShell process and start time, and ended=1 once its settings are back.
+  assert.match(text, /\$script:Run\['pid'\]/);
+  assert.match(text, /\$script:Run\['pidstart'\]/);
+  assert.match(text, /\$script:Run\['ended'\] = '1'/);
+  assert.match(text, /GetProcessById/);
+});
+
+test("parseExportLine reads the locked line", () => {
+  assert.deepEqual(parseLine('{"type":"locked"}'), { type: "locked" });
+  assert.match(lib.describeExportError(new lib.ExportError("busy", "x")), /busy exporting a deck for another window/);
+});
+
+test("the locked line re-arms the limit: waiting for another window's export never counts against the open", posixOnly, async () => {
+  // Limit 1.5 s. The lock comes after 1 s and the info 1 s later: 2 s in all, over the limit
+  // without the re-arm, well inside it with it.
+  await withEnv({ FAKE_LOCK_DELAY: "1", FAKE_OPEN_DELAY: "1" }, async () => {
+    const seen = [];
+    const job = makeJob({ host: fakeHost("lockedLate"), timeouts: { totalMs: 1500, settleMs: 500 }, onSlide: (s) => seen.push(s.index) });
+    const summary = await lib.runExclusive(() => job.run());
+    assert.equal(summary.count, 1);
+    assert.equal(job.wasKilled, false);
+  });
+});
+
+test("the script gets -LockWaitMs inside the pre-lock limit, and the out folder carries an owner file before the spawn", posixOnly, async () => {
+  const argv = path.join(tmpRoot, "argv.txt");
+  const owner = path.join(tmpRoot, "owner.json");
+  await withEnv({ FAKE_ARGV: argv, FAKE_OWNER: owner, FAKE_SLIDES: "1" }, async () => {
+    await lib.runExclusive(() => makeJob({ timeouts: { totalMs: 60_000 } }).run());
+  });
+  const args = fs.readFileSync(argv, "utf8").split("\n");
+  assert.equal(args[args.indexOf("-LockWaitMs") + 1], "50000");
+  assert.equal(lib.lockWaitMs(5_000), 1_000);
+  const o = JSON.parse(fs.readFileSync(owner, "utf8"));
+  assert.deepEqual(o, { kind: "win32", pid: process.pid });
+});
+
+// ---------------------------------------------------------------------------
+// Leftovers of a dead extension host (review finding: on WSL a killed host left its deck
+// open in PowerPoint with the settings changed, and nothing cleaned it up).
+// ---------------------------------------------------------------------------
+
+test("ownerIsDead judges only owners of the same kind and distro: other boot, gone pid or reused pid", () => {
+  const me = { kind: "wsl", distro: "D", boot: "B1", pid: 100, start: "5" };
+  const probe = { isAlive: (pid) => pid === 100 || pid === 200, startOf: (pid) => (pid === 200 ? "7" : pid === 100 ? "5" : undefined) };
+  const dead = (o) => lib.ownerIsDead(o, me, probe);
+  assert.equal(dead({ kind: "wsl", distro: "D", boot: "B1", pid: 100, start: "5" }), false, "this host");
+  assert.equal(dead({ kind: "wsl", distro: "D", boot: "B1", pid: 300, start: "9" }), true, "pid gone");
+  assert.equal(dead({ kind: "wsl", distro: "D", boot: "B1", pid: 200, start: "6" }), true, "pid reused (start time differs)");
+  assert.equal(dead({ kind: "wsl", distro: "D", boot: "B1", pid: 200, start: "7" }), false, "alive");
+  assert.equal(dead({ kind: "wsl", distro: "D", boot: "B0", pid: 100, start: "5" }), true, "the distro restarted since");
+  assert.equal(dead({ kind: "wsl", distro: "Other", boot: "X", pid: 300 }), false, "another distro: can't judge");
+  assert.equal(dead({ kind: "win32", pid: 300 }), false, "a Windows host: can't judge from WSL");
+  assert.equal(dead({ kind: "wsl", distro: "D", boot: "B1", pid: -1 }), false, "malformed");
+  assert.equal(dead(null), false);
+  const self = lib.currentOwner("wsl");
+  assert.equal(self.pid, process.pid);
+  if (process.platform === "linux") assert.match(self.start ?? "", /^\d+$/);
+});
+
+function leftovers(name, entries) {
+  const work = path.join(tmpRoot, name, "sve-pptx");
+  fs.mkdirSync(work, { recursive: true });
+  for (const [id, { owner, state, deck = true }] of Object.entries(entries)) {
+    const out = path.join(work, `out-${id}`);
+    fs.mkdirSync(out);
+    if (owner) fs.writeFileSync(path.join(out, "owner.txt"), JSON.stringify(owner));
+    if (state !== undefined) fs.writeFileSync(path.join(out, "state.txt"), state);
+    if (deck) fs.writeFileSync(path.join(work, `deck-${id}.pptx`), "x");
+  }
+  return { local: work, win: work };
+}
+
+test("sweepExportLeftovers removes dead owners' files; PowerShell runs only for a run that may still have a deck open", posixOnly, async () => {
+  const deadOwner = { kind: "win32", pid: 999_999_9 };
+  const work = leftovers("sweep-1", {
+    aaaaaaaaaaaa: { owner: deadOwner, state: "pid=1\nstarted=0\nended=1\n" }, // ended normally: files only
+    bbbbbbbbbbbb: { owner: deadOwner, state: "pid=1\nstarted=0\nalerts=2\nsecurity=1\n" }, // killed: needs the script
+    cccccccccccc: { owner: { kind: "win32", pid: process.pid }, state: "pid=1\n" }, // this host
+    dddddddddddd: { state: "pid=1\n" }, // no owner file: left to the one-day rule
+    eeeeeeeeeeee: { owner: { kind: "wsl", distro: "x", boot: "y", pid: 1 }, state: "pid=1\n" }, // can't judge
+    ffffffffffff: { owner: deadOwner }, // killed before the lock: nothing changed
+  });
+  const log = path.join(tmpRoot, "sweep-1.log");
+  const host = fakeHost("ok");
+  // The script couldn't handle bbbb (PowerPoint busy, say): it stays for the next start.
+  let removed = await withEnv({ FAKE_CLEANUP_LOG: log, FAKE_SWEEP_MARK: "0" }, () => lib.sweepExportLeftovers({ host, work, scriptSource }));
+  assert.deepEqual(removed.sort(), ["aaaaaaaaaaaa", "ffffffffffff"]);
+  assert.deepEqual(lines(log), [`sweep work=${work.local}`]);
+  assert.deepEqual(fs.readdirSync(work.local).filter((n) => /^(deck|out)-/.test(n)).sort(), [
+    "deck-bbbbbbbbbbbb.pptx", "deck-cccccccccccc.pptx", "deck-dddddddddddd.pptx", "deck-eeeeeeeeeeee.pptx",
+    "out-bbbbbbbbbbbb", "out-cccccccccccc", "out-dddddddddddd", "out-eeeeeeeeeeee",
+  ]);
+  // Next start: the script handles it (closes the deck, restores the settings, marks ended=1).
+  removed = await withEnv({ FAKE_CLEANUP_LOG: log, FAKE_SWEEP_MARK: "1" }, () => lib.sweepExportLeftovers({ host, work, scriptSource }));
+  assert.deepEqual(removed, ["bbbbbbbbbbbb"]);
+  assert.equal(fs.existsSync(path.join(work.local, "deck-bbbbbbbbbbbb.pptx")), false);
+  // Nothing left to do: no PowerShell at all.
+  fs.rmSync(log, { force: true });
+  removed = await withEnv({ FAKE_CLEANUP_LOG: log }, () => lib.sweepExportLeftovers({ host, work, scriptSource }));
+  assert.deepEqual(removed, []);
+  assert.equal(fs.existsSync(log), false, "PowerShell didn't run");
+  assert.deepEqual(await lib.sweepExportLeftovers({ host: { kind: "unavailable", reason: "" }, work, scriptSource }), []);
+  assert.deepEqual(await lib.sweepExportLeftovers({ host, work: { local: path.join(tmpRoot, "nope"), win: "x" }, scriptSource }), []);
 });
 
 // ---------------------------------------------------------------------------

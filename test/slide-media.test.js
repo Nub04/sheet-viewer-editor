@@ -120,11 +120,11 @@ const close = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-9, `${msg}: ${a} vs 
 // Scan.
 // ---------------------------------------------------------------------------
 
-test("a GIF in a group with chOff/chExt at scale 2 lands on the hand-computed fractions", () => {
+test("a GIF in a group with chOff/chExt at scale 2 lands on the hand-computed fractions", async () => {
   // Group: off (1e6, 5e5), ext (4e6, 2e6), child space chOff (0,0) chExt (2e6, 1e6): scale 2.
   // Picture in child space: off (5e5, 2.5e5) ext (1e6, 5e5) -> slide: off (2e6, 1e6) ext (2e6, 1e6).
   const tree = group({ x: 1e6, y: 5e5, w: 4e6, h: 2e6, chX: 0, chY: 0, chW: 2e6, chH: 1e6 }, pic("rIdG", { x: 5e5, y: 2.5e5, w: 1e6, h: 5e5 }));
-  const [[item]] = media.scanSlideMedia(deck([{ tree, rels: [gifRel("rIdG", 1)] }], { "ppt/media/image1.gif": opaque3() }));
+  const [[item]] = await media.scanSlideMedia(deck([{ tree, rels: [gifRel("rIdG", 1)] }], { "ppt/media/image1.gif": opaque3() }));
   assert.equal(item.kind, "gif");
   assert.equal(item.entry, "ppt/media/image1.gif");
   close(item.x, frac(2e6, SLIDE_W), "x");
@@ -134,13 +134,13 @@ test("a GIF in a group with chOff/chExt at scale 2 lands on the hand-computed fr
   assert.deepEqual([item.rot, item.flipH, item.flipV, item.cropped, item.styled, item.occluded], [0, false, false, false, false, false]);
 });
 
-test("group rotation turns the child's centre about the group centre; flips mirror it and reverse the child's rotation", () => {
+test("group rotation turns the child's centre about the group centre; flips mirror it and reverse the child's rotation", async () => {
   const g = { x: 0, y: 0, w: 4e6, h: 4e6, chX: 0, chY: 0, chW: 4e6, chH: 4e6 };
   const child = { x: 5e5, y: 1.5e6, w: 1e6, h: 1e6 }; // centre (1e6, 2e6); group centre (2e6, 2e6)
   const rotated = group({ ...g, rot: 90 }, pic("rIdG", child));
   const flipped = group({ ...g, flipH: true }, pic("rIdG", { ...child, rot: 30 }));
   const both = group({ ...g, flipV: true }, pic("rIdG", { ...child, flipH: true }));
-  const scan = media.scanSlideMedia(
+  const scan = await media.scanSlideMedia(
     deck(
       [rotated, flipped, both].map((tree) => ({ tree, rels: [gifRel("rIdG", 1)] })),
       { "ppt/media/image1.gif": opaque3() },
@@ -162,15 +162,64 @@ test("group rotation turns the child's centre about the group centre; flips mirr
   close(b.y, frac(1.5e6, SLIDE_H), "flipV keeps a centred y");
 });
 
-test("nested groups compose, innermost first", () => {
+test("nested groups compose, innermost first", async () => {
   const inner = group({ x: 0, y: 0, w: 2e6, h: 2e6, chX: 0, chY: 0, chW: 1e6, chH: 1e6 }, pic("rIdG", { x: 0, y: 0, w: 5e5, h: 5e5 }));
   const outer = group({ x: 1e6, y: 1e6, w: 2e6, h: 2e6, chX: 0, chY: 0, chW: 2e6, chH: 2e6 }, inner);
-  const [[item]] = media.scanSlideMedia(deck([{ tree: outer, rels: [gifRel("rIdG", 1)] }], { "ppt/media/image1.gif": opaque3() }));
+  const [[item]] = await media.scanSlideMedia(deck([{ tree: outer, rels: [gifRel("rIdG", 1)] }], { "ppt/media/image1.gif": opaque3() }));
   close(item.x, frac(1e6, SLIDE_W), "x");
   close(item.w, frac(1e6, SLIDE_W), "w (scaled by the inner group only)");
 });
 
-test("cropped, styled and covered GIFs are flagged; hidden pictures and mc:Fallback copies are skipped", () => {
+test("a child turned near 90 or 270 degrees in a non-uniformly scaled group swaps the scale factors (review finding: ghosting)", async () => {
+  // Group scale sx = 2, sy = 1. PowerPoint draws a child within 45 degrees of vertical with the axes swapped.
+  const g = { x: 0, y: 0, w: 4e6, h: 1e6, chX: 0, chY: 0, chW: 2e6, chH: 1e6 };
+  const child = (rot) => ({ x: 5e5, y: 2.5e5, w: 1e6, h: 5e5, rot });
+  const rots = [0, 44, 45, 46, 90, 134, 135, 180, 225, 270, 314, 315];
+  const slides = rots.map((rot) => ({ tree: group(g, pic("rIdG", child(rot))), rels: [gifRel("rIdG", 1)] }));
+  const scan = await media.scanSlideMedia(deck(slides, { "ppt/media/image1.gif": opaque3() }));
+  rots.forEach((rot, k) => {
+    const [item] = scan[k];
+    const swap = (rot >= 45 && rot < 135) || (rot >= 225 && rot < 315);
+    close(item.w, frac(swap ? 1e6 : 2e6, SLIDE_W), `w at ${rot} degrees`);
+    close(item.h, frac(swap ? 1e6 : 5e5, SLIDE_H), `h at ${rot} degrees`);
+    // The centre is the same either way: child centre (1e6, 5e5) scaled to (2e6, 5e5).
+    close(item.x + item.w / 2, frac(2e6, SLIDE_W), `centre x at ${rot} degrees`);
+    close(item.y + item.h / 2, frac(5e5, SLIDE_H), `centre y at ${rot} degrees`);
+  });
+  // The 90-degree child of the live case: PowerPoint drew 252x189 px, the overlay had drawn 126x378.
+  const ninety = scan[rots.indexOf(90)][0];
+  assert.ok(ninety.w * SLIDE_W > ninety.h * SLIDE_H - 1, "the box stays as wide as it is tall, not tall and thin");
+});
+
+test("a slide with thousands of GIF pictures keeps at most MAX_MEDIA_PER_SLIDE, each still checked against every later shape (review finding: 8 s block)", async () => {
+  assert.equal(media.MAX_MEDIA_PER_SLIDE, 16);
+  // 3000 small pictures in a grid, none overlapping, then one shape at the very end over the first picture.
+  const pics = [];
+  for (let i = 0; i < 3000; i++) pics.push(pic("rIdG", { x: (i % 60) * 200000, y: Math.floor(i / 60) * 130000, w: 100000, h: 60000 }));
+  const cover = sp({ x: 0, y: 0, w: 100000, h: 60000 });
+  const scan = await media.scanSlideMedia(deck([{ tree: pics.join("") + cover, rels: [gifRel("rIdG", 1)] }], { "ppt/media/image1.gif": opaque3() }));
+  assert.equal(scan[0].length, 16, "only the first 16 in z-order are kept");
+  assert.equal(scan[0][0].occluded, true, "the first picture is covered by the last shape on the slide");
+  assert.ok(scan[0].slice(1).every((i) => !i.occluded), "the others are not");
+});
+
+test("the scan gives the extension host its thread back between slides", async () => {
+  const slides = Array.from({ length: 6 }, () => ({ tree: pic("rIdG", { x: 0, y: 0, w: 1e6, h: 1e6 }), rels: [gifRel("rIdG", 1)] }));
+  const bytes = deck(slides, { "ppt/media/image1.gif": opaque3() });
+  let ticks = 0;
+  let on = true;
+  const tick = () => {
+    ticks++;
+    if (on) setImmediate(tick);
+  };
+  setImmediate(tick);
+  const scan = await media.scanSlideMedia(bytes);
+  on = false;
+  assert.equal(scan.length, 6);
+  assert.ok(ticks >= 5, `other work ran ${ticks} times during the scan`);
+});
+
+test("cropped, styled and covered GIFs are flagged; hidden pictures and mc:Fallback copies are skipped", async () => {
   const box = { x: 1e6, y: 1e6, w: 2e6, h: 2e6 };
   const away = { x: 8e6, y: 4e6, w: 1e6, h: 1e6 };
   const slides = [
@@ -188,7 +237,7 @@ test("cropped, styled and covered GIFs are flagged; hidden pictures and mc:Fallb
       tree: `<mc:AlternateContent xmlns:mc="mc"><mc:Choice Requires="p14">${pic("rIdG", box)}</mc:Choice><mc:Fallback>${pic("rIdG", box)}</mc:Fallback></mc:AlternateContent>`,
     },
   ].map((s) => ({ ...s, rels: [gifRel("rIdG", 1)] }));
-  const scan = media.scanSlideMedia(deck(slides, { "ppt/media/image1.gif": opaque3() }));
+  const scan = await media.scanSlideMedia(deck(slides, { "ppt/media/image1.gif": opaque3() }));
   const flags = (k) => scan[k].map((i) => [i.cropped, i.styled, i.occluded]);
   assert.deepEqual(flags(0), [[true, false, false]], "srcRect with an inset");
   assert.deepEqual(flags(1), [[false, false, false]], "an all-zero srcRect is not a crop");
@@ -203,11 +252,11 @@ test("cropped, styled and covered GIFs are flagged; hidden pictures and mc:Fallb
   assert.equal(scan[10].length, 1, "the Fallback copy isn't counted twice");
 });
 
-test("a later placeholder without its own position takes it from the layout; one that can't be placed counts as covering", () => {
+test("a later placeholder without its own position takes it from the layout; one that can't be placed counts as covering", async () => {
   const box = { x: 1e6, y: 1e6, w: 2e6, h: 2e6 };
   const layout = `<p:sldLayout ${NS}><p:cSld><p:spTree>${sp({ x: 9e6, y: 6e6, w: 2e6, h: 5e5 }, 'type="sldNum" sz="quarter" idx="12"')}</p:spTree></p:cSld></p:sldLayout>`;
   const layoutRel = { id: "rIdL", type: `${REL}/slideLayout`, target: "../slideLayouts/slideLayout1.xml" };
-  const scan = media.scanSlideMedia(
+  const scan = await media.scanSlideMedia(
     deck(
       [
         { tree: pic("rIdG", box) + sp(null, 'type="sldNum" sz="quarter" idx="12"'), rels: [gifRel("rIdG", 1), layoutRel] },
@@ -220,18 +269,18 @@ test("a later placeholder without its own position takes it from the layout; one
   assert.equal(scan[1][0].occluded, true, "unknown position: assume it covers");
 });
 
-test("a layout shared by many slides is read once per scan, so its placeholders resolve on every slide", () => {
+test("a layout shared by many slides is read once per scan, so its placeholders resolve on every slide", async () => {
   // 150k tags of padding: read ten times it would use up the deck's token budget.
   const layout = `<p:sldLayout ${NS}><p:cSld><p:spTree>${"<a:b/>".repeat(150000)}${sp({ x: 9e6, y: 6e6, w: 2e6, h: 5e5 }, 'type="sldNum" idx="12"')}</p:spTree></p:cSld></p:sldLayout>`;
   const layoutRel = { id: "rIdL", type: `${REL}/slideLayout`, target: "../slideLayouts/slideLayout1.xml" };
   const slide = { tree: pic("rIdG", { x: 1e6, y: 1e6, w: 2e6, h: 2e6 }) + sp(null, 'type="sldNum" idx="12"'), rels: [gifRel("rIdG", 1), layoutRel] };
-  const scan = media.scanSlideMedia(
+  const scan = await media.scanSlideMedia(
     deck(Array(10).fill(slide), { "ppt/media/image1.gif": opaque3(), "ppt/slideLayouts/slideLayout1.xml": layout, "ppt/slideLayouts/_rels/slideLayout1.xml.rels": relsXml([]) }),
   );
   assert.deepEqual(scan.map((s) => s[0].occluded), Array(10).fill(false));
 });
 
-test("video and audio are found through videoFile, audioFile and p14:media relationships", () => {
+test("video and audio are found through videoFile, audioFile and p14:media relationships", async () => {
   const box = { x: 1e6, y: 1e6, w: 2e6, h: 1e6 };
   const video = pic("rIdPoster", box, {
     nv: '<a:videoFile r:link="rIdV"/><p:extLst><p:ext uri="{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}"><p14:media xmlns:p14="p14" r:embed="rIdM"/></p:ext></p:extLst>',
@@ -245,7 +294,7 @@ test("video and audio are found through videoFile, audioFile and p14:media relat
     { id: "rIdA", type: `${REL}/audio`, target: "../media/media2.m4a" },
     { id: "rIdX", type: `${REL}/video`, target: "https://example.com/v.mp4", external: true },
   ];
-  const [items] = media.scanSlideMedia(deck([{ tree: video + audio + linked, rels }]));
+  const [items] = await media.scanSlideMedia(deck([{ tree: video + audio + linked, rels }]));
   assert.deepEqual(
     items.map((i) => [i.kind, i.entry]),
     [
@@ -258,7 +307,7 @@ test("video and audio are found through videoFile, audioFile and p14:media relat
   assert.deepEqual(media.mediaKinds([items, []]), [["video", "audio"], []]);
 });
 
-test("the scan never inflates media: a corrupt or bomb-sized media entry changes nothing", () => {
+test("the scan never inflates media: a corrupt or bomb-sized media entry changes nothing", async () => {
   const tree = pic("rIdG", { x: 0, y: 0, w: 1e6, h: 1e6 });
   const good = deck([{ tree, rels: [gifRel("rIdG", 1)] }], { "ppt/media/image1.gif": opaque3(), "ppt/media/media1.mp4": new Uint8Array(require("crypto").randomBytes(4096)) });
   // Corrupt the mp4's data and declare it as 4 GB - 2 in the central directory.
@@ -268,24 +317,24 @@ test("the scan never inflates media: a corrupt or bomb-sized media entry changes
   const local = bad.indexOf(Buffer.from("ppt/media/media1.mp4"));
   bad.fill(0xff, local + 20, local + 2000); // inside its 4 KB of (incompressible) data
   const t0 = process.hrtime.bigint();
-  const scan = media.scanSlideMedia(new Uint8Array(bad));
+  const scan = await media.scanSlideMedia(new Uint8Array(bad));
   const ms = Number(process.hrtime.bigint() - t0) / 1e6;
   assert.equal(scan[0].length, 1);
   assert.ok(ms < 200, `${ms} ms`);
   assert.equal(media.readZipEntry(new Uint8Array(bad), "ppt/media/media1.mp4", Infinity), undefined, "a lying header never inflates past its declared size");
 });
 
-test("slides follow sldIdLst order; a damaged deck gives no media instead of throwing; tag-dense XML is bounded", () => {
-  assert.deepEqual(media.scanSlideMedia(new Uint8Array([0x50, 0x4b, 3, 4, 0, 0, 0, 0])), []);
-  assert.deepEqual(media.scanSlideMedia(new Uint8Array(0)), []);
+test("slides follow sldIdLst order; a damaged deck gives no media instead of throwing; tag-dense XML is bounded", async () => {
+  assert.deepEqual(await media.scanSlideMedia(new Uint8Array([0x50, 0x4b, 3, 4, 0, 0, 0, 0])), []);
+  assert.deepEqual(await media.scanSlideMedia(new Uint8Array(0)), []);
   const files = deck([{ tree: "", rels: [] }, { tree: pic("rIdG", { x: 0, y: 0, w: 1, h: 1 }), rels: [gifRel("rIdG", 1)] }]);
-  assert.deepEqual(media.scanSlideMedia(files).map((s) => s.length), [0, 1]);
+  assert.deepEqual((await media.scanSlideMedia(files)).map((s) => s.length), [0, 1]);
   // 1.9 MB of empty tags on 20 slides that each link a GIF.
   const dense = "<a:b/>".repeat(330000);
   const slides = Array.from({ length: 20 }, () => ({ tree: dense + pic("rIdG", { x: 0, y: 0, w: 1, h: 1 }), rels: [gifRel("rIdG", 1)] }));
   const bomb = deck(slides);
   const t0 = Date.now();
-  const scan = media.scanSlideMedia(bomb);
+  const scan = await media.scanSlideMedia(bomb);
   const ms = Date.now() - t0;
   assert.equal(scan.length, 20);
   assert.ok(ms < 3000, `${ms} ms`);
@@ -596,7 +645,7 @@ before(async () => {
 });
 after(() => restoreLoad?.());
 
-test("the pptx webview CSP allows blob: images (GIF overlays) and nothing else new", async () => {
+test("the pptx webview CSP allows blob: images (GIF overlays) and fetches of its own slides, and nothing else new", async () => {
   const dir = fs.mkdtempSync(path.join(tmpRoot, "csp-"));
   const context = { globalStorageUri: Uri.file(path.join(dir, "gs")), extensionUri: Uri.file(path.join(dir, "ext")) };
   const panel = {
@@ -625,13 +674,29 @@ test("the pptx webview CSP allows blob: images (GIF overlays) and nothing else n
   );
   assert.deepEqual(directives["img-src"], ["vscode-resource:", "blob:", "data:"]);
   assert.deepEqual(directives["default-src"], ["'none'"]);
-  assert.equal(directives["connect-src"], undefined);
+  // Slides are fetched and decoded into ImageBitmaps: only from the webview's own resources.
+  assert.deepEqual(directives["connect-src"], ["vscode-resource:"]);
   assert.equal(directives["frame-src"], undefined);
   assert.ok(directives["script-src"].every((s) => /^'nonce-/.test(s)), "scripts only by nonce");
   assert.ok(
     panel.webview.options.localResourceRoots.some((r) => r.fsPath.endsWith(path.join("pptx-cache", `s-${process.pid}`))),
     "the session's slide folder is a resource root",
   );
+});
+
+test("the pptx webview never puts a full-size slide through <img> or Image() (review finding: 500 MB decoded-image cache)", () => {
+  const src = fs.readFileSync(path.join(repo, "src", "webview", "pptx.ts"), "utf8");
+  // The current slide is a canvas; slides and their neighbours are ImageBitmaps that get closed.
+  assert.match(src, /el\("canvas", \{ class: "pp-slide"/);
+  assert.doesNotMatch(src, /el\("img", \{ class: "pp-slide"/);
+  assert.doesNotMatch(src, /new Image\(/);
+  assert.match(src, /createImageBitmap\(blob\)/);
+  assert.ok((src.match(/\.close\(\)/g) || []).length >= 3, "bitmaps are closed when dropped, superseded and drawn");
+  // The only <img> elements are thumbnails (thumb URLs) and GIF overlays (blob URLs).
+  const imgs = [...src.matchAll(/el\(\s*"img",\s*\{([^}]*)\}/g)].map((m) => m[1]);
+  assert.equal(imgs.length, 2);
+  assert.ok(imgs.some((a) => /src: info\.thumb/.test(a)));
+  assert.ok(imgs.some((a) => /src: url/.test(a) && /pp-gif/.test(a)));
 });
 
 function mediaSetup(name, slides, files) {

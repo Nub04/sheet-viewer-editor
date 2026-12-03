@@ -460,6 +460,8 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
       kind === "epub" ? "frame-src blob:" : "",
       // The HEIF decoder fetches libheif.wasm itself (the host no longer posts 1.4 MB on every load).
       kind === "heic" ? `connect-src ${webview.cspSource}` : "",
+      // Slides are fetched and decoded into ImageBitmaps (never <img>, whose decoded-image cache grows per slide).
+      kind === "pptx" ? `connect-src ${webview.cspSource}` : "",
     ]
       .filter(Boolean)
       .join("; ");

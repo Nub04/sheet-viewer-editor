@@ -3,6 +3,7 @@
 // the webview gets the slide text instead.
 import * as vscode from "vscode";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import {
   DeckListener,
@@ -16,7 +17,9 @@ import {
   isProcessAlive,
   openWithWindowsShell,
   sessionDir,
+  sweepExportLeftovers,
   sweepSessions,
+  WorkDir,
   wslToWindowsPath,
 } from "./powerpoint";
 import { isObject } from "../util";
@@ -55,13 +58,49 @@ function scriptPath(context: vscode.ExtensionContext): string {
   return path.join(context.extensionUri.fsPath, "dist", "export-slides.ps1");
 }
 
+/**
+ * Where the Windows-side work folder is, remembered so the next start can sweep it without
+ * asking PowerShell for %TEMP% (on WSL that would cost a process start on every activation).
+ */
+const WORK_HINT = "work.json";
+const workHintsWritten = new Map<string, string>();
+function rememberWorkDir(context: vscode.ExtensionContext, work: WorkDir): void {
+  const text = JSON.stringify({ local: work.local, win: work.win });
+  const parent = cacheParent(context);
+  if (workHintsWritten.get(parent) === text) return;
+  workHintsWritten.set(parent, text);
+  void fs.promises
+    .mkdir(parent, { recursive: true })
+    .then(() => fs.promises.writeFile(path.join(parent, WORK_HINT), text))
+    .catch(() => {
+      workHintsWritten.delete(parent);
+    });
+}
+
+async function rememberedWorkDir(context: vscode.ExtensionContext): Promise<WorkDir | undefined> {
+  try {
+    const w = JSON.parse(await fs.promises.readFile(path.join(cacheParent(context), WORK_HINT), "utf8"));
+    if (typeof w?.local === "string" && typeof w?.win === "string" && path.basename(w.local) === "sve-pptx") return w;
+  } catch {
+    /* no export has run from this storage folder yet */
+  }
+  return undefined;
+}
+
 /** One cache per session folder (in practice one per extension host). */
 const slideCaches = new Map<string, SlideCache>();
 function cacheFor(context: vscode.ExtensionContext): SlideCache {
   const root = pptxSessionDir(context);
   let cache = slideCaches.get(root);
   if (!cache) {
-    cache = new SlideCache({ root, scriptSource: scriptPath(context), width: EXPORT_WIDTH, host: currentHost, scan: scanSlideMedia });
+    cache = new SlideCache({
+      root,
+      scriptSource: scriptPath(context),
+      width: EXPORT_WIDTH,
+      host: currentHost,
+      scan: scanSlideMedia,
+      onWorkDir: (work) => rememberWorkDir(context, work),
+    });
     slideCaches.set(root, cache);
   }
   return cache;
@@ -82,9 +121,33 @@ export async function shutdownPptx(context: vscode.ExtensionContext, waitMs = SH
   await fs.promises.rm(root, { recursive: true, force: true }).catch(() => undefined);
 }
 
-/** Remove the cache folders of extension hosts that are gone (VS Code was killed). */
-export function sweepPptx(context: vscode.ExtensionContext): Promise<string[]> {
-  return sweepSessions(cacheParent(context), isProcessAlive, { legacy: LEGACY_ENTRY });
+/**
+ * Remove the cache folders of extension hosts that are gone (VS Code was killed), and their
+ * deck copies and out folders on the Windows side: a deck such a host left open in PowerPoint
+ * is closed and PowerPoint's settings are restored (see sweepExportLeftovers).
+ */
+export async function sweepPptx(context: vscode.ExtensionContext): Promise<string[]> {
+  const [removed] = await Promise.all([
+    sweepSessions(cacheParent(context), isProcessAlive, { legacy: LEGACY_ENTRY }),
+    sweepWindowsLeftovers(context).catch(() => []),
+  ]);
+  return removed;
+}
+
+async function sweepWindowsLeftovers(context: vscode.ExtensionContext): Promise<string[]> {
+  // Outside Windows, only a folder an earlier export remembered: activation never probes
+  // for PowerShell (or reads anything on the Windows side) when no deck was ever exported.
+  const remembered = process.platform === "win32" ? undefined : await rememberedWorkDir(context);
+  if (process.platform !== "win32" && !remembered) return [];
+  const host = currentHost();
+  if (host.kind === "unavailable") return [];
+  let work = remembered;
+  if (host.kind === "win32") {
+    const dir = path.join(os.tmpdir(), "sve-pptx");
+    work = { local: dir, win: dir };
+  }
+  if (!work) return [];
+  return sweepExportLeftovers({ host, work, scriptSource: scriptPath(context) });
 }
 
 function errorMessage(err: unknown): string {
@@ -203,6 +266,10 @@ export class PptxPreview {
         if (live()) {
           this.emit({ type: "slide", index: s.index, src: this.assetUrl(s.path), thumb: this.assetUrl(s.thumb), hidden: s.hidden, notes: s.notes });
         }
+      },
+      notice: (message) => {
+        // post, not emit: a rebuilt webview needn't repeat it.
+        if (live()) this.post({ type: "notice", message });
       },
       media: (m) => {
         if (!live()) return;

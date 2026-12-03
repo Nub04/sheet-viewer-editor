@@ -3,17 +3,32 @@
 const fs = require("fs");
 const path = require("path");
 
-// Parses -In/-Out/-Cleanup like the real script. -Cleanup only logs and exits.
-const ARGS = `OUT=""; IN=""; CLEANUP=0
+// Parses -In/-Out/-Cleanup/-Sweep/-Work like the real script. -Cleanup only logs and exits.
+// -Sweep logs; with FAKE_SWEEP_MARK=1 it marks every unfinished run in the work folder as
+// handled (ended=1), as the real script does for orphans whose PowerShell is gone.
+// FAKE_ARGV: the arguments, one per line. FAKE_OWNER: a copy of the out folder's owner file.
+const ARGS = `OUT=""; IN=""; WORK=""; CLEANUP=0; SWEEP=0
+[ -n "$FAKE_ARGV" ] && printf '%s\\n' "$@" > "$FAKE_ARGV"
 for ((a=1;a<=$#;a++)); do
   case "\${!a}" in
     -Out) b=$((a+1)); OUT="\${!b}";;
     -In) b=$((a+1)); IN="\${!b}";;
+    -Work) b=$((a+1)); WORK="\${!b}";;
     -Cleanup) CLEANUP=1;;
+    -Sweep) SWEEP=1;;
   esac
 done
 OUT=$(printf "%s" "$OUT" | tr '\\\\' '/')
 IN=$(printf "%s" "$IN" | tr '\\\\' '/')
+WORK=$(printf "%s" "$WORK" | tr '\\\\' '/')
+if [ "$SWEEP" = 1 ]; then
+  [ -n "$FAKE_CLEANUP_LOG" ] && echo "sweep work=$WORK" >> "$FAKE_CLEANUP_LOG"
+  if [ "\${FAKE_SWEEP_MARK:-0}" = 1 ]; then
+    for st in "$WORK"/out-*/state.txt; do [ -f "$st" ] && echo "ended=1" >> "$st"; done
+  fi
+  exit 0
+fi
+[ -n "$FAKE_OWNER" ] && [ -f "$OUT/owner.txt" ] && cp "$OUT/owner.txt" "$FAKE_OWNER"
 if [ "$CLEANUP" = 1 ]; then
   if [ -n "$FAKE_CLEANUP_LOG" ]; then
     if [ -d "$OUT" ]; then E=1; else E=0; fi
@@ -47,6 +62,16 @@ for ((i=1;i<=N;i++)); do
   fi
   echo "{\\"type\\":\\"slide\\",\\"index\\":$i,\\"file\\":\\"slide$i.png\\",\\"hidden\\":false,\\"notes\\":\\"n$i\\"}"
 done
+exit 0
+`,
+  // Waits FAKE_LOCK_DELAY for the export lock, prints "locked", then waits FAKE_OPEN_DELAY before info.
+  lockedLate: `#!/bin/bash\n${ARGS}sleep "\${FAKE_LOCK_DELAY:-0}"
+echo '{"type":"locked"}'
+sleep "\${FAKE_OPEN_DELAY:-0}"
+echo '{"type":"info","count":1,"width":1920,"height":1080}'
+printf 'x' > "$OUT/slide1.png"; printf 't' > "$OUT/thumb1.png"
+echo '{"type":"thumb","index":1,"file":"thumb1.png"}'
+echo '{"type":"slide","index":1,"file":"slide1.png","hidden":false,"notes":""}'
 exit 0
 `,
   // Prints info, then keeps a grandchild holding stdout open, so only a forced settle ends the run.
@@ -112,6 +137,7 @@ function recorder() {
     ended,
     start: (info) => events.push({ type: "start", ...info }),
     slide: (s) => events.push({ type: "slide", ...s }),
+    notice: (message) => events.push({ type: "notice", message }),
     done: (r) => {
       events.push({ type: "done", ...r });
       resolveEnd("done");

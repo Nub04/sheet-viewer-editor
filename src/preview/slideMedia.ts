@@ -13,6 +13,12 @@ export const GIF_MAX_SIDE = 1920;
 export const GIF_MAX_PER_SLIDE = 3;
 /** Tags plus text runs the scan may read across the whole deck (a hostile deck stops early). */
 export const SCAN_TOKEN_BUDGET = 1_000_000;
+/**
+ * Media items kept per slide, in z-order. Only GIF_MAX_PER_SLIDE GIFs ever play; the rest are
+ * badges. The cap bounds the occlusion check (each kept item against every later shape) and
+ * the manifest, so a deck with thousands of pictures per slide never holds the host.
+ */
+export const MAX_MEDIA_PER_SLIDE = 16;
 
 export interface SlideMediaItem {
   kind: "gif" | "video" | "audio";
@@ -490,11 +496,15 @@ function applyGroup(b: Box, g: Xfrm): Box {
   cx = gcx + vx * cos - vy * sin;
   cy = gcy + vx * sin + vy * cos;
   const mirrored = g.flipH !== g.flipV;
+  // PowerPoint scales a child turned 45-135 or 225-315 degrees with the axes swapped:
+  // its long side then lies along the other axis of the group.
+  const r = ((b.rot % 360) + 360) % 360;
+  const swap = (r >= 45 && r < 135) || (r >= 225 && r < 315);
   return {
     cx,
     cy,
-    w: b.w * sx,
-    h: b.h * sy,
+    w: b.w * (swap ? sy : sx),
+    h: b.h * (swap ? sx : sy),
     rot: g.rot + (mirrored ? -b.rot : b.rot),
     flipH: b.flipH !== g.flipH,
     flipV: b.flipV !== g.flipV,
@@ -514,11 +524,14 @@ function bounds(b: Box): { l: number; t: number; r: number; btm: number } {
 /** Half a point: lines have a zero-size box but still cover pixels. */
 const LINE_PAD = 6350;
 
-function overlaps(a: Box, b: Box): boolean {
-  const p = bounds(a);
-  const q = bounds(b);
+type Bounds = ReturnType<typeof bounds>;
+
+function overlaps(p: Bounds, q: Bounds): boolean {
   return p.l < q.r + LINE_PAD && q.l - LINE_PAD < p.r && p.t < q.btm + LINE_PAD && q.t - LINE_PAD < p.btm;
 }
+
+/** Give the extension host its thread back (between slides of a scan). */
+const yieldToHost = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
 function readRelsMap(xml: string | undefined, baseDir: string): Map<string, Rel> {
   const map = new Map<string, Rel>();
@@ -785,9 +798,10 @@ const masterType = (t: string): string => (t === "ctrTitle" ? "title" : t === "s
  * Every video, audio clip and GIF picture of each slide, in slide order (sldIdLst), with its
  * position as fractions of the slide. Reads only XML parts: media are never inflated.
  * Slides without a media relationship are not even parsed. A damaged or hostile deck gives
- * fewer items, never an exception.
+ * fewer items, never an exception. At most MAX_MEDIA_PER_SLIDE items per slide; yields to
+ * the host between slides.
  */
-export function scanSlideMedia(deck: Uint8Array): SlideMediaItem[][] {
+export async function scanSlideMedia(deck: Uint8Array): Promise<SlideMediaItem[][]> {
   let index: Map<string, ZipEntry> | undefined;
   try {
     index = zipIndex(deck);
@@ -838,7 +852,10 @@ export function scanSlideMedia(deck: Uint8Array): SlideMediaItem[][] {
     const slideH = num(size?.cy) || 6858000;
     const presRels = relsOf("ppt/presentation.xml");
     const out: SlideMediaItem[][] = [];
+    let first = true;
     for (const sldId of elementsNamed(pres, "sldId")) {
+      if (!first) await yieldToHost();
+      first = false;
       const items: SlideMediaItem[] = [];
       out.push(items);
       // The relationship id is the attribute ending in ":id" (r:id); the bare "id" is the slide number.
@@ -870,18 +887,32 @@ export function scanSlideMedia(deck: Uint8Array): SlideMediaItem[][] {
         }
       }
 
-      shapes.forEach((s, k) => {
-        if (!s.item || !s.box) return;
+      // Bounds of every shape, computed once; undefined where the position isn't known.
+      let boundsOf: (Bounds | undefined)[] | undefined;
+      for (let k = 0; k < shapes.length && items.length < MAX_MEDIA_PER_SLIDE; k++) {
+        const s = shapes[k];
+        if (!s.item || !s.box) continue;
         const r = slideRels.get(s.item.entry);
         let entry = "";
         if (s.item.kind === "gif") {
-          if (!isGifRel(r)) return;
+          if (!isGifRel(r)) continue;
           entry = r!.target;
         } else if (r && !r.external) {
           entry = r.target;
         }
         // Anything later in z-order that overlaps, or whose position isn't known, may cover it.
-        const occluded = scanned.truncated || shapes.slice(k + 1).some((o) => !o.box || overlaps(s.box!, o.box));
+        let occluded = scanned.truncated;
+        if (!occluded) {
+          boundsOf ??= shapes.map((o) => (o.box ? bounds(o.box) : undefined));
+          const mine = boundsOf[k]!;
+          for (let j = k + 1; j < shapes.length; j++) {
+            const o = boundsOf[j];
+            if (!o || overlaps(mine, o)) {
+              occluded = true;
+              break;
+            }
+          }
+        }
         const b = s.box;
         const rot = ((b.rot % 360) + 360) % 360;
         items.push({
@@ -898,7 +929,7 @@ export function scanSlideMedia(deck: Uint8Array): SlideMediaItem[][] {
           styled: s.item.styled,
           occluded,
         });
-      });
+      }
     }
     return out;
   } catch {

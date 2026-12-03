@@ -4,9 +4,12 @@
 // later message only updates them, so a reload from disk never adds a second
 // toolbar or key handler.
 //
-// Memory: the strip shows 320 px thumbnails, and only the current slide's full-size PNG
-// is in the DOM (its neighbours are preloaded off-DOM). Animated GIFs play over the slide
-// image from blob URLs that are revoked as soon as the slide changes.
+// Memory: the strip shows 320 px thumbnails. Full-size slides never go through an <img>:
+// Chromium keeps every decoded image by URL (about 8 MB per 1920 px slide, never released
+// while the page lives), so paging through 60 slides grew the renderer by 500 MB. Instead
+// the current slide and its two neighbours are fetched and decoded into ImageBitmaps that
+// are closed as soon as they are not needed, and the current one is drawn on a canvas.
+// Animated GIFs play over the slide from blob URLs that are revoked as soon as the slide changes.
 import { app, button, el, getState, onLoad, saveState, toBytes, toolbar, vscode } from "./common";
 
 interface SlideInfo {
@@ -100,15 +103,15 @@ const thumbs = el("div", { class: "pp-thumbs" });
 const side = el("aside", { class: "pp-side" }, thumbs);
 let thumbEls: HTMLElement[] = [];
 
-const img = el("img", { class: "pp-slide", alt: "", decoding: "async" });
-img.hidden = true;
+const canvas = el("canvas", { class: "pp-slide", role: "img", "aria-label": "" });
+canvas.hidden = true;
 const progress = el("progress", { class: "pp-progress", max: 1, value: 0 });
 const placeholderText = el("div", { class: "pp-placeholder-text" });
 const placeholder = el("div", { class: "pp-placeholder" }, placeholderText, progress);
 // Moving media sit in a layer laid exactly over the rendered slide image.
 const mediaLayer = el("div", { class: "pp-media" });
 mediaLayer.hidden = true;
-const slideWrap = el("div", { class: "pp-slide-wrap" }, img, placeholder, mediaLayer);
+const slideWrap = el("div", { class: "pp-slide-wrap" }, canvas, placeholder, mediaLayer);
 const outlineView = el("div", { class: "pp-outline" });
 outlineView.hidden = true;
 const stage = el("div", { class: "pp-stage" }, slideWrap, outlineView);
@@ -120,12 +123,94 @@ const body = el("div", { class: "pp-body" }, side, main);
 const root = el("div", { class: "pp-root" }, tb.bar, banner, notice, body);
 let cardEls: HTMLElement[] = [];
 
-img.addEventListener("error", () => {
-  if (S.mode !== "slides") return;
-  placeholderText.textContent = `Couldn't load slide ${S.index}.`;
-  img.hidden = true;
-  placeholder.hidden = false;
-});
+
+// ---- full-size slides: fetched, decoded off the DOM, drawn on the canvas ------------
+
+/** One slide PNG on its way to (or held as) an ImageBitmap. */
+interface Decode {
+  src: string;
+  done: Promise<ImageBitmap | undefined>;
+  bmp?: ImageBitmap;
+  dropped: boolean;
+}
+
+function decode(src: string): Decode {
+  const d: Decode = { src, dropped: false, done: Promise.resolve(undefined) };
+  d.done = fetch(src)
+    .then((r) => {
+      if (!r.ok) throw new Error(String(r.status));
+      return r.blob();
+    })
+    .then((blob) => createImageBitmap(blob))
+    .then(
+      (bmp) => {
+        if (d.dropped) {
+          bmp.close();
+          return undefined;
+        }
+        d.bmp = bmp;
+        return bmp;
+      },
+      () => undefined,
+    );
+  return d;
+}
+
+/** Let a decode go: its bitmap is closed now, or as soon as it arrives. */
+function drop(d: Decode | undefined): void {
+  if (!d) return;
+  d.dropped = true;
+  d.bmp?.close();
+  d.bmp = undefined;
+}
+
+/** The decode of the slide on the canvas (or on its way there). */
+let current: Decode | undefined;
+/** What the canvas shows now; "" when it is empty. */
+let drawnSrc = "";
+
+/** Free the canvas's pixels (outline, error page, a new deck). */
+function clearCanvas(): void {
+  drop(current);
+  current = undefined;
+  drawnSrc = "";
+  canvas.width = 0;
+  canvas.height = 0;
+  canvas.hidden = true;
+}
+
+function showSlide(index: number, src: string): void {
+  if (current?.src === src) return;
+  drop(current);
+  let d = preloads.get(index);
+  if (d && d.src === src) preloads.delete(index);
+  else d = decode(src);
+  current = d;
+  const mine = d;
+  void mine.done.then((bmp) => {
+    // A newer slide took over: drop() already closed this one.
+    if (current !== mine || S.mode !== "slides") return;
+    if (!bmp) {
+      drawnSrc = "";
+      canvas.hidden = true;
+      placeholder.hidden = false;
+      progress.hidden = true;
+      placeholderText.textContent = `Couldn't load slide ${index}.`;
+      return;
+    }
+    if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+      canvas.width = bmp.width;
+      canvas.height = bmp.height;
+    }
+    canvas.getContext("2d")?.drawImage(bmp, 0, 0);
+    bmp.close();
+    mine.bmp = undefined;
+    drawnSrc = src;
+    canvas.hidden = false;
+    placeholder.hidden = true;
+    placeMediaLayer();
+  });
+}
 
 // ---- moving media ------------------------------------------------------------
 
@@ -147,23 +232,24 @@ function clearMedia(): void {
   mediaIndex = 0;
 }
 
-/** Keep the layer on the image box: the image is centred and scaled by CSS. */
+/** Keep the layer on the slide's box: the canvas is centred and scaled by CSS. */
 function placeMediaLayer(): void {
-  if (img.hidden || !mediaLayer.childElementCount || !img.offsetWidth) {
+  // Only over the slide the overlays belong to: never over the previous slide while the next decodes.
+  const slide = S.slides[S.index - 1];
+  if (canvas.hidden || !mediaLayer.childElementCount || !canvas.offsetWidth || !slide || drawnSrc !== slide.src) {
     mediaLayer.hidden = true;
     return;
   }
   Object.assign(mediaLayer.style, {
-    left: `${img.offsetLeft}px`,
-    top: `${img.offsetTop}px`,
-    width: `${img.offsetWidth}px`,
-    height: `${img.offsetHeight}px`,
+    left: `${canvas.offsetLeft}px`,
+    top: `${canvas.offsetTop}px`,
+    width: `${canvas.offsetWidth}px`,
+    height: `${canvas.offsetHeight}px`,
   });
   mediaLayer.hidden = false;
 }
-new ResizeObserver(placeMediaLayer).observe(img);
+new ResizeObserver(placeMediaLayer).observe(canvas);
 new ResizeObserver(placeMediaLayer).observe(slideWrap);
-img.addEventListener("load", placeMediaLayer);
 
 const pct = (v: number): string => `${(Number(v) * 100).toFixed(4)}%`;
 const CHIP_TEXT: Record<string, string> = {
@@ -255,8 +341,12 @@ function onMedia(msg: any): void {
 
 // ---- neighbour preloads ------------------------------------------------------
 
-/** Full-size PNGs of the previous and next slide, off-DOM, so paging is instant. */
-const preloads = new Map<number, HTMLImageElement>();
+/**
+ * The previous and next slide, decoded ahead so paging is instant. At most two bitmaps;
+ * each is closed as soon as you move further away. Never an <img> or Image(): those would
+ * leave every visited slide in Chromium's decoded-image cache.
+ */
+const preloads = new Map<number, Decode>();
 function syncPreloads(): void {
   const want = new Map<number, string>();
   if (S.mode === "slides") {
@@ -265,24 +355,19 @@ function syncPreloads(): void {
       if (s) want.set(i, s.src);
     }
   }
-  for (const [i, im] of preloads) {
-    if (want.get(i) !== im.getAttribute("src")) {
-      im.removeAttribute("src");
+  for (const [i, d] of preloads) {
+    if (want.get(i) !== d.src) {
+      drop(d);
       preloads.delete(i);
     }
   }
   for (const [i, src] of want) {
-    if (preloads.has(i)) continue;
-    const im = new Image();
-    im.decoding = "async";
-    im.src = src;
-    im.decode().catch(() => undefined);
-    preloads.set(i, im);
+    if (!preloads.has(i)) preloads.set(i, decode(src));
   }
 }
 
 function clearPreloads(): void {
-  for (const im of preloads.values()) im.removeAttribute("src");
+  for (const d of preloads.values()) drop(d);
   preloads.clear();
 }
 
@@ -387,8 +472,7 @@ function refresh(follow = false): void {
   if (follow) thumbEls[S.index - 1]?.scrollIntoView({ block: "nearest" });
 
   if (S.count === 0) {
-    img.hidden = true;
-    img.removeAttribute("src");
+    clearCanvas();
     placeholder.hidden = false;
     placeholderText.textContent = EMPTY_DECK;
     progress.hidden = true;
@@ -398,14 +482,22 @@ function refresh(follow = false): void {
   progress.hidden = false;
   const slide = S.slides[S.index - 1];
   if (slide) {
-    if (img.getAttribute("src") !== slide.src) img.src = slide.src;
-    img.alt = `Slide ${S.index} of ${S.count}${slide.hidden ? " (hidden)" : ""}`;
-    img.style.width = S.actual ? `${S.width / (window.devicePixelRatio || 1)}px` : "";
-    img.hidden = false;
-    placeholder.hidden = true;
+    showSlide(S.index, slide.src);
+    canvas.setAttribute("aria-label", `Slide ${S.index} of ${S.count}${slide.hidden ? " (hidden)" : ""}`);
+    canvas.style.width = S.actual ? `${S.width / (window.devicePixelRatio || 1)}px` : "";
+    // Until the first slide is decoded there is nothing to show yet; after that, the previous
+    // slide stays until the next one is drawn (a few milliseconds).
+    canvas.hidden = !drawnSrc;
+    placeholder.hidden = !!drawnSrc;
+    if (!drawnSrc) {
+      placeholderText.textContent = `Loading slide ${S.index}…`;
+      progress.hidden = true;
+    }
     notesText.textContent = slide.notes || "No speaker notes for this slide.";
   } else {
-    img.hidden = true;
+    drop(current);
+    current = undefined;
+    canvas.hidden = true;
     placeholder.hidden = false;
     placeholderText.textContent = `Rendering slide ${S.index} of ${S.count}…`;
     progress.max = Math.max(1, S.count);
@@ -458,6 +550,8 @@ function startDeck(msg: any): void {
   S.arrived = 0;
   S.media = [];
   clearMedia();
+  clearPreloads();
+  clearCanvas();
   S.index = S.count ? Math.min(S.index, S.count) : 1;
   titleEl.textContent = S.name;
   titleEl.title = S.name;
@@ -506,6 +600,8 @@ function showOutline(msg: any): void {
   S.mode = "outline";
   S.media = [];
   clearMedia();
+  clearPreloads();
+  clearCanvas();
   S.name = String(msg.name ?? "");
   S.count = slides.length;
   S.index = S.count ? Math.min(S.index, S.count) : 1;
@@ -560,6 +656,7 @@ onLoad(
     onError: () => {
       clearMedia();
       clearPreloads();
+      clearCanvas();
       return false;
     },
   },

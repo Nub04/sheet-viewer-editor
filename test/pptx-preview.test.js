@@ -51,7 +51,7 @@ before(async () => {
   const out = path.join(tmpRoot, "pptx-under-test.js");
   await require("esbuild").build({
     stdin: {
-      contents: 'export * from "./src/preview/pptx"; export { setHostForTesting } from "./src/preview/powerpoint";',
+      contents: 'export * from "./src/preview/pptx"; export { setHostForTesting, currentOwner } from "./src/preview/powerpoint";',
       resolveDir: repo,
       loader: "ts",
     },
@@ -230,4 +230,73 @@ test("shutdownPptx deletes this host's session folder and nothing else", posixOn
   await lib.shutdownPptx(ctx.context);
   assert.equal(fs.existsSync(mine), false);
   assert.ok(fs.existsSync(other), "another window's folder is untouched");
+});
+
+test("a failed Re-render keeps the cached slides on screen and posts a notice (review finding: it showed the outline)", posixOnly, async () => {
+  lib.setHostForTesting({ kind: "win32", powershell: fakes.ok });
+  const ctx = setup("rerender-fail");
+  const p = panel();
+  const pv = preview(ctx, p, { n: 0 });
+  await pv.onMessage({ type: "ready" });
+  await until(() => p.types().includes("slidesDone"));
+  const good = p.posted.filter((m) => m.type === "slide").map((m) => m.src);
+  const before = p.posted.length;
+  await withEnv({ FAKE_FAIL_AT: "2" }, async () => {
+    await pv.onMessage({ type: "rerender" });
+    await until(() => p.posted.slice(before).some((m) => m.type === "notice"));
+  });
+  const after = p.posted.slice(before);
+  assert.ok(!after.some((m) => m.type === "outline" || m.type === "error"), after.map((m) => m.type).join(","));
+  assert.match(after.find((m) => m.type === "notice").message, /^Re-render failed: /);
+  const lastStart = after.map((m) => m.type).lastIndexOf("slidesStart");
+  assert.deepEqual(after.slice(lastStart).filter((m) => m.type === "slide").map((m) => m.src), good, "the cached slides again");
+  for (const src of good) assert.ok(fs.existsSync(src.replace(/^vscode-resource:/, "")));
+  pv.dispose();
+});
+
+test("an export remembers the Windows work folder, so the next start can sweep it without asking PowerShell", posixOnly, async () => {
+  lib.setHostForTesting({ kind: "win32", powershell: fakes.ok });
+  const ctx = setup("work-hint");
+  const p = panel();
+  const pv = preview(ctx, p, { n: 0 });
+  await pv.onMessage({ type: "ready" });
+  await until(() => p.types().includes("slidesDone"));
+  const hint = path.join(ctx.dir, "gs", "pptx-cache", "work.json");
+  await until(() => fs.existsSync(hint));
+  assert.deepEqual(JSON.parse(fs.readFileSync(hint, "utf8")), { local: path.join(tmpRoot, "sve-pptx"), win: path.join(tmpRoot, "sve-pptx") });
+  pv.dispose();
+});
+
+test("the startup sweep removes a dead WSL host's deck copy and out folder from the remembered work folder (Review Focus 2)", posixOnly, async () => {
+  const ctx = setup("wsl-sweep");
+  const work = path.join(ctx.dir, "win-temp", "sve-pptx");
+  const parent = path.join(ctx.dir, "gs", "pptx-cache");
+  fs.mkdirSync(work, { recursive: true });
+  fs.mkdirSync(parent, { recursive: true });
+  const log = path.join(ctx.dir, "sweep.log");
+  lib.setHostForTesting({ kind: "wsl", powershell: fakes.ok });
+  // No remembered work folder yet: nothing is read and PowerShell never runs.
+  await withEnv({ FAKE_CLEANUP_LOG: log }, () => lib.sweepPptx(ctx.context));
+  assert.equal(fs.existsSync(log), false);
+
+  // The fake PowerShell reads the "Windows" path as a local one.
+  fs.writeFileSync(path.join(parent, "work.json"), JSON.stringify({ local: work, win: work }));
+  const me = lib.currentOwner("wsl");
+  const dead = { ...me, pid: 999_999_9, start: "1" };
+  const id = "0123456789ab";
+  fs.mkdirSync(path.join(work, `out-${id}`));
+  fs.writeFileSync(path.join(work, `out-${id}`, "owner.txt"), JSON.stringify(dead));
+  fs.writeFileSync(path.join(work, `out-${id}`, "state.txt"), "pid=4\nstarted=0\nalerts=2\nsecurity=1\n");
+  fs.writeFileSync(path.join(work, `deck-${id}.pptx`), "copy of the user's deck");
+  // A live window's export (this process) is left alone.
+  const live = "ba9876543210";
+  fs.mkdirSync(path.join(work, `out-${live}`));
+  fs.writeFileSync(path.join(work, `out-${live}`, "owner.txt"), JSON.stringify(me));
+  fs.writeFileSync(path.join(work, `deck-${live}.pptx`), "x");
+  fs.mkdirSync(path.join(parent, "s-999999"), { recursive: true });
+
+  await withEnv({ FAKE_CLEANUP_LOG: log, FAKE_SWEEP_MARK: "1" }, () => lib.sweepPptx(ctx.context));
+  assert.deepEqual(lines(log), [`sweep work=${work}`], "the script's -Sweep ran once, in the Windows work folder");
+  assert.deepEqual(fs.readdirSync(work).sort(), [`deck-${live}.pptx`, "export-slides.ps1", `out-${live}`]);
+  assert.equal(fs.existsSync(path.join(parent, "s-999999")), false, "the dead host's session folder too");
 });

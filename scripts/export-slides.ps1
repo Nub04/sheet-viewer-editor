@@ -5,22 +5,34 @@
 #   {"type":"thumb","index":i,"file":"thumbI.png"}   (small copy for the thumbnail strip)
 #   {"type":"slide","index":i,"file":"slideI.png","hidden":bool,"notes":"..."}
 # Each slide's thumb line comes right before its slide line; both files exist by then.
+#   {"type":"locked"}                          (the export lock is held; sent first)
 #   {"type":"cancelled"}                       (cancel.flag found in -Out)
-#   {"type":"error","code":"...","message":"..."}   (exit code 1)
+#   {"type":"error","code":"...","message":"..."}   (exit code 1; code "busy": lock wait ran out)
+#
+# One export at a time on the machine: every run (and -Cleanup, -Sweep) holds the named
+# mutex Local\sve-pptx-export from before it looks at PowerPoint until after it has
+# restored PowerPoint's settings. Without it, two VS Code windows could each save the
+# other's temporary settings as the "old" ones and leave them on the user's PowerPoint.
 #
 # -Cleanup runs after the extension had to kill an export (deadline): the killed
 # script never reached its finally, so this closes that one deck, restores the
 # settings it changed and quits PowerPoint only if that export started it.
 #
+# -Sweep -Work <folder> runs at the start of an extension host that found leftovers of a
+# dead one: it handles the orphaned runs (see Close-Orphans) and never starts PowerPoint.
+#
 # Never quits a PowerPoint that was already running, or one that is visible or has
 # a presentation open. Never touches presentations it did not open. Pure ASCII on
 # purpose: Windows PowerShell 5.1 reads a BOM-less script as ANSI.
 param(
-  [Parameter(Mandatory = $true)][string]$In,
-  [Parameter(Mandatory = $true)][string]$Out,
+  [string]$In = '',
+  [string]$Out = '',
+  [string]$Work = '',
   [int]$Width = 1920,
   [int]$ThumbWidth = 320,
-  [switch]$Cleanup
+  [int]$LockWaitMs = 100000,
+  [switch]$Cleanup,
+  [switch]$Sweep
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,8 +41,20 @@ $ErrorActionPreference = 'Stop'
 # "Class not registered" (0x80040154) and "invalid class string" (0x800401F3, an
 # unregistered ProgID) both mean PowerPoint is not installed.
 $HR_NOT_INSTALLED = @(-2147221164, -2147221005)
-$WorkDir = Split-Path -Parent $Out
-$StateFile = Join-Path $Out 'state.txt'
+if ($Sweep) {
+  if (-not $Work) { exit 2 }
+  $WorkDir = $Work
+  $StateFile = ''
+} else {
+  if (-not $In -or -not $Out) { exit 2 }
+  $WorkDir = Split-Path -Parent $Out
+  $StateFile = Join-Path $Out 'state.txt'
+}
+$LockName = 'Local\sve-pptx-export'
+$script:Lock = $null
+$script:LockHeld = $false
+# Set when an orphaned run that had started PowerPoint left its deck open in this instance.
+$script:InheritStarted = $false
 
 function Emit($obj) {
   $line = ConvertTo-Json -InputObject $obj -Compress
@@ -60,13 +84,128 @@ function Release($obj) {
   }
 }
 
-# A deck left open by an earlier run that was killed before its Close. Only the
-# extension's own temp copies qualify: the file must sit directly in this script's
-# work folder (the parent of -Out, compared exactly), be named deck-<12 hex>.pptx|pptm,
-# and its out-<id> folder must already be gone (the extension removes the deck and
-# then the out folder when a run ends). Another window's export still has its out
-# folder, so it is never touched. The user's presentations are never matched.
+# Take the machine-wide export lock, waiting at most $ms. Returns 'ok', 'timeout' or
+# 'cancelled' (cancel.flag appeared while waiting). A holder that was killed leaves the
+# mutex abandoned: the wait then succeeds with AbandonedMutexException, and that run's
+# leftovers are the orphans Close-Orphans handles.
+function Enter-Lock([int]$ms, [string]$cancelFlag) {
+  $script:Lock = [System.Threading.Mutex]::new($false, $LockName)
+  $deadline = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(0, $ms))
+  while ($true) {
+    try {
+      if ($script:Lock.WaitOne(250)) { $script:LockHeld = $true; return 'ok' }
+    } catch {
+      $e = $_.Exception
+      while ($null -ne $e -and -not ($e -is [System.Threading.AbandonedMutexException])) { $e = $e.InnerException }
+      if ($null -eq $e) { throw }
+      $script:LockHeld = $true
+      return 'ok'
+    }
+    if ($cancelFlag -and (Test-Path -LiteralPath $cancelFlag)) { return 'cancelled' }
+    if ([DateTime]::UtcNow -ge $deadline) { return 'timeout' }
+  }
+}
+
+function Exit-Lock {
+  if ($script:LockHeld) {
+    try { $script:Lock.ReleaseMutex() } catch { }
+    $script:LockHeld = $false
+  }
+  if ($null -ne $script:Lock) {
+    try { $script:Lock.Dispose() } catch { }
+    $script:Lock = $null
+  }
+}
+
+function Read-State([string]$file) {
+  $state = @{}
+  if ($file -and (Test-Path -LiteralPath $file)) {
+    foreach ($line in Get-Content -LiteralPath $file -ErrorAction SilentlyContinue) {
+      $kv = $line -split '=', 2
+      if ($kv.Count -eq 2) { $state[$kv[0]] = $kv[1] }
+    }
+  }
+  return $state
+}
+
+# True unless the PowerShell process that wrote this state is known to be gone. The start
+# time guards against a reused process id.
+function Test-RunAlive($state) {
+  $id = 0
+  if (-not [int]::TryParse([string]$state['pid'], [ref]$id)) { return $true }
+  $p = $null
+  try { $p = [System.Diagnostics.Process]::GetProcessById($id) } catch { return $false }
+  $same = $true
+  try { $same = ([string]$p.StartTime.ToUniversalTime().Ticks) -eq [string]$state['pidstart'] } catch { $same = $true }
+  try { $p.Dispose() } catch { }
+  return $same
+}
+
+# Close this instance's copy of deck-<id>, if it is open. Returns $true if it was.
+function Close-Deck($app, [string]$id) {
+  if ($null -eq $app) { return $false }
+  $found = $false
+  $count = [int]$app.Presentations.Count
+  for ($k = $count; $k -ge 1; $k--) {
+    $p = $null
+    try {
+      $p = $app.Presentations.Item($k)
+      $full = [string]$p.FullName
+      if ([string]::Equals((Split-Path -Parent $full), $WorkDir, [StringComparison]::OrdinalIgnoreCase) -and
+          (Split-Path -Leaf $full) -match ('^deck-' + $id + '\.(pptx|pptm)$')) {
+        $p.Close()
+        $found = $true
+      }
+    } catch { }
+    Release $p
+  }
+  return $found
+}
+
+# Leftovers of earlier runs, two kinds. Only the extension's own temp copies qualify: the
+# file must sit directly in this script's work folder (compared exactly) and be named
+# deck-<12 hex>.pptx|pptm. The user's presentations are never matched.
+#
+# 1. Orphaned runs: an out-<id> folder whose state file has no ended=1 and whose PowerShell
+#    is gone. That run was killed (on WSL, killing the extension host ends PowerShell at its
+#    next output line, before its finally), so its deck may still be open and PowerPoint's
+#    settings may still be the temporary ones. Close the deck, restore the settings it saved,
+#    then delete its files. Newest first, so the oldest run's saved values, the user's own,
+#    are restored last. $app may be $null (PowerPoint not running): then only files go.
+# 2. A deck whose out-<id> folder is already gone (the extension removes the deck and then
+#    the out folder when a run ends). Another window's live export still has its out
+#    folder and a live PowerShell, so it is never touched.
 function Close-Orphans($app) {
+  $mine = ''
+  if ($Out) { $mine = Split-Path -Leaf $Out }
+  $dirs = @(Get-ChildItem -LiteralPath $WorkDir -Directory -Force -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^out-[0-9a-f]{12}$' -and $_.Name -ne $mine } |
+    Sort-Object CreationTimeUtc -Descending)
+  foreach ($d in $dirs) {
+    try {
+      $stateFile = Join-Path $d.FullName 'state.txt'
+      $st = Read-State $stateFile
+      if (-not $st.ContainsKey('pid') -or $st['ended'] -eq '1' -or (Test-RunAlive $st)) { continue }
+      $id = $d.Name.Substring(4)
+      $wasOpen = $false
+      if ($null -ne $app) {
+        try { $wasOpen = Close-Deck $app $id } catch { }
+        if ($st.ContainsKey('alerts')) { try { $app.DisplayAlerts = [int]$st['alerts'] } catch { } }
+        if ($st.ContainsKey('security')) { try { $app.AutomationSecurity = [int]$st['security'] } catch { } }
+        if ($wasOpen -and $st['started'] -eq '1') { $script:InheritStarted = $true }
+      }
+      # Handled: never restore these values again, even if the files can't be deleted yet.
+      try { Add-Content -LiteralPath $stateFile -Value 'ended=1' -Encoding Ascii } catch { }
+      foreach ($ext in @('pptx', 'pptm')) {
+        Remove-Item -LiteralPath (Join-Path $WorkDir ('deck-' + $id + '.' + $ext)) -Force -ErrorAction SilentlyContinue
+      }
+      Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    } catch {
+      # Leave it for the next run.
+    }
+  }
+
+  if ($null -eq $app) { return }
   $count = [int]$app.Presentations.Count
   for ($k = $count; $k -ge 1; $k--) {
     $p = $null
@@ -99,55 +238,78 @@ function Remove-StaleItems {
     ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
-# What this run changed, so -Cleanup can undo it after a kill.
-function Save-State($started, $alerts, $security) {
-  $lines = @('started=' + [int][bool]$started)
-  if ($null -ne $alerts) { $lines += ('alerts=' + [int]$alerts) }
-  if ($null -ne $security) { $lines += ('security=' + [int]$security) }
+# What this run is and what it changed, so -Cleanup or a later run can undo it after a kill.
+$script:Run = [ordered]@{}
+function Save-State {
+  if (-not $StateFile) { return }
+  $lines = @()
+  foreach ($k in $script:Run.Keys) { $lines += ($k + '=' + $script:Run[$k]) }
   try { Set-Content -LiteralPath $StateFile -Value $lines -Encoding Ascii } catch { }
 }
 
 # Quit only an instance this script started, that nobody has opened a window in
-# and that has no presentation open.
+# and that has no presentation open. A COM property read that fails comes back as
+# $null rather than as an error, so a value that wasn't read never allows a Quit.
 function Test-MayQuit($app, $started) {
   if (-not $started) { return $false }
+  $presentations = $null
   try {
-    if ([int]$app.Presentations.Count -ne 0) { return $false }
-    if ([int]$app.Visible -eq -1) { return $false }   # msoTrue: the user is using it
-  } catch { return $false }
+    $presentations = $app.Presentations
+    if ($null -eq $presentations) { return $false }
+    $count = $presentations.Count
+    $visible = $app.Visible
+  } catch {
+    return $false
+  } finally {
+    Release $presentations
+  }
+  if ($null -eq $count -or $null -eq $visible) { return $false }
+  if (-not ($count -is [int]) -or [int]$count -ne 0) { return $false }
+  if ([int]$visible -eq -1) { return $false }   # msoTrue: the user is using it
   return $true
 }
 
-if ($Cleanup) {
-  $state = @{}
-  if (Test-Path -LiteralPath $StateFile) {
-    foreach ($line in Get-Content -LiteralPath $StateFile) {
-      $kv = $line -split '=', 2
-      if ($kv.Count -eq 2) { $state[$kv[0]] = $kv[1] }
-    }
-  }
-  # Nothing to clean when PowerPoint is not running; never start it here.
-  if (@(Get-Process -Name POWERPNT -ErrorAction SilentlyContinue).Count -eq 0) { exit 0 }
+if ($Cleanup -or $Sweep) {
   $app = $null
   try {
-    $app = New-Object -ComObject PowerPoint.Application
-    $count = [int]$app.Presentations.Count
-    for ($k = $count; $k -ge 1; $k--) {
-      $p = $null
-      try {
-        $p = $app.Presentations.Item($k)
-        if ([string]::Equals([string]$p.FullName, $In, [StringComparison]::OrdinalIgnoreCase)) { $p.Close() }
-      } catch { }
-      Release $p
+    if ((Enter-Lock $LockWaitMs '') -ne 'ok') { exit 0 }
+    # Never start PowerPoint here. Without it, its settings and open decks are gone
+    # too: only the orphans' files are left to remove.
+    $running = @(Get-Process -Name POWERPNT -ErrorAction SilentlyContinue).Count -gt 0
+    if ($running) { $app = New-Object -ComObject PowerPoint.Application }
+    if ($Sweep) {
+      try { Close-Orphans $app } catch { }
+      try { Remove-StaleItems } catch { }
+      if ($null -ne $app -and (Test-MayQuit $app $script:InheritStarted)) { try { $app.Quit() } catch { } }
+    } else {
+      $state = Read-State $StateFile
+      if ($null -ne $app) {
+        $count = [int]$app.Presentations.Count
+        for ($k = $count; $k -ge 1; $k--) {
+          $p = $null
+          try {
+            $p = $app.Presentations.Item($k)
+            if ([string]::Equals([string]$p.FullName, $In, [StringComparison]::OrdinalIgnoreCase)) { $p.Close() }
+          } catch { }
+          Release $p
+        }
+        # ended=1: the run (or a later run's orphan check) already restored them.
+        if ($state['ended'] -ne '1') {
+          if ($state.ContainsKey('alerts')) { try { $app.DisplayAlerts = [int]$state['alerts'] } catch { } }
+          if ($state.ContainsKey('security')) { try { $app.AutomationSecurity = [int]$state['security'] } catch { } }
+        }
+        if (Test-MayQuit $app ($state['started'] -eq '1')) { try { $app.Quit() } catch { } }
+      }
+      if ($StateFile -and (Test-Path -LiteralPath $StateFile)) {
+        try { Add-Content -LiteralPath $StateFile -Value 'ended=1' -Encoding Ascii } catch { }
+      }
     }
-    if ($state.ContainsKey('alerts')) { try { $app.DisplayAlerts = [int]$state['alerts'] } catch { } }
-    if ($state.ContainsKey('security')) { try { $app.AutomationSecurity = [int]$state['security'] } catch { } }
-    if (Test-MayQuit $app ($state['started'] -eq '1')) { try { $app.Quit() } catch { } }
   } catch {
   } finally {
     Release $app
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
+    Exit-Lock
   }
   exit 0
 }
@@ -158,9 +320,23 @@ $app = $null
 $pres = $null
 $oldAlerts = $null
 $oldSecurity = $null
-$wasRunning = @(Get-Process -Name POWERPNT -ErrorAction SilentlyContinue).Count -gt 0
+$started = $false
 
 try {
+  $got = Enter-Lock $LockWaitMs (Join-Path $Out 'cancel.flag')
+  if ($got -eq 'cancelled') {
+    Emit ([ordered]@{ type = 'cancelled' })
+    throw 'handled'
+  }
+  if ($got -ne 'ok') {
+    Emit ([ordered]@{ type = 'error'; code = 'busy'; message = 'PowerPoint is busy exporting a deck for another window.' })
+    $exitCode = 1
+    throw 'handled'
+  }
+  Emit ([ordered]@{ type = 'locked' })
+  # Inside the lock: no other export can have started PowerPoint in the meantime.
+  $started = @(Get-Process -Name POWERPNT -ErrorAction SilentlyContinue).Count -eq 0
+
   try {
     $app = New-Object -ComObject PowerPoint.Application
   } catch {
@@ -175,14 +351,25 @@ try {
   if (-not (Test-Path -LiteralPath $Out)) {
     New-Item -ItemType Directory -Path $Out -Force | Out-Null
   }
-  Save-State (-not $wasRunning) $null $null
+  $me = [System.Diagnostics.Process]::GetCurrentProcess()
+  $script:Run['pid'] = [string]$me.Id
+  try { $script:Run['pidstart'] = [string]$me.StartTime.ToUniversalTime().Ticks } catch { }
+  $script:Run['started'] = [string][int][bool]$started
+  Save-State
 
+  # Orphans first: a killed run's saved settings are restored before this run reads them.
   try { Close-Orphans $app } catch { }
+  if ($script:InheritStarted -and -not $started) {
+    $started = $true
+    $script:Run['started'] = '1'
+  }
   try { Remove-StaleItems } catch { }
 
   $oldAlerts = $app.DisplayAlerts
   try { $oldSecurity = $app.AutomationSecurity } catch { $oldSecurity = $null }
-  Save-State (-not $wasRunning) $oldAlerts $oldSecurity
+  if ($null -ne $oldAlerts) { $script:Run['alerts'] = [string][int]$oldAlerts }
+  if ($null -ne $oldSecurity) { $script:Run['security'] = [string][int]$oldSecurity }
+  Save-State
   $app.DisplayAlerts = 1   # ppAlertsNone
   # msoAutomationSecurityForceDisable: macros in a .pptm never run and never prompt.
   if ($null -ne $oldSecurity) { try { $app.AutomationSecurity = 3 } catch { } }
@@ -234,7 +421,11 @@ try {
   if ($null -ne $app) {
     try { if ($null -ne $oldAlerts) { $app.DisplayAlerts = $oldAlerts } } catch { }
     try { if ($null -ne $oldSecurity) { $app.AutomationSecurity = $oldSecurity } } catch { }
-    if (Test-MayQuit $app (-not $wasRunning)) {
+    if ($script:Run.Contains('pid')) {
+      $script:Run['ended'] = '1'
+      Save-State
+    }
+    if (Test-MayQuit $app $started) {
       try { $app.Quit() } catch { }
     }
     Release $app
@@ -242,6 +433,7 @@ try {
   }
   [GC]::Collect()
   [GC]::WaitForPendingFinalizers()
+  Exit-Lock
 }
 
 exit $exitCode
