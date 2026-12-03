@@ -2,7 +2,7 @@
   "name": "sheet-viewer-editor",
   "displayName": "Sheet Viewer & Editor",
   "description": "Edit Excel, ODS, CSV/TSV and MATLAB .mat files in a spreadsheet grid with Excel-style formulas, and preview Word, PowerPoint, EPUB, TIFF/HEIC/PSD/ICNS images, fonts, XMind maps and archives right inside VS Code.",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "publisher": "Nub-04",
   "license": "Apache-2.0",
   "engines": {

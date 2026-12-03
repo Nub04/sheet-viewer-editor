@@ -35,9 +35,16 @@ These files open in a read-only preview. Each preview loads only its own code,
 so opening a font does not load the PowerPoint renderer.
 
 - **Word** (`.docx`, `.dotx`): pages with headers, footers, tables, images, and
-  footnotes, plus zoom and fit to width.
-- **PowerPoint** (`.pptx`, `.pptm`): slides with charts, a slide list, and arrow
-  key navigation.
+  footnotes, plus zoom and fit to width. **Edit text** lists every paragraph in a
+  box; only the characters you change are rewritten, so bold, italic, links, and
+  the rest of the formatting stay as they were, and the last save can be undone.
+- **PowerPoint** (`.pptx`, `.pptm`): the slides are drawn by the PowerPoint
+  already installed on the machine, so they look the same as in PowerPoint. There
+  is a slide list, speaker notes, arrow key navigation, and an **Edit in
+  PowerPoint** button; the preview reloads when you save the deck there. Animated
+  GIFs play on the slide you are looking at, and slides with video or audio get a
+  mark that opens them in PowerPoint. Without PowerPoint (Linux, macOS), the
+  preview shows the text of each slide.
 - **EPUB** (`.epub`): a reader with a table of contents, working links between
   chapters, text size, and light, sepia, and dark pages. Scripts inside a book
   never run.
@@ -124,7 +131,7 @@ the updated `.mat` into your workspace.
 | OpenDocument | `.ods` | ✅ | ✅ |
 | Delimited text | `.csv` `.tsv` | ✅ | ✅ |
 | MATLAB (Level-5, v6 and v7) | `.mat` | ✅ | ✅ (numeric / char / logical 2-D) |
-| Word | `.docx` `.dotx` | ✅ | |
+| Word | `.docx` `.dotx` | ✅ | Text only |
 | PowerPoint | `.pptx` `.pptm` | ✅ | |
 | EPUB | `.epub` | ✅ | |
 | Images | `.tif` `.tiff` `.heic` `.heif` `.psd` `.icns` | ✅ | |
@@ -149,16 +156,18 @@ In VS Code: open the Extensions view → `…` menu → **Install from VSIX…**
 Or from a terminal:
 
 ```bash
-code --install-extension sheet-viewer-editor-0.3.0.vsix
+code --install-extension sheet-viewer-editor-0.5.0.vsix
 ```
 
 ## Notes & limitations
 
-- **Excel and ODS:** the grid edits *cell values*. Saving rewrites the workbook from those
-  values, so charts, macros, conditional formatting, and cell styling are **not**
-  preserved. Formulas are read as their last-computed value. Keep a backup if a
-  workbook contains formatting you care about. Numeric-looking text is stored as a
-  number on save; everything else stays text.
+- **Excel and ODS:** the grid edits *cell values*. Saving an `.xlsx` or `.xlsm` in
+  place rewrites only the cells you changed, so styles, charts, comments, tables,
+  names, and macros stay in the file. `.xls`, `.xlsb`, and `.ods` files, Save As
+  to another type, and a few edits the patcher cannot do safely (for example a row
+  inserted in the middle of a sheet) rebuild the workbook from its values, which
+  drops formatting; the extension asks before such a save. Numeric-looking text is
+  stored as a number on save; everything else stays text.
 - **CSV / TSV:** every field is kept as the exact text in the file, so leading
   zeros, long IDs, `1.50`, and dates are never converted. A file saved without
   edits is byte-for-byte the same, including its BOM, line endings, and quoting.
@@ -169,10 +178,12 @@ code --install-extension sheet-viewer-editor-0.3.0.vsix
   are shown read-only but are preserved untouched when you save. `.mat` files saved
   from MATLAB with `-v7.3` (HDF5) are not supported; re-save with `-v7` in MATLAB
   to use them here.
-- **Previews** are read-only and load files up to 512 MB. PowerPoint rendering
-  covers text, shapes, tables, images, and common charts, but not animations,
-  transitions, or embedded video. ICNS entries stored as JPEG 2000 are skipped,
-  and WOFF2 fonts show their rendering but not their character list.
+- **Previews** are read-only, apart from Word's Edit text, and load files up to
+  512 MB. The PowerPoint slide images are kept in the extension's storage while
+  VS Code runs and deleted when it closes. Slide transitions, click animations,
+  and video playback need **Edit in PowerPoint**. Password-protected decks are
+  not sent to PowerPoint. ICNS entries stored as JPEG 2000 are skipped, and WOFF2
+  fonts show their rendering but not their character list.
 
 ## Building from source
 
@@ -182,17 +193,16 @@ npm run build       # bundles the extension into dist/
 npm run package     # produces the .vsix (needs @vscode/vsce)
 ```
 
-The tests need Python 3 with numpy, scipy, h5py, openpyxl, python-docx,
-python-pptx, pillow, pillow-heif, fonttools, and py7zr, plus LibreOffice for the
-`.ods` and `.xls` samples and Playwright for the webview checks:
+The tests build their sample files in code and need only Node:
 
 ```bash
-python3 test/make_fixtures.py    # writes sample files into test/fixtures
-npm test                         # spreadsheet, .mat, CSV, archive, and provider tests
-python3 test/webview_test.py     # renders every preview in headless Chromium
-python3 test/interaction_test.py # grid editing, archive browser, EPUB links, slides
+npm test     # builds, then runs every test/*.test.js with node --test
 ```
+
+The live PowerPoint test is skipped unless `SVE_POWERPOINT=1` and `SVE_PPTX_DECK`
+are set.
 
 ## License
 
-MIT. Bundled libraries keep their own licenses; see `ThirdPartyNotices.txt`.
+Apache-2.0, see `LICENSE` and `NOTICE`. Bundled libraries keep their own
+licenses; see `ThirdPartyNotices.txt`.

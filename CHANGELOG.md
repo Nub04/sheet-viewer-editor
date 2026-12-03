@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.0
+
+- **PowerPoint slides come from PowerPoint.** On Windows, and in a WSL window on a Windows machine, the preview asks the installed PowerPoint to export each slide as an image, so slides look the same as in PowerPoint. The 1.1 MB JavaScript slide renderer is gone; the PowerPoint view is now a 12 KB script. Without PowerPoint the preview shows each slide's text.
+- **Edit in PowerPoint** opens the deck in PowerPoint, and the preview reloads when you save it there. **Re-render** exports the slides again.
+- Animated GIFs play in place on the slide you are looking at. Only that slide's GIFs are loaded, and only GIFs up to 5 MB and 1920 px, at most three per slide. Slides with video or audio get a mark on the slide and its thumbnail that opens the deck in PowerPoint. No media is ever copied out of the deck.
+- Slide images are kept for the session only and are deleted when VS Code closes; a folder left by a crashed window is removed at the next start. Thumbnails use small images, so a 60-slide deck uses about 110 MB in the preview instead of about 560 MB.
+- The export never closes or changes your own PowerPoint or the presentations you have open. Password-protected decks are not sent to PowerPoint.
+- **Excel saves keep the workbook.** Saving an `.xlsx` or `.xlsm` in place now rewrites only the cells you changed. Styles, charts, comments, tables, names, and macros stay in the file. When a save has to rebuild the workbook from its values (`.xls`, `.xlsb`, `.ods`, Save As to another type, or a row inserted in the middle of a sheet), the extension asks first.
+- A one-cell save of a 50,000-row workbook takes about 0.26 s instead of about 1.8 s, and opening it takes about 1.5 s instead of 3 s.
+- Typed formulas that use newer Excel functions such as XLOOKUP, FILTER, and IFS open in Excel without `#NAME?`. A formula Excel could not open is saved as text, with a warning.
+- **Word Edit text keeps formatting.** Only the characters you change are rewritten, so bold, italic, links, and pictures stay where they were. An edit that would move a picture or footnote mark is refused with a message. The last save can be undone, and a save that fails puts the previous file back. The Edit text button is in the toolbar instead of floating over the page.
+- Archives: extracting a 10,000-entry zip takes under a second instead of about 18 seconds, and filtering a large archive no longer freezes the view.
+- The grid's frozen headers are opaque, so cells no longer show through them, the grid sits below the toolbar at any toolbar height, and text typed in the formula bar is kept when it loses focus.
+- Previews no longer pile up key handlers, styles, and fonts each time they reload (EPUB, images, PSD, fonts), and a HEIC decoder that failed once no longer stays broken.
+- The extension is now licensed under Apache-2.0.
+
 ## 0.4.2
 
 - **Edit text in Word files.** The Word preview has an **Edit text** button that lists every paragraph in a box. Change the text and choose **Save to file**; styles, tables and images are untouched.
