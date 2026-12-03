@@ -1,0 +1,198 @@
+# Sheet Viewer & Editor
+
+A VS Code extension that lets you open **Excel**, **ODS**, **CSV/TSV**, and **MATLAB `.mat`**
+files in a simple spreadsheet grid and edit them right inside the editor, with no need
+to leave VS Code or open Excel/MATLAB. It also previews Word, PowerPoint, EPUB, image,
+font, XMind, and archive files that VS Code cannot open on its own.
+
+## Features
+
+- **Open in a grid**: double-click any supported file and it opens as an
+  editable spreadsheet with column letters (A, B, C…), row numbers, and sheet tabs.
+- **Full editing, saved back to disk**: click a cell and type, press `Enter`/`Tab`
+  to move, `Delete` to clear. Save with `Ctrl+S` / `Cmd+S` and the file is written
+  back in its original format.
+- **Formulas**: type `=SUM(A1:A5)`, `=IF(B2>10,"big","small")`, `=VLOOKUP(...)` and
+  more in any cell of an Excel or ODS file. The grid shows the result, the formula
+  bar shows the formula, and the file is saved with the formula intact.
+- **Undo / redo**: standard `Ctrl+Z` / `Ctrl+Y` work through VS Code.
+- **Add / remove rows and columns** from the toolbar.
+- **Find**: type in the search box to highlight matching cells. `Enter` and
+  `Shift+Enter` step through every match in the sheet.
+- **Multiple sheets**: Excel workbooks and multi-variable `.mat` files show one
+  tab per sheet / variable.
+- **Range selection, copy and paste**: drag or `Shift`-click to select a block,
+  then copy or paste it as tab-separated text, so blocks move to and from Excel
+  and MATLAB. A paste or a cleared range is one undo step.
+- **Large files**: only the visible rows and columns are drawn, so a 100,000-row
+  CSV scrolls as fast as a small one. `Ctrl+Arrow`, `Ctrl+Home`, `Ctrl+End`,
+  `PageUp`, and `PageDown` move through it.
+- **Themed**: follows your VS Code color theme (light or dark).
+
+## Previews
+
+These files open in a read-only preview. Each preview loads only its own code,
+so opening a font does not load the PowerPoint renderer.
+
+- **Word** (`.docx`, `.dotx`): pages with headers, footers, tables, images, and
+  footnotes, plus zoom and fit to width.
+- **PowerPoint** (`.pptx`, `.pptm`): slides with charts, a slide list, and arrow
+  key navigation.
+- **EPUB** (`.epub`): a reader with a table of contents, working links between
+  chapters, text size, and light, sepia, and dark pages. Scripts inside a book
+  never run.
+- **Images** (`.tif`, `.tiff`, `.heic`, `.heif`, `.psd`, `.icns`): zoom, fit,
+  and background options. Multi-page TIFFs, every size in an icon, and each PSD
+  layer get their own page.
+- **Fonts** (`.ttf`, `.otf`, `.woff`, `.woff2`): a specimen at several sizes,
+  your own sample text, every character the font covers, and its name table.
+- **XMind** (`.xmind`): XMind 2020+ and XMind 8 maps as a mind map or an outline,
+  with folding, notes, labels, and one tab per sheet.
+- **Archives** (`.zip`, `.jar`, `.vsix`, `.apk`, `.tar`, `.tar.gz`, `.tgz`,
+  `.7z`, `.rar`): a file tree with sizes and dates, a filter, text and image
+  previews, double-click to open a file in a tab, and extraction of everything or
+  just the selection. Entries whose path would land outside the chosen folder are
+  skipped. `.7z` and `.rar` need 7-Zip or bsdtar installed where VS Code runs
+  (on Fedora: `sudo dnf install 7zip`).
+
+SVG, PNG, JPEG, GIF, WebP, and the other image types VS Code previews itself are
+left to VS Code. `.class` files are left to the Red Hat Java extension, which
+already decompiles them, and PDFs are left to LaTeX Workshop or whichever PDF
+viewer you use.
+
+## Security note: the `xlsx` dependency
+
+Spreadsheet parsing uses SheetJS, pinned to **0.20.3 from the SheetJS CDN**
+rather than the npm registry. This is deliberate and must stay that way: the
+registry copy of `xlsx` is abandoned at 0.18.5, which carries two high-severity
+advisories, [GHSA-4r6h-8v6p-xvw6](https://github.com/advisories/GHSA-4r6h-8v6p-xvw6)
+(prototype pollution from a crafted workbook) and
+[GHSA-5pgg-2g8v-p4x9](https://github.com/advisories/GHSA-5pgg-2g8v-p4x9)
+(ReDoS). SheetJS publishes fixed releases only from its own CDN, so
+`npm install xlsx` would silently reinstall the vulnerable version and
+`npm audit` would call it "no fix available".
+
+The dependency is therefore a URL, not a version range:
+
+```json
+"xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+```
+
+To move to a newer release, change that URL (see
+<https://cdn.sheetjs.com/>) and re-run `npm install`, never `npm install xlsx`.
+`npm audit --omit=dev` should report zero vulnerabilities; if it starts naming
+`xlsx` again, the registry version has crept back in.
+
+`withPrototypeGuard` in `src/sheet/workbook.ts` is kept as defence in depth even
+though the known pollution bug is fixed. Every parse is bracketed by a snapshot
+of `Object.prototype`; anything a file adds is deleted again and the file is
+refused. Parsing is synchronous, so nothing else in the extension host can
+observe a polluted prototype in between. It costs one
+`Object.getOwnPropertyNames` call per file opened.
+
+SheetJS is built into its own file, `dist/workbook.js`, and is loaded the first
+time a spreadsheet opens, so the previews never load it. The preview libraries
+are pinned to exact versions in `package.json`. Every preview runs under a
+Content Security Policy that only allows the extension's own script, and links
+inside documents open in the browser only when they are `http` or `https`.
+
+## Works alongside the official MATLAB extension
+
+This extension is designed to sit next to the official
+**[MATLAB extension for VS Code](https://marketplace.visualstudio.com/items?itemName=MathWorks.language-matlab)**
+(`MathWorks.language-matlab`), not replace it:
+
+- The MathWorks extension handles `.m` code files (language features, running
+  scripts, debugging). It registers **no** editor for `.mat` data files, so there
+  is no conflict; this extension fills that gap with an editable grid.
+- When you have a `.mat` open in the grid, a **▶ Load in MATLAB** button appears in
+  the toolbar (and a right-click *Load into MATLAB workspace* command on `.mat`
+  files). It opens the MATLAB Command Window via the official extension and runs
+  `load('yourfile.mat')`, so your edited variables land straight in a live MATLAB
+  session. If the MATLAB extension isn't installed, it offers to install it; if the
+  MATLAB terminal can't be found, the `load(...)` command is copied to your
+  clipboard as a fallback.
+
+A typical loop: edit values in the grid → `Ctrl+S` → **▶ Load in MATLAB** to pull
+the updated `.mat` into your workspace.
+
+## Supported formats
+
+| Type | Extensions | Read | Edit + Save |
+|------|-----------|:----:|:-----------:|
+| Excel | `.xlsx` `.xlsm` `.xlsb` `.xls` | ✅ | ✅ |
+| OpenDocument | `.ods` | ✅ | ✅ |
+| Delimited text | `.csv` `.tsv` | ✅ | ✅ |
+| MATLAB (Level-5, v6 and v7) | `.mat` | ✅ | ✅ (numeric / char / logical 2-D) |
+| Word | `.docx` `.dotx` | ✅ | |
+| PowerPoint | `.pptx` `.pptm` | ✅ | |
+| EPUB | `.epub` | ✅ | |
+| Images | `.tif` `.tiff` `.heic` `.heif` `.psd` `.icns` | ✅ | |
+| Fonts | `.ttf` `.otf` `.woff` `.woff2` | ✅ | |
+| XMind | `.xmind` | ✅ | |
+| Archives | `.zip` `.jar` `.vsix` `.apk` `.tar` `.tar.gz` `.tgz` `.7z` `.rar` | ✅ | Extract |
+
+## How to use
+
+1. Install the `.vsix` (see below).
+2. In the Explorer, **double-click** a supported file, or right-click → **Open in Sheet Editor**.
+3. Edit cells, then **`Ctrl+S`** to save.
+
+If an older `workbench.editorAssociations` entry points one of these types at
+an extension you no longer have (for example `"*.epub": "cweijan.epubViewer"`),
+change it to `sheetEditor.preview` or delete it.
+
+## Installing the .vsix
+
+In VS Code: open the Extensions view → `…` menu → **Install from VSIX…** → pick the file.
+
+Or from a terminal:
+
+```bash
+code --install-extension sheet-viewer-editor-0.3.0.vsix
+```
+
+## Notes & limitations
+
+- **Excel and ODS:** the grid edits *cell values*. Saving rewrites the workbook from those
+  values, so charts, macros, conditional formatting, and cell styling are **not**
+  preserved. Formulas are read as their last-computed value. Keep a backup if a
+  workbook contains formatting you care about. Numeric-looking text is stored as a
+  number on save; everything else stays text.
+- **CSV / TSV:** every field is kept as the exact text in the file, so leading
+  zeros, long IDs, `1.50`, and dates are never converted. A file saved without
+  edits is byte-for-byte the same, including its BOM, line endings, and quoting.
+- **MATLAB `.mat`:** editable for real 2-D numeric, logical, and char arrays.
+  Each variable keeps its class on save (an `int32` stays `int32`, values are
+  rounded and saturated the way MATLAB casts them), and variables you did not edit
+  are written back byte-for-byte. Cells, structs, complex, sparse, and N-D arrays
+  are shown read-only but are preserved untouched when you save. `.mat` files saved
+  from MATLAB with `-v7.3` (HDF5) are not supported; re-save with `-v7` in MATLAB
+  to use them here.
+- **Previews** are read-only and load files up to 512 MB. PowerPoint rendering
+  covers text, shapes, tables, images, and common charts, but not animations,
+  transitions, or embedded video. ICNS entries stored as JPEG 2000 are skipped,
+  and WOFF2 fonts show their rendering but not their character list.
+
+## Building from source
+
+```bash
+npm install
+npm run build       # bundles the extension into dist/
+npm run package     # produces the .vsix (needs @vscode/vsce)
+```
+
+The tests need Python 3 with numpy, scipy, h5py, openpyxl, python-docx,
+python-pptx, pillow, pillow-heif, fonttools, and py7zr, plus LibreOffice for the
+`.ods` and `.xls` samples and Playwright for the webview checks:
+
+```bash
+python3 test/make_fixtures.py    # writes sample files into test/fixtures
+npm test                         # spreadsheet, .mat, CSV, archive, and provider tests
+python3 test/webview_test.py     # renders every preview in headless Chromium
+python3 test/interaction_test.py # grid editing, archive browser, EPUB links, slides
+```
+
+## License
+
+MIT. Bundled libraries keep their own licenses; see `ThirdPartyNotices.txt`.

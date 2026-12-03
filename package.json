@@ -4,7 +4,7 @@
   "description": "Edit Excel, ODS, CSV/TSV and MATLAB .mat files in a spreadsheet grid with Excel-style formulas, and preview Word, PowerPoint, EPUB, TIFF/HEIC/PSD/ICNS images, fonts, XMind maps and archives right inside VS Code.",
   "version": "0.4.2",
   "publisher": "Nub-04",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "engines": {
     "vscode": "^1.75.0"
   },
