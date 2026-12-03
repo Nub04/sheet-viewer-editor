@@ -237,40 +237,72 @@ function find7z() {
 }
 const sevenZip = process.platform === "win32" ? undefined : find7z();
 
+/**
+ * Pack 60 small files (some with wildcard characters in the name) and put a
+ * logging `7z` in front of the real one. With `corrupt`, the wrapper appends a
+ * byte to the output of every multi-entry extract, as a repeated name would.
+ */
+async function sevenZipFixture(dir, corrupt) {
+  const src = path.join(dir, "src");
+  fs.mkdirSync(path.join(src, "d"), { recursive: true });
+  const names = [];
+  for (let i = 0; i < 60; i++) {
+    const name = i % 3 ? `d/f${i}.txt` : `f${i}*?.txt`;
+    fs.writeFileSync(path.join(src, name), "x".repeat(i));
+    names.push(name);
+  }
+  const archive = path.join(dir, "t.7z");
+  execFileSync(sevenZip, ["a", "-bd", archive, "."], { cwd: src, stdio: "ignore" });
+  const bin = path.join(dir, "bin");
+  const log = path.join(dir, "calls.log");
+  fs.mkdirSync(bin);
+  const real = execFileSync("sh", ["-c", `command -v ${sevenZip}`]).toString().trim();
+  const run = corrupt
+    ? `if [ "$1" = e ] && [ $# -gt 6 ]; then '${real}' "$@"; printf X; else exec '${real}' "$@"; fi`
+    : `exec '${real}' "$@"`;
+  fs.writeFileSync(path.join(bin, "7z"), `#!/bin/sh\necho "$1 $#" >> '${log}'\n${run}\n`, { mode: 0o755 });
+  process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+  const a = await openArchive("7z", archive, async () => new Uint8Array());
+  const files = (await a.list()).filter((e) => !e.dir).map((e) => e.path);
+  fs.writeFileSync(log, "");
+  return { a, names, files, calls: () => fs.readFileSync(log, "utf8").trim().split("\n") };
+}
+
+async function readAll(a, files) {
+  const got = new Map();
+  await a.readMany(files, (p, data) => {
+    got.set(p, Buffer.from(data).toString());
+  });
+  return got;
+}
+
+test("7z readMany falls back to one read per entry when a batch's output does not add up", { skip: !sevenZip && "7-Zip is not installed" }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sve-7z-"));
+  const oldPath = process.env.PATH;
+  try {
+    const { a, names, files, calls } = await sevenZipFixture(dir, true);
+    const got = await readAll(a, files);
+    assert.equal(got.size, 60);
+    for (const name of names) assert.equal(got.get(name), "x".repeat(Number(name.match(/f(\d+)/)[1])), name);
+    const log = calls();
+    assert.equal(log.length, 61, "one batch, then 60 single reads");
+    assert.ok(log.slice(1).every((line) => line === "e 6"));
+  } finally {
+    process.env.PATH = oldPath;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("7z readMany runs one 7-Zip process per batch, not one per entry", { skip: !sevenZip && "7-Zip is not installed" }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sve-7z-"));
   const oldPath = process.env.PATH;
   try {
-    const src = path.join(dir, "src");
-    fs.mkdirSync(path.join(src, "d"), { recursive: true });
-    const names = [];
-    for (let i = 0; i < 60; i++) {
-      const name = i % 3 ? `d/f${i}.txt` : `f${i}*?.txt`;
-      fs.writeFileSync(path.join(src, name), "x".repeat(i));
-      names.push(name);
-    }
-    const archive = path.join(dir, "t.7z");
-    execFileSync(sevenZip, ["a", "-bd", archive, "."], { cwd: src, stdio: "ignore" });
-    // A logging 7z in front of the real one counts the processes.
-    const bin = path.join(dir, "bin");
-    const log = path.join(dir, "calls.log");
-    fs.mkdirSync(bin);
-    const real = execFileSync("sh", ["-c", `command -v ${sevenZip}`]).toString().trim();
-    fs.writeFileSync(path.join(bin, "7z"), `#!/bin/sh\necho "$1" >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
-    process.env.PATH = `${bin}${path.delimiter}${oldPath}`;
-
-    const a = await openArchive("7z", archive, async () => new Uint8Array());
-    const files = (await a.list()).filter((e) => !e.dir).map((e) => e.path);
+    const { a, names, files, calls } = await sevenZipFixture(dir, false);
     assert.equal(files.length, 60);
-    fs.writeFileSync(log, "");
-    const got = new Map();
-    await a.readMany(files, (p, data) => {
-      got.set(p, Buffer.from(data).toString());
-    });
+    const got = await readAll(a, files);
     assert.equal(got.size, 60);
     for (const name of names) assert.equal(got.get(name), "x".repeat(Number(name.match(/f(\d+)/)[1])), name);
-    const calls = fs.readFileSync(log, "utf8").trim().split("\n");
-    assert.deepEqual(calls, ["e"], "one extract process for 60 small files");
+    assert.deepEqual(calls(), ["e 65"], "one extract process for 60 small files");
   } finally {
     process.env.PATH = oldPath;
     fs.rmSync(dir, { recursive: true, force: true });
