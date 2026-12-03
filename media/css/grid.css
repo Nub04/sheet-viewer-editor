@@ -1,0 +1,262 @@
+:root {
+  --border: var(--vscode-panel-border, #3c3c3c);
+  --headbg: var(--vscode-editorWidget-background, #252526);
+  --sel: var(--vscode-list-activeSelectionBackground, #094771);
+  --selborder: var(--vscode-focusBorder, #007fd4);
+  --range: var(--vscode-editor-selectionBackground, #264f78);
+}
+* {
+  box-sizing: border-box;
+}
+html,
+body {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: var(--vscode-font-family, sans-serif);
+  font-size: var(--vscode-font-size, 13px);
+  color: var(--vscode-foreground);
+  background: var(--vscode-editor-background);
+  overflow: hidden;
+}
+#toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  height: 37px;
+  border-bottom: 1px solid var(--border);
+  background: var(--headbg);
+  white-space: nowrap;
+}
+#filename {
+  font-weight: 600;
+  opacity: 0.9;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#spacer {
+  flex: 1;
+}
+#toolbar button {
+  background: var(--vscode-button-secondaryBackground, #3a3d41);
+  color: var(--vscode-button-secondaryForeground, #fff);
+  border: none;
+  border-radius: 3px;
+  padding: 3px 8px;
+  cursor: pointer;
+  font-size: 12px;
+}
+#toolbar button:hover {
+  background: var(--vscode-button-secondaryHoverBackground, #45494e);
+}
+#toolbar button.matlab {
+  background: #d9541e;
+  color: #fff;
+  font-weight: 600;
+}
+#toolbar button.matlab:hover {
+  background: #e8651f;
+}
+#search {
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, var(--border));
+  border-radius: 3px;
+  padding: 3px 6px;
+  width: 120px;
+}
+#matches {
+  opacity: 0.7;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+#status {
+  min-width: 90px;
+  text-align: right;
+  opacity: 0.7;
+  font-variant-numeric: tabular-nums;
+}
+#grid-wrap {
+  position: absolute;
+  inset: 63px 0 30px;
+  overflow: auto;
+  outline: none;
+}
+#grid {
+  min-width: 100%;
+}
+table.sheet {
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+}
+table.sheet th,
+table.sheet td {
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  padding: 0 6px;
+  height: 22px;
+  line-height: 21px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+table.sheet .pad,
+table.sheet tr.vpad td {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+table.sheet thead th {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--headbg);
+  text-align: center;
+  font-weight: 600;
+  opacity: 0.9;
+  user-select: none;
+}
+table.sheet thead th.pad {
+  background: var(--headbg);
+}
+table.sheet th.rowhead {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--headbg);
+  text-align: center;
+  font-weight: 500;
+  opacity: 0.75;
+  user-select: none;
+  cursor: pointer;
+}
+table.sheet th.colhead {
+  cursor: pointer;
+}
+table.sheet th.corner {
+  position: sticky;
+  left: 0;
+  top: 0;
+  z-index: 4;
+  background: var(--headbg);
+  cursor: pointer;
+}
+th.head-active {
+  color: var(--vscode-foreground);
+  opacity: 1 !important;
+  background: var(--sel) !important;
+}
+table.sheet td {
+  cursor: cell;
+  background: var(--vscode-editor-background);
+  user-select: none;
+}
+table.sheet td.num {
+  text-align: right;
+}
+table.sheet td.in-range {
+  background: var(--range);
+}
+table.sheet td.active {
+  outline: 2px solid var(--selborder);
+  outline-offset: -2px;
+}
+table.sheet td.match {
+  background: var(--vscode-editor-findMatchHighlightBackground, #ea5c0055);
+}
+.cell-input {
+  width: 100%;
+  height: 20px;
+  border: none;
+  outline: none;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font-family: inherit;
+  font-size: inherit;
+  padding: 0;
+  margin: 0;
+  user-select: text;
+}
+#tabs {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 30px;
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 0 6px;
+  border-top: 1px solid var(--border);
+  background: var(--headbg);
+  overflow-x: auto;
+}
+.tab {
+  border: none;
+  background: transparent;
+  color: var(--vscode-foreground);
+  padding: 0 12px;
+  cursor: pointer;
+  opacity: 0.65;
+  border-top: 2px solid transparent;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.tab:hover {
+  opacity: 0.9;
+}
+.tab.active {
+  opacity: 1;
+  background: var(--vscode-editor-background);
+  border-top: 2px solid var(--selborder);
+}
+.note {
+  padding: 16px;
+  opacity: 0.8;
+  font-style: italic;
+}
+#fbar {
+  position: absolute;
+  top: 37px;
+  left: 0;
+  right: 0;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--vscode-editor-background);
+}
+#fname {
+  min-width: 44px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+  border-right: 1px solid var(--border);
+  padding-right: 6px;
+}
+#fxl {
+  font-style: italic;
+  opacity: 0.6;
+}
+#fx {
+  flex: 1;
+  min-width: 0;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, var(--border));
+  border-radius: 3px;
+  padding: 2px 6px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: inherit;
+}
+#fx:focus {
+  outline: 1px solid var(--selborder);
+}
+table.sheet td.err {
+  color: var(--vscode-errorForeground, #f48771);
+}

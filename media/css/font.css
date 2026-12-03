@@ -1,0 +1,53 @@
+.font-body {
+  padding: 16px 20px;
+}
+.alphabet {
+  font-size: 28px;
+  line-height: 1.4;
+  padding-bottom: 16px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+  word-break: break-all;
+}
+.line {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  padding: 6px 0;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.line .size {
+  font-family: var(--vscode-font-family);
+  font-size: 11px;
+  width: 22px;
+  text-align: right;
+  flex: none;
+}
+.glyphs {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(64px, 1fr));
+  gap: 1px;
+  background: var(--border);
+  border: 1px solid var(--border);
+}
+.glyph {
+  background: var(--vscode-editor-background);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 72px;
+}
+.glyph .g {
+  font-size: 30px;
+  line-height: 1.2;
+}
+.glyph .cp {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 10px;
+  color: var(--muted);
+}
+.glyph:hover {
+  background: var(--hover);
+}

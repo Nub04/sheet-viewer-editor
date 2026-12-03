@@ -1,0 +1,62 @@
+// HEIC/HEIF preview. The libheif decoder is a global (dist/webview/libheif.js,
+// loaded by a separate script tag); its wasm bytes arrive in the load message.
+import { onLoad } from "./common";
+import { showImageViewer, rgbaToCanvas, type ImagePage } from "./imageview";
+
+declare const libheif: (module: any) => void;
+
+let decoderPromise: Promise<any> | undefined;
+
+/** Start libheif once; later loads reuse the same instance. */
+function getDecoder(wasm: Uint8Array): Promise<any> {
+  return (decoderPromise ??= new Promise((resolve, reject) => {
+    const module: any = {
+      wasmBinary: wasm,
+      // Resolve on a microtask: the module object is "thenable"-like and must not be resolved from inside its own callback.
+      onRuntimeInitialized: () => queueMicrotask(() => resolve(module)),
+      onAbort: (reason: unknown) => reject(new Error(`HEIF decoder failed to start: ${reason}`)),
+    };
+    try {
+      libheif(module);
+    } catch (err) {
+      reject(err);
+    }
+  }));
+}
+
+function toPage(image: any, label: string): ImagePage {
+  const width: number = image.get_width();
+  const height: number = image.get_height();
+  return {
+    label,
+    width,
+    height,
+    draw: () =>
+      new Promise((resolve, reject) => {
+        const pixels = new Uint8ClampedArray(width * height * 4);
+        image.display({ data: pixels, width, height }, (result: unknown) => {
+          if (result) resolve(rgbaToCanvas(width, height, pixels));
+          else reject(new Error("HEIF decoding failed."));
+        });
+      }),
+  };
+}
+
+onLoad(async (msg) => {
+  if (!msg.wasm) throw new Error("The HEIF decoder is missing from this install.");
+  const lib = await getDecoder(msg.wasm);
+  const images: any[] = new lib.HeifDecoder().decode(msg.bytes);
+  if (!images || images.length === 0) {
+    throw new Error("No images could be decoded. The file may be damaged or use an unsupported codec.");
+  }
+  const primary = Math.max(0, images.findIndex((img) => img.is_primary()));
+  // Primary image first, the rest in file order.
+  const order = [primary, ...images.map((_, i) => i).filter((i) => i !== primary)];
+  const pages = order.map((index, position) =>
+    toPage(images[index], index === primary ? "Primary image" : `Image ${position + 1}`),
+  );
+  await showImageViewer(msg.name, pages, [
+    ["Format", msg.ext.toUpperCase()],
+    ["Images", String(images.length)],
+  ]);
+});

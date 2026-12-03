@@ -1,0 +1,534 @@
+/* Spreadsheet formula engine for Sheet Viewer & Editor.
+ * Loaded by the webview (as a global, SheetFormula) and by the extension host
+ * (require('./formula.js')). Cells are strings; a string that starts with "="
+ * is a formula. No dependencies. */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.SheetFormula = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  class XlErr { constructor(code) { this.code = code; } }
+  const DIV0 = '#DIV/0!', VALUE = '#VALUE!', REF = '#REF!', NAME = '#NAME?', NUM = '#NUM!', NA = '#N/A', CIRC = '#CIRC!';
+  const E = (c) => new XlErr(c);
+  class ParseError extends Error {}
+
+  const colToNum = (s) => { let n = 0; for (const ch of s.toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64); return n - 1; };
+  const numToCol = (n) => { let s = ''; for (n++; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
+
+  // ---------------------------------------------------------------- tokenizer
+  const NUMRE = /(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?/y;
+  const ERRRE = /#(DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|NULL!)/iy;
+  const REFRE = /(?:(?:'((?:[^']|'')+)'|([A-Za-z_][A-Za-z0-9_.]*))!)?(\$?[A-Za-z]{1,3}\$?\d+)(?::(\$?[A-Za-z]{1,3}\$?\d+))?(?![A-Za-z0-9_(])/y;
+  const COLRE = /(?:(?:'((?:[^']|'')+)'|([A-Za-z_][A-Za-z0-9_.]*))!)?\$?([A-Za-z]{1,3}):\$?([A-Za-z]{1,3})(?![A-Za-z0-9_(])/y;
+  const IDRE = /[A-Za-z_\\][A-Za-z0-9_.]*/y;
+
+  function parseAddr(a) {
+    const m = /^\$?([A-Za-z]{1,3})\$?(\d+)$/.exec(a);
+    return { c: colToNum(m[1]), r: parseInt(m[2], 10) - 1 };
+  }
+
+  function tokenize(src) {
+    const t = []; const n = src.length; let i = 0;
+    while (i < n) {
+      const ch = src[i];
+      if (/\s/.test(ch)) { i++; continue; }
+      if (ch === '"') {
+        let s = ''; i++;
+        for (;;) {
+          if (i >= n) throw new ParseError('unterminated string');
+          if (src[i] === '"') { if (src[i + 1] === '"') { s += '"'; i += 2; continue; } i++; break; }
+          s += src[i++];
+        }
+        t.push({ t: 'str', v: s }); continue;
+      }
+      NUMRE.lastIndex = i; let m = NUMRE.exec(src);
+      if (m && /[0-9.]/.test(ch)) { t.push({ t: 'num', v: parseFloat(m[0]) }); i += m[0].length; continue; }
+      if (ch === '#') {
+        ERRRE.lastIndex = i; m = ERRRE.exec(src);
+        if (!m) throw new ParseError('bad error literal');
+        t.push({ t: 'err', v: m[0].toUpperCase() }); i += m[0].length; continue;
+      }
+      REFRE.lastIndex = i; m = REFRE.exec(src);
+      if (m) {
+        const a = parseAddr(m[3]); const b = m[4] ? parseAddr(m[4]) : a;
+        t.push({ t: 'ref', sheet: m[1] != null ? m[1].replace(/''/g, "'") : m[2], r1: Math.min(a.r, b.r), c1: Math.min(a.c, b.c), r2: Math.max(a.r, b.r), c2: Math.max(a.c, b.c), single: !m[4] });
+        i += m[0].length; continue;
+      }
+      COLRE.lastIndex = i; m = COLRE.exec(src);
+      if (m) {
+        const a = colToNum(m[3]); const b = colToNum(m[4]);
+        t.push({ t: 'ref', sheet: m[1] != null ? m[1].replace(/''/g, "'") : m[2], r1: 0, c1: Math.min(a, b), r2: -1, c2: Math.max(a, b), single: false });
+        i += m[0].length; continue;
+      }
+      if (ch === "'") { // quoted sheet name that was not followed by a valid ref
+        throw new ParseError('bad sheet reference');
+      }
+      IDRE.lastIndex = i; m = IDRE.exec(src);
+      if (m) {
+        let name = m[0]; i += name.length;
+        let j = i; while (j < n && /\s/.test(src[j])) j++;
+        if (src[j] === '(') { t.push({ t: 'fn', v: name.toUpperCase().replace(/^_XLFN\.|^_XLWS\./, '') }); i = j; continue; }
+        const up = name.toUpperCase();
+        if (up === 'TRUE' || up === 'FALSE') { t.push({ t: 'bool', v: up === 'TRUE' }); continue; }
+        t.push({ t: 'name', v: name }); continue;
+      }
+      const two = src.substr(i, 2);
+      if (two === '<>' || two === '<=' || two === '>=') { t.push({ t: 'op', v: two }); i += 2; continue; }
+      if ('+-*/^&=<>%(),;'.includes(ch)) { t.push({ t: 'op', v: ch === ';' ? ',' : ch }); i++; continue; }
+      throw new ParseError('unexpected ' + ch);
+    }
+    return t;
+  }
+
+  // ------------------------------------------------------------------- parser
+  function parse(src) {
+    const tk = tokenize(src); let p = 0;
+    const isOp = (v) => tk[p] && tk[p].t === 'op' && tk[p].v === v;
+    const bin = (ops, sub) => () => {
+      let a = sub();
+      while (tk[p] && tk[p].t === 'op' && ops.includes(tk[p].v)) { const op = tk[p++].v; a = { k: 'bin', op, a, b: sub() }; }
+      return a;
+    };
+    function primary() {
+      const x = tk[p++];
+      if (!x) throw new ParseError('unexpected end');
+      switch (x.t) {
+        case 'num': return { k: 'lit', v: x.v };
+        case 'str': return { k: 'lit', v: x.v };
+        case 'bool': return { k: 'lit', v: x.v };
+        case 'err': return { k: 'err', v: x.v };
+        case 'name': return { k: 'name', v: x.v };
+        case 'ref': return { k: 'ref', ...x };
+        case 'fn': {
+          p++; // (
+          const args = [];
+          if (isOp(')')) { p++; return { k: 'fn', name: x.v, args }; }
+          for (;;) {
+            if (isOp(',')) { args.push({ k: 'empty' }); p++; if (isOp(')')) { args.push({ k: 'empty' }); p++; break; } continue; }
+            if (isOp(')')) { args.push({ k: 'empty' }); p++; break; }
+            args.push(cmp());
+            if (isOp(',')) { p++; if (isOp(')')) { args.push({ k: 'empty' }); p++; break; } continue; }
+            if (isOp(')')) { p++; break; }
+            throw new ParseError('expected , or )');
+          }
+          return { k: 'fn', name: x.v, args };
+        }
+        case 'op':
+          if (x.v === '(') { const e = cmp(); if (!isOp(')')) throw new ParseError('expected )'); p++; return e; }
+      }
+      throw new ParseError('unexpected token');
+    }
+    function post() { let a = primary(); while (isOp('%')) { p++; a = { k: 'pct', a }; } return a; }
+    function unary() {
+      if (isOp('-')) { p++; return { k: 'neg', a: unary() }; }
+      if (isOp('+')) { p++; return unary(); }
+      return post();
+    }
+    const pow = bin(['^'], unary);
+    const mul = bin(['*', '/'], pow);
+    const add = bin(['+', '-'], mul);
+    const cat = bin(['&'], add);
+    const cmp = bin(['=', '<>', '<', '>', '<=', '>='], cat);
+    const ast = cmp();
+    if (p < tk.length) throw new ParseError('trailing input');
+    return ast;
+  }
+
+  // ---------------------------------------------------------------- utilities
+  const EPOCH = Date.UTC(1899, 11, 30);
+  const serialOf = (y, m, d) => Math.floor((Date.UTC(y, m - 1, d) - EPOCH) / 864e5);
+  const dateOf = (s) => new Date(EPOCH + Math.floor(s) * 864e5);
+  const NUMLIT = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+
+  function fmtNum(v) {
+    if (!isFinite(v)) return v !== v ? '#NUM!' : '#NUM!';
+    if (Number.isInteger(v) && Math.abs(v) < 1e21) return String(v);
+    return String(parseFloat(v.toPrecision(15)));
+  }
+  function display(v) {
+    if (v instanceof XlErr) return v.code;
+    if (v === null || v === undefined) return '';
+    if (typeof v === 'number') return fmtNum(v);
+    if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
+    return String(v);
+  }
+  const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+  function textFmt(v, fmt) {
+    if (typeof v === 'string') return v;
+    if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
+    v = v === null ? 0 : v;
+    if (/[ymdhs]/i.test(fmt.replace(/"[^"]*"/g, '')) && !/[0#]/.test(fmt.replace(/"[^"]*"/g, ''))) {
+      const d = dateOf(v); const frac = v - Math.floor(v);
+      const secs = Math.round(frac * 86400);
+      const H = Math.floor(secs / 3600), Mi = Math.floor(secs / 60) % 60, S = secs % 60;
+      let prev = '';
+      return fmt.replace(/yyyy|yy|mmmm|mmm|mm|m|dddd|ddd|dd|d|hh|h|ss|s|AM\/PM|"[^"]*"/gi, (tok) => {
+        const t = tok.toLowerCase(); let out;
+        if (tok[0] === '"') out = tok.slice(1, -1);
+        else if (t === 'yyyy') out = String(d.getUTCFullYear());
+        else if (t === 'yy') out = String(d.getUTCFullYear()).slice(-2);
+        else if (t === 'mmmm') out = MONTHS[d.getUTCMonth()];
+        else if (t === 'mmm') out = MONTHS[d.getUTCMonth()].slice(0, 3);
+        else if (t === 'mm' || t === 'm') {
+          const isMin = prev === 'h' || prev === 'hh';
+          const n = isMin ? Mi : d.getUTCMonth() + 1; out = t === 'mm' ? String(n).padStart(2, '0') : String(n);
+        } else if (t === 'dddd') out = DAYS[d.getUTCDay()];
+        else if (t === 'ddd') out = DAYS[d.getUTCDay()].slice(0, 3);
+        else if (t === 'dd') out = String(d.getUTCDate()).padStart(2, '0');
+        else if (t === 'd') out = String(d.getUTCDate());
+        else if (t === 'hh') out = String(H).padStart(2, '0');
+        else if (t === 'h') out = String(H);
+        else if (t === 'ss') out = String(S).padStart(2, '0');
+        else if (t === 's') out = String(S);
+        else out = H >= 12 ? 'PM' : 'AM';
+        prev = t; return out;
+      });
+    }
+    const pct = fmt.includes('%');
+    let n = pct ? v * 100 : v;
+    const parts = fmt.split('.');
+    const decPart = (parts[1] || '').replace(/[^0#]/g, '');
+    const intFmt = parts[0];
+    const thousands = /,/.test(intFmt);
+    const zeros = (intFmt.match(/0/g) || []).length;
+    const pre = (/^[^0#]*/.exec(intFmt) || [''])[0].replace(/[,%]/g, '').replace(/"/g, '');
+    const suf = pct ? '%' + ((fmt.split('%')[1] || '').replace(/[0#.,]/g, '').replace(/"/g, '')) : (/[^0#.,]*$/.exec(fmt) || [''])[0].replace(/"/g, '');
+    let s = Math.abs(n).toFixed(decPart.length);
+    let [ip, dp] = s.split('.');
+    ip = ip.padStart(zeros, '0'); if (!zeros && ip === '0' && /#/.test(intFmt) && dp) ip = '';
+    if (thousands) ip = ip.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    if (dp !== undefined) { let keep = dp; const opt = (decPart.match(/#+$/) || [''])[0].length; if (opt) keep = dp.replace(new RegExp('0{0,' + opt + '}$'), ''); dp = keep; }
+    return (n < 0 && +s !== 0 ? '-' : '') + pre + ip + (dp ? '.' + dp : '') + suf;
+  }
+
+  // ------------------------------------------------------------------- engine
+  function createEngine(sheets, opts) {
+    opts = opts || {};
+    const cache = new Map(); const busy = new Set(); const asts = new Map();
+
+    const sheetIndex = (name, cur) => {
+      if (name == null) return cur;
+      const lc = name.toLowerCase();
+      for (let i = 0; i < sheets.length; i++) if ((sheets[i].name || '').toLowerCase() === lc) return i;
+      return -1;
+    };
+    const rawAt = (si, r, c) => { const row = sheets[si] && sheets[si].cells[r]; return row ? row[c] : undefined; };
+    const isFormula = (s) => typeof s === 'string' && s.length > 1 && s[0] === '=';
+    const coerceRaw = (s) => {
+      if (s === undefined || s === null || s === '') return null;
+      if (typeof s !== 'string') return s;
+      if (NUMLIT.test(s.trim())) return parseFloat(s);
+      const u = s.trim().toUpperCase();
+      if (u === 'TRUE') return true; if (u === 'FALSE') return false;
+      return s;
+    };
+
+    function cellValue(si, r, c) {
+      const key = si + ':' + r + ':' + c;
+      if (cache.has(key)) return cache.get(key);
+      const rw = rawAt(si, r, c);
+      if (!isFormula(rw) || opts.formulas === false) return coerceRaw(rw);
+      if (busy.has(key)) return E(CIRC);
+      busy.add(key);
+      let v;
+      try {
+        let ast = asts.get(rw);
+        if (!ast) { try { ast = parse(rw.slice(1)); } catch (e) { if (e instanceof ParseError) ast = { k: 'err', v: NAME }; else throw e; } asts.set(rw, ast); }
+        v = ev(ast, si);
+        if (v && v.rng) v = scalar(v);
+      } catch (e) {
+        if (e instanceof XlErr) v = e;
+        else if (e instanceof RangeError) v = E(REF);
+        else throw e;
+      } finally { busy.delete(key); }
+      if (v instanceof XlErr && v.code === NAME && opts.fallback) {
+        const fb = opts.fallback(si, r, c, rw);
+        if (fb !== undefined) v = fb;
+      }
+      if (v === null || v === undefined) v = 0;
+      cache.set(key, v);
+      return v;
+    }
+
+    const usedRows = (si) => (sheets[si] ? sheets[si].cells.length : 0);
+    function* cellsOf(g) {
+      for (let r = g.r1; r <= g.r2; r++) for (let c = g.c1; c <= g.c2; c++) yield cellValue(g.si, r, c);
+    }
+    const rowsOf = (g) => g.r2 - g.r1 + 1, colsOf = (g) => g.c2 - g.c1 + 1;
+    const at = (g, r, c) => cellValue(g.si, g.r1 + r, g.c1 + c);
+
+    function scalar(x) {
+      if (x && x.rng) { if (x.r1 === x.r2 && x.c1 === x.c2) x = cellValue(x.si, x.r1, x.c1); else throw E(VALUE); }
+      if (x instanceof XlErr) throw x;
+      return x;
+    }
+    function num(v) {
+      v = scalar(v);
+      if (v === null) return 0;
+      if (typeof v === 'number') return v;
+      if (typeof v === 'boolean') return v ? 1 : 0;
+      const s = String(v).trim();
+      if (NUMLIT.test(s)) return parseFloat(s);
+      throw E(VALUE);
+    }
+    function str(v) { v = scalar(v); return display(v === null ? '' : v); }
+    const bool = (v) => {
+      v = scalar(v);
+      if (v === null) return false; if (typeof v === 'boolean') return v; if (typeof v === 'number') return v !== 0;
+      const u = String(v).toUpperCase(); if (u === 'TRUE') return true; if (u === 'FALSE') return false; throw E(VALUE);
+    };
+    const rank = (v) => (typeof v === 'number' ? 1 : typeof v === 'string' ? 2 : 3);
+    function cmpVals(a, b) {
+      if (a === null && b === null) return 0;
+      if (a === null) a = typeof b === 'string' ? '' : typeof b === 'boolean' ? false : 0;
+      if (b === null) b = typeof a === 'string' ? '' : typeof a === 'boolean' ? false : 0;
+      const ra = rank(a), rb = rank(b);
+      if (ra !== rb) return ra < rb ? -1 : 1;
+      if (ra === 2) { const x = a.toLowerCase(), y = b.toLowerCase(); return x < y ? -1 : x > y ? 1 : 0; }
+      return a < b ? -1 : a > b ? 1 : 0;
+    }
+    const looseEq = (a, b) => cmpVals(a, b) === 0;
+
+    function ev(n, si) {
+      switch (n.k) {
+        case 'lit': return n.v;
+        case 'empty': return null;
+        case 'err': throw E(n.v);
+        case 'name': throw E(NAME);
+        case 'ref': {
+          const ti = sheetIndex(n.sheet, si);
+          if (ti < 0) throw E(REF);
+          const g = { rng: true, si: ti, r1: n.r1, c1: n.c1, r2: n.r2 === -1 ? Math.max(0, usedRows(ti) - 1) : n.r2, c2: n.c2 };
+          if (n.single) { const v = cellValue(ti, n.r1, n.c1); if (v instanceof XlErr) throw v; return v; }
+          return g;
+        }
+        case 'neg': return -num(ev(n.a, si));
+        case 'pct': return num(ev(n.a, si)) / 100;
+        case 'bin': {
+          const a = ev(n.a, si), b = ev(n.b, si);
+          switch (n.op) {
+            case '+': return num(a) + num(b);
+            case '-': return num(a) - num(b);
+            case '*': return num(a) * num(b);
+            case '/': { const d = num(b); if (d === 0) throw E(DIV0); return num(a) / d; }
+            case '^': { const r = Math.pow(num(a), num(b)); if (!isFinite(r)) throw E(NUM); return r; }
+            case '&': return str(a) + str(b);
+            default: {
+              const c = cmpVals(scalar(a), scalar(b));
+              return n.op === '=' ? c === 0 : n.op === '<>' ? c !== 0 : n.op === '<' ? c < 0 : n.op === '>' ? c > 0 : n.op === '<=' ? c <= 0 : c >= 0;
+            }
+          }
+        }
+        case 'fn': {
+          const f = FN[n.name];
+          if (!f) throw E(NAME);
+          return f(n.args, si);
+        }
+      }
+      throw E(VALUE);
+    }
+
+    const argv = (a, si, i) => ev(a[i], si);
+    const nums = (args, si) => {
+      const out = [];
+      for (const a of args) {
+        const x = ev(a, si);
+        if (x && x.rng) { for (const v of cellsOf(x)) { if (v instanceof XlErr) throw v; if (typeof v === 'number') out.push(v); } }
+        else { if (a.k === 'empty') continue; out.push(num(x)); }
+      }
+      return out;
+    };
+    const items = (args, si) => { // all values, flattened, errors preserved
+      const out = [];
+      for (const a of args) { const x = ev(a, si); if (x && x.rng) for (const v of cellsOf(x)) out.push(v); else out.push(x); }
+      return out;
+    };
+    const opt = (a, i, d) => (a.length > i && a[i].k !== 'empty' ? true : false);
+
+    function critPred(c) {
+      c = scalar(c);
+      if (typeof c === 'number' || typeof c === 'boolean') return (v) => v !== null && typeof v !== 'string' ? v == c : (typeof v === 'string' && NUMLIT.test(v.trim()) ? parseFloat(v) == c : false);
+      const s = c === null ? '' : String(c);
+      const m = /^(>=|<=|<>|>|<|=)?([\s\S]*)$/.exec(s); const op = m[1] || '='; const rest = m[2];
+      if (NUMLIT.test(rest.trim())) {
+        const n = parseFloat(rest);
+        return (v) => {
+          let x = v; if (typeof x === 'string' && NUMLIT.test(x.trim())) x = parseFloat(x);
+          if (typeof x !== 'number') return op === '<>';
+          return op === '=' ? x === n : op === '<>' ? x !== n : op === '>' ? x > n : op === '<' ? x < n : op === '>=' ? x >= n : x <= n;
+        };
+      }
+      const re = new RegExp('^' + rest.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/~?\*/g, (t) => (t[0] === '~' ? '\\*' : '[\\s\\S]*')).replace(/~?\?/g, (t) => (t[0] === '~' ? '\\?' : '[\\s\\S]')) + '$', 'i');
+      if (op === '=') return (v) => (rest === '' ? v === null || v === '' : typeof v === 'string' ? re.test(v) : v !== null && re.test(display(v)));
+      if (op === '<>') return (v) => (typeof v === 'string' ? !re.test(v) : v === null ? rest !== '' : !re.test(display(v)));
+      return (v) => typeof v === 'string' && (op === '>' ? v.toLowerCase() > rest.toLowerCase() : op === '<' ? v.toLowerCase() < rest.toLowerCase() : op === '>=' ? v.toLowerCase() >= rest.toLowerCase() : v.toLowerCase() <= rest.toLowerCase());
+    }
+    const need = (a, lo, hi) => { if (a.length < lo || (hi !== undefined && a.length > hi)) throw E(VALUE); };
+    const rangeOf = (n, si) => { const g = ev(n, si); if (!g || !g.rng) throw E(VALUE); return g; };
+
+    const stat = (fn) => (a, si) => { const v = nums(a, si); return fn(v); };
+    const mean = (v) => v.reduce((x, y) => x + y, 0) / v.length;
+    const variance = (v, p) => { if (v.length < (p ? 1 : 2)) throw E(DIV0); const m = mean(v); return v.reduce((s, x) => s + (x - m) * (x - m), 0) / (v.length - (p ? 0 : 1)); };
+    const round = (x, d, mode) => { const f = Math.pow(10, d); const y = x * f; const r = mode === 'up' ? (y < 0 ? -Math.ceil(-y - 1e-12) : Math.ceil(y - 1e-12)) : mode === 'down' ? Math.trunc(y) : Math.sign(y) * Math.round(Math.abs(y) + 1e-12); return r / f; };
+    const math1 = (f) => (a, si) => { need(a, 1, 1); const r = f(num(ev(a[0], si))); if (!isFinite(r)) throw E(NUM); return r; };
+
+    const FN = {
+      SUM: stat((v) => v.reduce((x, y) => x + y, 0)),
+      PRODUCT: stat((v) => v.reduce((x, y) => x * y, 1)),
+      AVERAGE: stat((v) => { if (!v.length) throw E(DIV0); return mean(v); }),
+      MIN: stat((v) => (v.length ? Math.min(...v) : 0)),
+      MAX: stat((v) => (v.length ? Math.max(...v) : 0)),
+      MEDIAN: stat((v) => { if (!v.length) throw E(NUM); const s = v.slice().sort((x, y) => x - y); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; }),
+      STDEV: stat((v) => Math.sqrt(variance(v, false))), 'STDEV.S': stat((v) => Math.sqrt(variance(v, false))), 'STDEV.P': stat((v) => Math.sqrt(variance(v, true))), STDEVP: stat((v) => Math.sqrt(variance(v, true))),
+      VAR: stat((v) => variance(v, false)), 'VAR.S': stat((v) => variance(v, false)), 'VAR.P': stat((v) => variance(v, true)), VARP: stat((v) => variance(v, true)),
+      COUNT: (a, si) => { let n = 0; for (const v of items(a, si)) if (typeof v === 'number') n++; return n; },
+      COUNTA: (a, si) => items(a, si).filter((v) => v !== null && v !== '').length,
+      COUNTBLANK: (a, si) => items(a, si).filter((v) => v === null || v === '').length,
+      LARGE: (a, si) => { need(a, 2, 2); const v = nums([a[0]], si).sort((x, y) => y - x); const k = num(ev(a[1], si)); if (k < 1 || k > v.length) throw E(NUM); return v[k - 1]; },
+      SMALL: (a, si) => { need(a, 2, 2); const v = nums([a[0]], si).sort((x, y) => x - y); const k = num(ev(a[1], si)); if (k < 1 || k > v.length) throw E(NUM); return v[k - 1]; },
+      SUMPRODUCT: (a, si) => {
+        need(a, 1); const gs = a.map((n) => rangeOf(n, si));
+        const r = rowsOf(gs[0]), c = colsOf(gs[0]);
+        for (const g of gs) if (rowsOf(g) !== r || colsOf(g) !== c) throw E(VALUE);
+        let s = 0;
+        for (let i = 0; i < r; i++) for (let j = 0; j < c; j++) { let p = 1; for (const g of gs) { const v = at(g, i, j); if (v instanceof XlErr) throw v; p *= typeof v === 'number' ? v : 0; } s += p; }
+        return s;
+      },
+      COUNTIF: (a, si) => { need(a, 2, 2); const g = rangeOf(a[0], si); const p = critPred(ev(a[1], si)); let n = 0; for (const v of cellsOf(g)) if (p(v)) n++; return n; },
+      SUMIF: (a, si) => {
+        need(a, 2, 3); const g = rangeOf(a[0], si); const p = critPred(ev(a[1], si)); const s = a.length > 2 ? rangeOf(a[2], si) : g; let t = 0;
+        for (let i = 0; i < rowsOf(g); i++) for (let j = 0; j < colsOf(g); j++) if (p(at(g, i, j))) { const v = at(s, i, j); if (typeof v === 'number') t += v; }
+        return t;
+      },
+      AVERAGEIF: (a, si) => {
+        need(a, 2, 3); const g = rangeOf(a[0], si); const p = critPred(ev(a[1], si)); const s = a.length > 2 ? rangeOf(a[2], si) : g; let t = 0, n = 0;
+        for (let i = 0; i < rowsOf(g); i++) for (let j = 0; j < colsOf(g); j++) if (p(at(g, i, j))) { const v = at(s, i, j); if (typeof v === 'number') { t += v; n++; } }
+        if (!n) throw E(DIV0); return t / n;
+      },
+      COUNTIFS: (a, si) => {
+        need(a, 2); if (a.length % 2) throw E(VALUE);
+        const gs = [], ps = []; for (let i = 0; i < a.length; i += 2) { gs.push(rangeOf(a[i], si)); ps.push(critPred(ev(a[i + 1], si))); }
+        let n = 0; for (let i = 0; i < rowsOf(gs[0]); i++) for (let j = 0; j < colsOf(gs[0]); j++) if (gs.every((g, k) => ps[k](at(g, i, j)))) n++;
+        return n;
+      },
+      SUMIFS: (a, si) => {
+        need(a, 3); if (!(a.length % 2)) throw E(VALUE);
+        const s = rangeOf(a[0], si); const gs = [], ps = [];
+        for (let i = 1; i < a.length; i += 2) { gs.push(rangeOf(a[i], si)); ps.push(critPred(ev(a[i + 1], si))); }
+        let t = 0; for (let i = 0; i < rowsOf(s); i++) for (let j = 0; j < colsOf(s); j++) if (gs.every((g, k) => ps[k](at(g, i, j)))) { const v = at(s, i, j); if (typeof v === 'number') t += v; }
+        return t;
+      },
+      IF: (a, si) => { need(a, 2, 3); if (bool(ev(a[0], si))) return a[1].k === 'empty' ? 0 : ev(a[1], si); return a.length > 2 ? (a[2].k === 'empty' ? 0 : ev(a[2], si)) : false; },
+      IFERROR: (a, si) => { need(a, 2, 2); try { const v = ev(a[0], si); return scalar(v); } catch (e) { if (e instanceof XlErr) return ev(a[1], si); throw e; } },
+      IFNA: (a, si) => { need(a, 2, 2); try { return scalar(ev(a[0], si)); } catch (e) { if (e instanceof XlErr && e.code === NA) return ev(a[1], si); throw e; } },
+      AND: (a, si) => { const v = items(a, si).filter((x) => x !== null && typeof x !== 'string'); if (!v.length) throw E(VALUE); return v.every((x) => bool(x)); },
+      OR: (a, si) => { const v = items(a, si).filter((x) => x !== null && typeof x !== 'string'); if (!v.length) throw E(VALUE); return v.some((x) => bool(x)); },
+      XOR: (a, si) => items(a, si).filter((x) => x !== null && typeof x !== 'string').reduce((t, x) => t !== bool(x), false),
+      NOT: (a, si) => { need(a, 1, 1); return !bool(ev(a[0], si)); },
+      TRUE: () => true, FALSE: () => false,
+      CHOOSE: (a, si) => { need(a, 2); const i = Math.trunc(num(ev(a[0], si))); if (i < 1 || i >= a.length) throw E(VALUE); return ev(a[i], si); },
+      ABS: math1(Math.abs), SQRT: math1(Math.sqrt), EXP: math1(Math.exp), LN: math1(Math.log), LOG10: math1(Math.log10),
+      SIN: math1(Math.sin), COS: math1(Math.cos), TAN: math1(Math.tan), ASIN: math1(Math.asin), ACOS: math1(Math.acos), ATAN: math1(Math.atan),
+      SINH: math1(Math.sinh), COSH: math1(Math.cosh), TANH: math1(Math.tanh),
+      DEGREES: math1((x) => x * 180 / Math.PI), RADIANS: math1((x) => x * Math.PI / 180), INT: math1(Math.floor), SIGN: math1(Math.sign),
+      PI: () => Math.PI,
+      ATAN2: (a, si) => { need(a, 2, 2); return Math.atan2(num(ev(a[1], si)), num(ev(a[0], si))); },
+      LOG: (a, si) => { need(a, 1, 2); const b = a.length > 1 ? num(ev(a[1], si)) : 10; const r = Math.log(num(ev(a[0], si))) / Math.log(b); if (!isFinite(r)) throw E(NUM); return r; },
+      POWER: (a, si) => { need(a, 2, 2); const r = Math.pow(num(ev(a[0], si)), num(ev(a[1], si))); if (!isFinite(r)) throw E(NUM); return r; },
+      MOD: (a, si) => { need(a, 2, 2); const x = num(ev(a[0], si)), d = num(ev(a[1], si)); if (d === 0) throw E(DIV0); return x - d * Math.floor(x / d); },
+      ROUND: (a, si) => { need(a, 1, 2); return round(num(ev(a[0], si)), a.length > 1 ? num(ev(a[1], si)) : 0, 'half'); },
+      ROUNDUP: (a, si) => { need(a, 1, 2); return round(num(ev(a[0], si)), a.length > 1 ? num(ev(a[1], si)) : 0, 'up'); },
+      ROUNDDOWN: (a, si) => { need(a, 1, 2); return round(num(ev(a[0], si)), a.length > 1 ? num(ev(a[1], si)) : 0, 'down'); },
+      TRUNC: (a, si) => { need(a, 1, 2); return round(num(ev(a[0], si)), a.length > 1 ? num(ev(a[1], si)) : 0, 'down'); },
+      CEILING: (a, si) => { need(a, 1, 2); const s = a.length > 1 ? num(ev(a[1], si)) : 1; return s === 0 ? 0 : Math.ceil(num(ev(a[0], si)) / s) * s; },
+      FLOOR: (a, si) => { need(a, 1, 2); const s = a.length > 1 ? num(ev(a[1], si)) : 1; if (s === 0) throw E(DIV0); return Math.floor(num(ev(a[0], si)) / s) * s; },
+      FACT: (a, si) => { need(a, 1, 1); const n = Math.trunc(num(ev(a[0], si))); if (n < 0 || n > 170) throw E(NUM); let r = 1; for (let i = 2; i <= n; i++) r *= i; return r; },
+      RAND: () => Math.random(),
+      RANDBETWEEN: (a, si) => { need(a, 2, 2); const lo = Math.ceil(num(ev(a[0], si))), hi = Math.floor(num(ev(a[1], si))); return lo + Math.floor(Math.random() * (hi - lo + 1)); },
+      CONCATENATE: (a, si) => items(a, si).map((v) => str(v)).join(''),
+      CONCAT: (a, si) => items(a, si).map((v) => str(v)).join(''),
+      TEXTJOIN: (a, si) => { need(a, 3); const d = str(ev(a[0], si)); const skip = bool(ev(a[1], si)); return items(a.slice(2), si).map((v) => str(v)).filter((s) => !(skip && s === '')).join(d); },
+      LEN: (a, si) => { need(a, 1, 1); return str(ev(a[0], si)).length; },
+      UPPER: (a, si) => { need(a, 1, 1); return str(ev(a[0], si)).toUpperCase(); },
+      LOWER: (a, si) => { need(a, 1, 1); return str(ev(a[0], si)).toLowerCase(); },
+      PROPER: (a, si) => { need(a, 1, 1); return str(ev(a[0], si)).toLowerCase().replace(/(^|[^a-z])([a-z])/g, (m, p, c) => p + c.toUpperCase()); },
+      TRIM: (a, si) => { need(a, 1, 1); return str(ev(a[0], si)).trim().replace(/ +/g, ' '); },
+      LEFT: (a, si) => { need(a, 1, 2); const n = a.length > 1 ? num(ev(a[1], si)) : 1; if (n < 0) throw E(VALUE); return str(ev(a[0], si)).slice(0, n); },
+      RIGHT: (a, si) => { need(a, 1, 2); const n = a.length > 1 ? num(ev(a[1], si)) : 1; if (n < 0) throw E(VALUE); const s = str(ev(a[0], si)); return n === 0 ? '' : s.slice(-n); },
+      MID: (a, si) => { need(a, 3, 3); const s = str(ev(a[0], si)); const st = num(ev(a[1], si)), n = num(ev(a[2], si)); if (st < 1 || n < 0) throw E(VALUE); return s.substr(st - 1, n); },
+      REPT: (a, si) => { need(a, 2, 2); const n = num(ev(a[1], si)); if (n < 0) throw E(VALUE); return str(ev(a[0], si)).repeat(n); },
+      EXACT: (a, si) => { need(a, 2, 2); return str(ev(a[0], si)) === str(ev(a[1], si)); },
+      SUBSTITUTE: (a, si) => {
+        need(a, 3, 4); const s = str(ev(a[0], si)), o = str(ev(a[1], si)), n = str(ev(a[2], si));
+        if (o === '') return s;
+        if (a.length > 3) { let k = num(ev(a[3], si)), i = -1; while (k-- > 0) { i = s.indexOf(o, i + 1); if (i < 0) return s; } return s.slice(0, i) + n + s.slice(i + o.length); }
+        return s.split(o).join(n);
+      },
+      FIND: (a, si) => { need(a, 2, 3); const i = str(ev(a[1], si)).indexOf(str(ev(a[0], si)), a.length > 2 ? num(ev(a[2], si)) - 1 : 0); if (i < 0) throw E(VALUE); return i + 1; },
+      SEARCH: (a, si) => { need(a, 2, 3); const i = str(ev(a[1], si)).toLowerCase().indexOf(str(ev(a[0], si)).toLowerCase(), a.length > 2 ? num(ev(a[2], si)) - 1 : 0); if (i < 0) throw E(VALUE); return i + 1; },
+      VALUE: (a, si) => { need(a, 1, 1); const v = scalar(ev(a[0], si)); if (typeof v === 'number') return v; const s = String(v === null ? '' : v).trim().replace(/,/g, ''); if (s.endsWith('%') && NUMLIT.test(s.slice(0, -1))) return parseFloat(s) / 100; if (!NUMLIT.test(s)) throw E(VALUE); return parseFloat(s); },
+      TEXT: (a, si) => { need(a, 2, 2); return textFmt(scalar(ev(a[0], si)), str(ev(a[1], si))); },
+      ISNUMBER: (a, si) => { need(a, 1, 1); try { return typeof scalar(ev(a[0], si)) === 'number'; } catch (e) { if (e instanceof XlErr) return false; throw e; } },
+      ISTEXT: (a, si) => { need(a, 1, 1); try { return typeof scalar(ev(a[0], si)) === 'string'; } catch (e) { if (e instanceof XlErr) return false; throw e; } },
+      ISLOGICAL: (a, si) => { need(a, 1, 1); try { return typeof scalar(ev(a[0], si)) === 'boolean'; } catch (e) { if (e instanceof XlErr) return false; throw e; } },
+      ISBLANK: (a, si) => { need(a, 1, 1); try { const x = ev(a[0], si); return (x && x.rng ? cellValue(x.si, x.r1, x.c1) : x) === null; } catch (e) { if (e instanceof XlErr) return false; throw e; } },
+      ISERROR: (a, si) => { need(a, 1, 1); try { scalar(ev(a[0], si)); return false; } catch (e) { if (e instanceof XlErr) return true; throw e; } },
+      ISERR: (a, si) => { need(a, 1, 1); try { scalar(ev(a[0], si)); return false; } catch (e) { if (e instanceof XlErr) return e.code !== NA; throw e; } },
+      ISNA: (a, si) => { need(a, 1, 1); try { scalar(ev(a[0], si)); return false; } catch (e) { if (e instanceof XlErr) return e.code === NA; throw e; } },
+      NA: () => { throw E(NA); },
+      ROW: (a, si) => { if (!a.length) throw E(VALUE); const n = a[0]; if (n.k !== 'ref') throw E(VALUE); return n.r1 + 1; },
+      COLUMN: (a, si) => { if (!a.length) throw E(VALUE); const n = a[0]; if (n.k !== 'ref') throw E(VALUE); return n.c1 + 1; },
+      ROWS: (a, si) => { need(a, 1, 1); return rowsOf(rangeOf(a[0], si)); },
+      COLUMNS: (a, si) => { need(a, 1, 1); return colsOf(rangeOf(a[0], si)); },
+      INDEX: (a, si) => {
+        need(a, 2, 3); const g = rangeOf(a[0], si); let r = num(ev(a[1], si)), c = a.length > 2 ? num(ev(a[2], si)) : 1;
+        if (a.length === 2 && rowsOf(g) === 1) { c = r; r = 1; }
+        if (r < 1 || c < 1 || r > rowsOf(g) || c > colsOf(g)) throw E(REF);
+        const v = at(g, r - 1, c - 1); if (v instanceof XlErr) throw v; return v;
+      },
+      MATCH: (a, si) => {
+        need(a, 2, 3); const x = scalar(ev(a[0], si)); const g = rangeOf(a[1], si); const t = a.length > 2 ? num(ev(a[2], si)) : 1;
+        const vs = [...cellsOf(g)];
+        if (t === 0) { const i = vs.findIndex((v) => !(v instanceof XlErr) && v !== null && rank(v) === rank(x === null ? 0 : x) && (typeof x === 'string' && /[*?]/.test(x) ? critPred(x)(v) : looseEq(v, x))); if (i < 0) throw E(NA); return i + 1; }
+        let best = -1;
+        for (let i = 0; i < vs.length; i++) { const v = vs[i]; if (v === null || v instanceof XlErr || rank(v) !== rank(x)) continue; const c = cmpVals(v, x); if (t > 0 ? c <= 0 : c >= 0) best = i; else break; }
+        if (best < 0) throw E(NA); return best + 1;
+      },
+      VLOOKUP: (a, si) => {
+        need(a, 3, 4); const x = scalar(ev(a[0], si)); const g = rangeOf(a[1], si); const ci = num(ev(a[2], si)); const approx = a.length > 3 ? bool(ev(a[3], si)) : true;
+        if (ci < 1 || ci > colsOf(g)) throw E(REF);
+        let hit = -1;
+        for (let i = 0; i < rowsOf(g); i++) { const v = at(g, i, 0); if (v === null || v instanceof XlErr || rank(v) !== rank(x === null ? 0 : x)) continue; const c = cmpVals(v, x); if (approx) { if (c <= 0) hit = i; else break; } else if (c === 0) { hit = i; break; } }
+        if (hit < 0) throw E(NA); const r = at(g, hit, ci - 1); if (r instanceof XlErr) throw r; return r;
+      },
+      HLOOKUP: (a, si) => {
+        need(a, 3, 4); const x = scalar(ev(a[0], si)); const g = rangeOf(a[1], si); const ri = num(ev(a[2], si)); const approx = a.length > 3 ? bool(ev(a[3], si)) : true;
+        if (ri < 1 || ri > rowsOf(g)) throw E(REF);
+        let hit = -1;
+        for (let j = 0; j < colsOf(g); j++) { const v = at(g, 0, j); if (v === null || v instanceof XlErr || rank(v) !== rank(x === null ? 0 : x)) continue; const c = cmpVals(v, x); if (approx) { if (c <= 0) hit = j; else break; } else if (c === 0) { hit = j; break; } }
+        if (hit < 0) throw E(NA); const r = at(g, ri - 1, hit); if (r instanceof XlErr) throw r; return r;
+      },
+      DATE: (a, si) => { need(a, 3, 3); return serialOf(num(ev(a[0], si)), num(ev(a[1], si)), num(ev(a[2], si))); },
+      TODAY: () => { const d = new Date(); return serialOf(d.getFullYear(), d.getMonth() + 1, d.getDate()); },
+      NOW: () => { const d = new Date(); return serialOf(d.getFullYear(), d.getMonth() + 1, d.getDate()) + (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400; },
+      YEAR: (a, si) => { need(a, 1, 1); return dateOf(num(ev(a[0], si))).getUTCFullYear(); },
+      MONTH: (a, si) => { need(a, 1, 1); return dateOf(num(ev(a[0], si))).getUTCMonth() + 1; },
+      DAY: (a, si) => { need(a, 1, 1); return dateOf(num(ev(a[0], si))).getUTCDate(); },
+      WEEKDAY: (a, si) => { need(a, 1, 2); return dateOf(num(ev(a[0], si))).getUTCDay() + 1; },
+    };
+
+    return {
+      value: (si, r, c) => cellValue(si, r, c),
+      display: (si, r, c) => display(cellValue(si, r, c)),
+      isFormula,
+    };
+  }
+
+  // Excel error codes, for writing cached values to .xlsx
+  const ERRCODES = { '#NULL!': 0, '#DIV/0!': 7, '#VALUE!': 15, '#REF!': 23, '#NAME?': 29, '#NUM!': 36, '#N/A': 42 };
+
+  return { createEngine, display, XlErr, ERRCODES, isFormula: (s) => typeof s === 'string' && s.length > 1 && s[0] === '=', numToCol, colToNum };
+});

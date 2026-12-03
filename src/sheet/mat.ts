@@ -1,0 +1,553 @@
+// MATLAB Level-5 MAT-file reader and writer (v6 and v7, including compressed
+// elements). Real 2-D numeric, logical and char arrays are editable. Every
+// other variable (cell, struct, object, sparse, complex, N-D) is kept as its
+// original bytes, so it survives a save untouched.
+import { inflateSync } from "zlib";
+
+// Data types (miTYPE)
+const miINT8 = 1;
+const miUINT8 = 2;
+const miINT16 = 3;
+const miUINT16 = 4;
+const miINT32 = 5;
+const miUINT32 = 6;
+const miSINGLE = 7;
+const miDOUBLE = 9;
+const miINT64 = 12;
+const miUINT64 = 13;
+const miMATRIX = 14;
+const miCOMPRESSED = 15;
+const miUTF8 = 16;
+const miUTF16 = 17;
+
+// Array classes (mxCLASS)
+const mxCHAR = 4;
+const mxCELL = 1;
+const mxSTRUCT = 2;
+const mxOBJECT = 3;
+const mxSPARSE = 5;
+
+// Array flag bits (in the flags word, above the class byte)
+const FLAG_LOGICAL = 0x200;
+const FLAG_COMPLEX = 0x800;
+
+const CLASS_NAMES: Record<number, string> = {
+  1: "cell",
+  2: "struct",
+  3: "object",
+  4: "char",
+  5: "sparse",
+  6: "double",
+  7: "single",
+  8: "int8",
+  9: "uint8",
+  10: "int16",
+  11: "uint16",
+  12: "int32",
+  13: "uint32",
+  14: "int64",
+  15: "uint64",
+};
+
+/** How each class is written back: its mxCLASS, the miTYPE of its data, and bytes per element. */
+const WRITE_FORMAT: Record<string, { cls: number; mi: number; size: number }> = {
+  double: { cls: 6, mi: miDOUBLE, size: 8 },
+  single: { cls: 7, mi: miSINGLE, size: 4 },
+  int8: { cls: 8, mi: miINT8, size: 1 },
+  uint8: { cls: 9, mi: miUINT8, size: 1 },
+  int16: { cls: 10, mi: miINT16, size: 2 },
+  uint16: { cls: 11, mi: miUINT16, size: 2 },
+  int32: { cls: 12, mi: miINT32, size: 4 },
+  uint32: { cls: 13, mi: miUINT32, size: 4 },
+  int64: { cls: 14, mi: miINT64, size: 8 },
+  uint64: { cls: 15, mi: miUINT64, size: 8 },
+  logical: { cls: 9, mi: miUINT8, size: 1 },
+};
+
+/** Integer ranges MATLAB saturates to when casting. */
+const INT_RANGE: Record<string, [bigint, bigint]> = {
+  int8: [-128n, 127n],
+  uint8: [0n, 255n],
+  int16: [-32768n, 32767n],
+  uint16: [0n, 65535n],
+  int32: [-2147483648n, 2147483647n],
+  uint32: [0n, 4294967295n],
+  int64: [-9223372036854775808n, 9223372036854775807n],
+  uint64: [0n, 18446744073709551615n],
+  logical: [0n, 1n],
+};
+
+export interface MatVariable {
+  name: string;
+  className: string;
+  dims: number[];
+  /** Row-major grid of cell text. For char arrays, one cell per MATLAB row. */
+  data: string[][];
+  editable: boolean;
+  note?: string;
+  /** The original top-level element (tag + payload, possibly compressed). */
+  raw: Uint8Array;
+  /** False for elements that are not variables (e.g. subsystem data). */
+  visible: boolean;
+}
+
+export interface MatFile {
+  header: Uint8Array;
+  littleEndian: boolean;
+  variables: MatVariable[];
+}
+
+interface Tag {
+  type: number;
+  nbytes: number;
+  dataOffset: number;
+  nextOffset: number;
+}
+
+/** Read a data element tag, including the 4-byte "small element" form. */
+function readTag(view: DataView, off: number, le: boolean): Tag {
+  const first = view.getUint32(off, le);
+  const smallBytes = (first >>> 16) & 0xffff;
+  if (smallBytes !== 0) {
+    return { type: first & 0xffff, nbytes: smallBytes, dataOffset: off + 4, nextOffset: off + 8 };
+  }
+  const nbytes = view.getUint32(off + 4, le);
+  const padded = nbytes + ((8 - (nbytes % 8)) % 8);
+  return { type: first, nbytes, dataOffset: off + 8, nextOffset: off + 8 + padded };
+}
+
+function elementSize(type: number): number {
+  switch (type) {
+    case miINT8:
+    case miUINT8:
+    case miUTF8:
+      return 1;
+    case miINT16:
+    case miUINT16:
+    case miUTF16:
+      return 2;
+    case miINT32:
+    case miUINT32:
+    case miSINGLE:
+      return 4;
+    case miDOUBLE:
+    case miINT64:
+    case miUINT64:
+      return 8;
+    default:
+      return 1;
+  }
+}
+
+function formatNumber(v: number): string {
+  if (Number.isNaN(v)) return "NaN";
+  if (v === Infinity) return "Inf";
+  if (v === -Infinity) return "-Inf";
+  return String(v);
+}
+
+/** Read `count` values as display strings. 64-bit integers stay exact. */
+function readValues(view: DataView, off: number, count: number, type: number, le: boolean): string[] {
+  const out = new Array<string>(count);
+  const size = elementSize(type);
+  for (let i = 0; i < count; i++) {
+    const p = off + i * size;
+    let v: number | bigint;
+    switch (type) {
+      case miINT8:
+        v = view.getInt8(p);
+        break;
+      case miUINT8:
+      case miUTF8:
+        v = view.getUint8(p);
+        break;
+      case miINT16:
+        v = view.getInt16(p, le);
+        break;
+      case miUINT16:
+      case miUTF16:
+        v = view.getUint16(p, le);
+        break;
+      case miINT32:
+        v = view.getInt32(p, le);
+        break;
+      case miUINT32:
+        v = view.getUint32(p, le);
+        break;
+      case miSINGLE:
+        v = view.getFloat32(p, le);
+        break;
+      case miDOUBLE:
+        v = view.getFloat64(p, le);
+        break;
+      case miINT64:
+        v = view.getBigInt64(p, le);
+        break;
+      case miUINT64:
+        v = view.getBigUint64(p, le);
+        break;
+      default:
+        v = view.getUint8(p);
+    }
+    out[i] = typeof v === "bigint" ? v.toString() : formatNumber(v);
+  }
+  return out;
+}
+
+function readInt32s(view: DataView, off: number, count: number, le: boolean): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < count; i++) out.push(view.getInt32(off + i * 4, le));
+  return out;
+}
+
+/** Parse a miMATRIX payload that starts at `start`. */
+function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array): MatVariable {
+  let off = start;
+  const flagsTag = readTag(view, off, le);
+  const flags = view.getUint32(flagsTag.dataOffset, le);
+  const cls = flags & 0xff;
+  const isLogical = (flags & FLAG_LOGICAL) !== 0;
+  const isComplex = (flags & FLAG_COMPLEX) !== 0;
+  off = flagsTag.nextOffset;
+
+  const dimsTag = readTag(view, off, le);
+  const dims = readInt32s(view, dimsTag.dataOffset, dimsTag.nbytes / 4, le);
+  off = dimsTag.nextOffset;
+
+  const nameTag = readTag(view, off, le);
+  let name = "";
+  for (let i = 0; i < nameTag.nbytes; i++) name += String.fromCharCode(view.getUint8(nameTag.dataOffset + i));
+  off = nameTag.nextOffset;
+
+  const className = isLogical ? "logical" : CLASS_NAMES[cls] || `class${cls}`;
+  const rows = dims[0] || 0;
+  const cols = dims[1] || 0;
+  const v: MatVariable = { name, className, dims, data: [], editable: false, raw, visible: true };
+
+  if (dims.length !== 2) {
+    v.note = `${dims.join("×")} ${className} array (N-D), shown read-only`;
+    return v;
+  }
+  if (isComplex) {
+    v.note = `complex ${className} array, shown read-only`;
+    return v;
+  }
+  if (cls === mxCELL || cls === mxSTRUCT || cls === mxOBJECT || cls === mxSPARSE || !(cls in CLASS_NAMES)) {
+    v.note = `${className}, not editable in the grid`;
+    return v;
+  }
+
+  const dataTag = readTag(view, off, le);
+  const count = rows * cols;
+  if (Math.floor(dataTag.nbytes / elementSize(dataTag.type)) < count) {
+    v.note = `${className} array with unexpected data length, shown read-only`;
+    return v;
+  }
+
+  // MATLAB stores column-major; the grid is row-major.
+  const values = readValues(view, dataTag.dataOffset, count, dataTag.type, le);
+  if (cls === mxCHAR) {
+    if (dataTag.type === miUTF8 && dataTag.nbytes !== count) {
+      v.note = "UTF-8 char array with multi-byte characters, shown read-only";
+      return v;
+    }
+    const lines: string[][] = [];
+    for (let r = 0; r < rows; r++) {
+      let s = "";
+      for (let c = 0; c < cols; c++) s += String.fromCharCode(Number(values[c * rows + r]) || 32);
+      lines.push([s.replace(/\s+$/, "")]);
+    }
+    v.data = lines;
+    v.editable = true;
+    v.note = "char array: each MATLAB row is one editable text cell";
+    return v;
+  }
+
+  const grid: string[][] = [];
+  for (let r = 0; r < rows; r++) {
+    const row: string[] = [];
+    for (let c = 0; c < cols; c++) row.push(values[c * rows + r]);
+    grid.push(row);
+  }
+  v.data = grid;
+  v.editable = true;
+  return v;
+}
+
+function headerText(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < 116 && i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return s;
+}
+
+function isHdf5At(bytes: Uint8Array, off: number): boolean {
+  return (
+    bytes.length >= off + 4 &&
+    bytes[off] === 0x89 &&
+    bytes[off + 1] === 0x48 && // H
+    bytes[off + 2] === 0x44 && // D
+    bytes[off + 3] === 0x46 // F
+  );
+}
+
+export function parseMat(bytes: Uint8Array): MatFile {
+  const text = headerText(bytes);
+  if (text.startsWith("MATLAB 7.3") || isHdf5At(bytes, 0) || isHdf5At(bytes, 512)) {
+    throw new Error(
+      "This is a MAT v7.3 (HDF5) file, which this editor cannot read. Re-save it in MATLAB with '-v7' to use it here.",
+    );
+  }
+  if (bytes.length < 128 || !text.startsWith("MATLAB")) {
+    throw new Error(
+      "This is not a Level-5 MAT-file. MATLAB v4 files are not supported; re-save it in MATLAB with '-v7'.",
+    );
+  }
+  // The endian indicator reads "IM" when the file is little-endian.
+  const littleEndian = String.fromCharCode(bytes[126], bytes[127]) === "IM";
+  const header = bytes.slice(0, 128);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const variables: MatVariable[] = [];
+  let off = 128;
+  while (off + 8 <= bytes.length) {
+    let tag: Tag;
+    try {
+      tag = readTag(view, off, littleEndian);
+    } catch {
+      break;
+    }
+    // Compressed elements are not padded to 8 bytes.
+    const end = tag.type === miCOMPRESSED ? tag.dataOffset + tag.nbytes : tag.nextOffset;
+    const raw = bytes.slice(off, Math.min(end, bytes.length));
+    variables.push(parseElement(tag, bytes, view, littleEndian, raw));
+    if (end <= off) break;
+    off = end;
+  }
+  return { header, littleEndian, variables };
+}
+
+function unreadable(raw: Uint8Array, why: string): MatVariable {
+  return {
+    name: "(unreadable)",
+    className: "unknown",
+    dims: [],
+    data: [],
+    editable: false,
+    note: `${why}. It is kept unchanged when you save.`,
+    raw,
+    visible: true,
+  };
+}
+
+function hidden(raw: Uint8Array): MatVariable {
+  return { name: "", className: "", dims: [], data: [], editable: false, raw, visible: false };
+}
+
+function parseElement(tag: Tag, bytes: Uint8Array, view: DataView, le: boolean, raw: Uint8Array): MatVariable {
+  if (tag.type === miCOMPRESSED) {
+    let inflated: Uint8Array;
+    try {
+      inflated = inflateSync(bytes.subarray(tag.dataOffset, tag.dataOffset + tag.nbytes));
+    } catch {
+      return unreadable(raw, "A compressed element could not be decompressed");
+    }
+    const inner = new DataView(inflated.buffer, inflated.byteOffset, inflated.byteLength);
+    let innerTag: Tag;
+    try {
+      innerTag = readTag(inner, 0, le);
+    } catch {
+      return unreadable(raw, "A compressed element is malformed");
+    }
+    if (innerTag.type !== miMATRIX) return hidden(raw);
+    try {
+      return parseMatrix(inner, innerTag.dataOffset, le, raw);
+    } catch {
+      return unreadable(raw, "A variable could not be parsed");
+    }
+  }
+  if (tag.type === miMATRIX) {
+    try {
+      return parseMatrix(view, tag.dataOffset, le, raw);
+    } catch {
+      return unreadable(raw, "A variable could not be parsed");
+    }
+  }
+  return hidden(raw);
+}
+
+// ---------------------------------------------------------------- writing
+
+class ByteWriter {
+  private chunks: number[] = [];
+  constructor(private le: boolean) {}
+  push(bytes: ArrayLike<number>): void {
+    for (let i = 0; i < bytes.length; i++) this.chunks.push(bytes[i] & 0xff);
+  }
+  private scratch(n: number, write: (v: DataView) => void): void {
+    const b = new Uint8Array(n);
+    write(new DataView(b.buffer));
+    this.push(b);
+  }
+  u32(v: number): void {
+    this.scratch(4, (d) => d.setUint32(0, v >>> 0, this.le));
+  }
+  i32(v: number): void {
+    this.scratch(4, (d) => d.setInt32(0, v | 0, this.le));
+  }
+  pad8(): void {
+    while (this.chunks.length % 8 !== 0) this.chunks.push(0);
+  }
+  result(): Uint8Array {
+    return new Uint8Array(this.chunks);
+  }
+}
+
+function element(le: boolean, type: number, payload: Uint8Array): Uint8Array {
+  const w = new ByteWriter(le);
+  w.u32(type);
+  w.u32(payload.length);
+  w.push(payload);
+  w.pad8();
+  return w.result();
+}
+
+/** Parse grid text as a double the way a MATLAB user would type it. */
+function parseDouble(text: string): number {
+  const s = text.trim();
+  if (s === "") return 0;
+  const lower = s.toLowerCase();
+  if (lower === "nan") return NaN;
+  if (lower === "inf" || lower === "+inf" || lower === "infinity" || lower === "+infinity") return Infinity;
+  if (lower === "-inf" || lower === "-infinity") return -Infinity;
+  if (lower === "true") return 1;
+  if (lower === "false") return 0;
+  const n = Number(s);
+  return Number.isNaN(n) ? parseFloat(s) : n;
+}
+
+/** Cast grid text to an integer class: round half away from zero and saturate, like MATLAB. */
+function toInteger(text: string, className: string): bigint {
+  const [min, max] = INT_RANGE[className];
+  const s = text.trim();
+  let v: bigint;
+  if (/^[+-]?\d+$/.test(s)) {
+    v = BigInt(s);
+  } else {
+    const d = parseDouble(s);
+    if (Number.isNaN(d)) return 0n;
+    if (d === Infinity) return max;
+    if (d === -Infinity) return min;
+    v = BigInt(Math.sign(d) * Math.round(Math.abs(d)));
+  }
+  return v < min ? min : v > max ? max : v;
+}
+
+/** Serialise one edited variable as an uncompressed miMATRIX element. */
+function writeMatrix(le: boolean, v: MatVariable): Uint8Array {
+  let rows: number;
+  let cols: number;
+  let cls: number;
+  let dataType: number;
+  let data: Uint8Array;
+  let flagBits = 0;
+
+  if (v.className === "char") {
+    const lines = v.data.map((r) => String(r[0] ?? ""));
+    rows = lines.length;
+    cols = lines.reduce((m, s) => Math.max(m, s.length), 0);
+    cls = mxCHAR;
+    dataType = miUINT16;
+    data = new Uint8Array(rows * cols * 2);
+    const view = new DataView(data.buffer);
+    let i = 0;
+    for (let c = 0; c < cols; c++) {
+      for (let r = 0; r < rows; r++) {
+        const s = lines[r];
+        view.setUint16(i * 2, c < s.length ? s.charCodeAt(c) : 32, le);
+        i++;
+      }
+    }
+  } else {
+    const fmt = WRITE_FORMAT[v.className] ?? WRITE_FORMAT.double;
+    rows = v.data.length;
+    cols = rows > 0 ? v.data[0].length : 0;
+    cls = fmt.cls;
+    dataType = fmt.mi;
+    if (v.className === "logical") flagBits |= FLAG_LOGICAL;
+    data = new Uint8Array(rows * cols * fmt.size);
+    const view = new DataView(data.buffer);
+    let i = 0;
+    for (let c = 0; c < cols; c++) {
+      for (let r = 0; r < rows; r++) {
+        const text = String(v.data[r]?.[c] ?? "");
+        const p = i * fmt.size;
+        switch (fmt.mi) {
+          case miDOUBLE:
+            view.setFloat64(p, parseDouble(text), le);
+            break;
+          case miSINGLE:
+            view.setFloat32(p, parseDouble(text), le);
+            break;
+          case miINT8:
+            view.setInt8(p, Number(toInteger(text, v.className)));
+            break;
+          case miUINT8:
+            view.setUint8(p, Number(toInteger(text, v.className)));
+            break;
+          case miINT16:
+            view.setInt16(p, Number(toInteger(text, v.className)), le);
+            break;
+          case miUINT16:
+            view.setUint16(p, Number(toInteger(text, v.className)), le);
+            break;
+          case miINT32:
+            view.setInt32(p, Number(toInteger(text, v.className)), le);
+            break;
+          case miUINT32:
+            view.setUint32(p, Number(toInteger(text, v.className)), le);
+            break;
+          case miINT64:
+            view.setBigInt64(p, toInteger(text, v.className), le);
+            break;
+          case miUINT64:
+            view.setBigUint64(p, toInteger(text, v.className), le);
+            break;
+        }
+        i++;
+      }
+    }
+  }
+
+  const flags = new ByteWriter(le);
+  flags.u32(flagBits | cls);
+  flags.u32(0);
+  const dims = new ByteWriter(le);
+  dims.i32(rows);
+  dims.i32(cols);
+  const name = new Uint8Array(v.name.length);
+  for (let i = 0; i < v.name.length; i++) name[i] = v.name.charCodeAt(i) & 0xff;
+
+  const parts = [
+    element(le, miUINT32, flags.result()),
+    element(le, miINT32, dims.result()),
+    element(le, miINT8, name),
+    element(le, dataType, data),
+  ];
+  return element(le, miMATRIX, concat(parts));
+}
+
+function concat(parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+/** Write the file back. Only variables in `edited` are re-encoded; the rest keep their original bytes. */
+export function writeMat(file: MatFile, edited: Set<MatVariable>): Uint8Array {
+  const parts = [file.header];
+  for (const v of file.variables) parts.push(v.editable && edited.has(v) ? writeMatrix(file.littleEndian, v) : v.raw);
+  return concat(parts);
+}

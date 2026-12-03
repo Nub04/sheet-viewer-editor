@@ -1,0 +1,222 @@
+{
+  "name": "sheet-viewer-editor",
+  "displayName": "Sheet Viewer & Editor",
+  "description": "Edit Excel, ODS, CSV/TSV and MATLAB .mat files in a spreadsheet grid with Excel-style formulas, and preview Word, PowerPoint, EPUB, TIFF/HEIC/PSD/ICNS images, fonts, XMind maps and archives right inside VS Code.",
+  "version": "0.4.2",
+  "publisher": "Nub-04",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Data Science",
+    "Visualization",
+    "Other"
+  ],
+  "keywords": [
+    "excel",
+    "xlsx",
+    "formulas",
+    "ods",
+    "csv",
+    "spreadsheet",
+    "matlab",
+    "mat",
+    "docx",
+    "pptx",
+    "epub",
+    "heic",
+    "tiff",
+    "psd",
+    "font",
+    "xmind",
+    "zip",
+    "7z"
+  ],
+  "activationEvents": [],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "customEditors": [
+      {
+        "viewType": "sheetEditor.grid",
+        "displayName": "Sheet Editor",
+        "selector": [
+          {
+            "filenamePattern": "*.xlsx"
+          },
+          {
+            "filenamePattern": "*.xlsm"
+          },
+          {
+            "filenamePattern": "*.xlsb"
+          },
+          {
+            "filenamePattern": "*.xls"
+          },
+          {
+            "filenamePattern": "*.ods"
+          },
+          {
+            "filenamePattern": "*.csv"
+          },
+          {
+            "filenamePattern": "*.tsv"
+          },
+          {
+            "filenamePattern": "*.mat"
+          }
+        ],
+        "priority": "default"
+      },
+      {
+        "viewType": "sheetEditor.preview",
+        "displayName": "Sheet Viewer Preview",
+        "selector": [
+          {
+            "filenamePattern": "*.docx"
+          },
+          {
+            "filenamePattern": "*.dotx"
+          },
+          {
+            "filenamePattern": "*.docm"
+          },
+          {
+            "filenamePattern": "*.dotm"
+          },
+          {
+            "filenamePattern": "*.pptx"
+          },
+          {
+            "filenamePattern": "*.pptm"
+          },
+          {
+            "filenamePattern": "*.epub"
+          },
+          {
+            "filenamePattern": "*.tif"
+          },
+          {
+            "filenamePattern": "*.tiff"
+          },
+          {
+            "filenamePattern": "*.heic"
+          },
+          {
+            "filenamePattern": "*.heif"
+          },
+          {
+            "filenamePattern": "*.psd"
+          },
+          {
+            "filenamePattern": "*.icns"
+          },
+          {
+            "filenamePattern": "*.ttf"
+          },
+          {
+            "filenamePattern": "*.otf"
+          },
+          {
+            "filenamePattern": "*.woff"
+          },
+          {
+            "filenamePattern": "*.woff2"
+          },
+          {
+            "filenamePattern": "*.xmind"
+          },
+          {
+            "filenamePattern": "*.zip"
+          },
+          {
+            "filenamePattern": "*.jar"
+          },
+          {
+            "filenamePattern": "*.vsix"
+          },
+          {
+            "filenamePattern": "*.apk"
+          },
+          {
+            "filenamePattern": "*.tar"
+          },
+          {
+            "filenamePattern": "*.tgz"
+          },
+          {
+            "filenamePattern": "*.tar.gz"
+          },
+          {
+            "filenamePattern": "*.7z"
+          },
+          {
+            "filenamePattern": "*.rar"
+          }
+        ],
+        "priority": "default"
+      }
+    ],
+    "commands": [
+      {
+        "command": "sheetEditor.openWith",
+        "title": "Open in Sheet Editor",
+        "category": "Sheet Editor"
+      },
+      {
+        "command": "sheetEditor.loadInMatlab",
+        "title": "Load into MATLAB workspace",
+        "category": "Sheet Editor"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "sheetEditor.openWith",
+          "when": "resourceExtname =~ /\\.(xlsx|xlsm|xlsb|xls|ods|csv|tsv|mat)$/",
+          "group": "navigation"
+        },
+        {
+          "command": "sheetEditor.loadInMatlab",
+          "when": "resourceExtname =~ /\\.mat$/",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "sheetEditor.loadInMatlab",
+          "when": "sheetEditor.activeIsMat"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run build",
+    "build": "node esbuild.js --production",
+    "watch": "node esbuild.js --watch",
+    "typecheck": "tsc -p .",
+    "test": "node test/run.js",
+    "package": "vsce package --no-dependencies --allow-missing-repository"
+  },
+  "dependencies": {
+    "ag-psd": "31.0.3",
+    "chart.js": "4.5.1",
+    "docx-preview": "0.4.1",
+    "fflate": "0.8.3",
+    "jszip": "3.10.2",
+    "libheif-js": "1.23.5",
+    "pptxviewjs": "1.1.9",
+    "utif": "3.1.0",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "~1.75.0",
+    "@vscode/vsce": "^3.9.2",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.4.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  }
+}

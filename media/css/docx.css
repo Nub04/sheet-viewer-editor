@@ -1,0 +1,14 @@
+.docx-content {
+  background: var(--vscode-editorWidget-background, #252526);
+}
+.docx-pages .docx-wrapper {
+  background: transparent !important;
+  padding: 24px 0 !important;
+}
+.docx-pages .docx-wrapper > section.docx {
+  box-shadow: 0 1px 6px #00000073 !important;
+  margin-bottom: 24px !important;
+}
+.docx-pages a {
+  cursor: pointer;
+}

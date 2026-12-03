@@ -1,0 +1,108 @@
+.arc-list {
+  font-size: 12.5px;
+  min-width: 520px;
+}
+.arc-row {
+  display: grid;
+  grid-template-columns: minmax(200px, 1fr) 100px 60px 150px;
+  align-items: center;
+  height: 24px;
+  padding-right: 10px;
+  cursor: default;
+  user-select: none;
+  white-space: nowrap;
+}
+.arc-row > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.arc-row:hover {
+  background: var(--hover);
+}
+.arc-row.sel {
+  background: var(--selected);
+  color: var(--selected-fg);
+}
+.arc-row.special {
+  opacity: 0.6;
+}
+.arc-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--headbg);
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 11.5px;
+}
+.arc-head:hover {
+  background: var(--headbg);
+}
+.arc-head .name {
+  padding-left: 8px;
+}
+.arc-row .size,
+.arc-row .packed {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.arc-row .date {
+  padding-left: 16px;
+  color: var(--muted);
+}
+.arc-row.sel .date {
+  color: inherit;
+}
+.twisty {
+  display: inline-block;
+  width: 14px;
+  color: var(--muted);
+}
+.dir {
+  font-weight: 500;
+}
+.arc-preview {
+  flex: none;
+  width: 40%;
+  min-width: 260px;
+  border-left: 1px solid var(--border);
+  overflow: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pv-head {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.pv-head strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.pv-text {
+  margin: 0;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: var(--vscode-editor-font-size, 12px);
+  white-space: pre;
+  overflow: auto;
+  flex: 1;
+  background: var(--vscode-textCodeBlock-background, rgba(127, 127, 127, 0.1));
+  padding: 8px;
+  border-radius: 4px;
+}
+.pv-image {
+  padding: 8px;
+  display: flex;
+  justify-content: center;
+  border-radius: 4px;
+}
+.pv-image img {
+  max-width: 100%;
+  height: auto;
+}

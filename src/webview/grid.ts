@@ -1,0 +1,860 @@
+// Spreadsheet grid webview. Only the visible rows and columns are in the DOM;
+// spacer rows and columns stand in for the rest, so huge files scroll fast.
+// The host owns the model: every edit is sent to it and becomes an undo step.
+
+declare function acquireVsCodeApi(): {
+  postMessage(msg: unknown): void;
+  getState(): any;
+  setState(state: unknown): void;
+};
+
+interface Sheet {
+  name: string;
+  cells: string[][];
+  editable: boolean;
+  note?: string;
+  fc?: Record<string, [string, unknown]>;
+}
+interface Pos {
+  r: number;
+  c: number;
+}
+interface FormulaEngine {
+  value(sheet: number, row: number, col: number): unknown;
+}
+interface SheetFormulaGlobal {
+  createEngine(sheets: Sheet[], opts: { fallback: (si: number, r: number, c: number, raw: string) => unknown }): FormulaEngine;
+  display(v: unknown): string;
+}
+declare global {
+  interface Window {
+    SheetFormula?: SheetFormulaGlobal;
+  }
+}
+
+const vscode = acquireVsCodeApi();
+
+const ROW_H = 22;
+const HEAD_H = 22;
+const ROWHEAD_W = 52;
+const MIN_COL_W = 64;
+const MAX_COL_W = 320;
+const ROW_OVERSCAN = 12;
+const COL_OVERSCAN = 4;
+
+const wrap = document.getElementById("grid-wrap") as HTMLDivElement;
+const gridEl = document.getElementById("grid") as HTMLDivElement;
+const tabsEl = document.getElementById("tabs") as HTMLDivElement;
+const fileNameEl = document.getElementById("filename") as HTMLSpanElement;
+const statusEl = document.getElementById("status") as HTMLSpanElement;
+const searchEl = document.getElementById("search") as HTMLInputElement;
+const matchesEl = document.getElementById("matches") as HTMLSpanElement;
+const matlabBtn = document.getElementById("matlabBtn") as HTMLButtonElement | null;
+const fxInput = document.getElementById("fx") as HTMLInputElement | null;
+const fxName = document.getElementById("fname") as HTMLSpanElement;
+
+let sheets: Sheet[] = [];
+let active = 0;
+let fileName = "";
+let fileType = "";
+/** Selection anchor and active cell; the range spans both. */
+let anchor: Pos = { r: 0, c: 0 };
+let cursor: Pos = { r: 0, c: 0 };
+let editing: { r: number; c: number; input: HTMLInputElement } | null = null;
+let colWidths: number[] = [];
+/** colLeft[i] = x offset of column i; colLeft[n] = total width. */
+let colLeft: number[] = [0];
+let matches: [number, number][] = [];
+let matchSet = new Set<string>();
+let matchIndex = -1;
+let dragging = false;
+let lastWindow = "";
+let pendingScroll: { top: number; left: number } | undefined;
+let formulas = false;
+let engine: FormulaEngine | null = null;
+
+function colName(c: number): string {
+  let s = "";
+  for (c++; c > 0; ) {
+    const m = (c - 1) % 26;
+    s = String.fromCharCode(65 + m) + s;
+    c = Math.floor((c - 1) / 26);
+  }
+  return s;
+}
+
+function sheet(): Sheet | undefined {
+  return sheets[active];
+}
+
+/** What a cell shows: the formula's result for formula cells, else the raw text. */
+function displayValue(r: number, c: number, raw: string): string {
+  if (!formulas || typeof raw !== "string" || raw.length < 2 || raw[0] !== "=") return raw;
+  if (!engine) {
+    engine = window.SheetFormula!.createEngine(sheets, {
+      // Use the value Excel stored for formulas the engine can't evaluate.
+      fallback: (si, rr, cc, rw) => {
+        const hit = sheets[si]?.fc?.[`${rr}:${cc}`];
+        return hit && hit[0] === rw ? hit[1] : undefined;
+      },
+    });
+  }
+  return window.SheetFormula!.display(engine.value(active, r, c));
+}
+
+function updateFormulaBar(): void {
+  if (!fxInput) return;
+  const s = sheet();
+  const ok = !!(s && s.editable);
+  fxName.textContent = ok ? colName(cursor.c) + (cursor.r + 1) : "";
+  if (document.activeElement !== fxInput) fxInput.value = ok ? rawValue(cursor.r, cursor.c) : "";
+  fxInput.disabled = !ok;
+}
+
+function rowCount(s = sheet()): number {
+  return s ? s.cells.length : 0;
+}
+
+function colCount(s = sheet()): number {
+  if (!s) return 0;
+  let n = 1;
+  for (const row of s.cells) if (row.length > n) n = row.length;
+  return n;
+}
+
+function rawValue(r: number, c: number): string {
+  const row = sheet()?.cells[r];
+  return (row ? row[c] : undefined) ?? "";
+}
+
+function looksNumeric(s: string): boolean {
+  return s !== "" && s.trim() !== "" && !isNaN(Number(s));
+}
+
+function selection() {
+  return {
+    r1: Math.min(anchor.r, cursor.r),
+    r2: Math.max(anchor.r, cursor.r),
+    c1: Math.min(anchor.c, cursor.c),
+    c2: Math.max(anchor.c, cursor.c),
+  };
+}
+
+function persist(): void {
+  vscode.setState({ active, sel: { ...cursor }, scroll: { top: wrap.scrollTop, left: wrap.scrollLeft } });
+}
+
+const measureCtx = document.createElement("canvas").getContext("2d")!;
+
+/** Size columns to their content (sampling the first 400 rows). */
+function measureColumns(): void {
+  const s = sheet();
+  const cols = colCount(s);
+  const style = getComputedStyle(document.body);
+  measureCtx.font = `${style.fontSize} ${style.fontFamily}`;
+  const rows = s ? s.cells : [];
+  const sample = Math.min(rows.length, 400);
+  colWidths = [];
+  for (let c = 0; c < cols; c++) {
+    let w = measureCtx.measureText(colName(c)).width;
+    for (let r = 0; r < sample; r++) {
+      const v = rows[r][c];
+      if (v) w = Math.max(w, measureCtx.measureText(v.length > 60 ? v.slice(0, 60) : v).width);
+    }
+    colWidths.push(Math.round(Math.min(MAX_COL_W, Math.max(MIN_COL_W, w + 16))));
+  }
+  colLeft = [0];
+  for (const w of colWidths) colLeft.push(colLeft[colLeft.length - 1] + w);
+}
+
+/** Index of the column containing x. */
+function colAt(x: number): number {
+  let lo = 0;
+  let hi = colWidths.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (colLeft[mid] <= x) lo = mid;
+    else hi = mid - 1;
+  }
+  return Math.max(0, lo);
+}
+
+function showSheet(): void {
+  const s = sheet();
+  fileNameEl.textContent = fileName;
+  renderTabs();
+  lastWindow = "";
+  if (!s) {
+    gridEl.innerHTML = "";
+    return;
+  }
+  if (!s.editable) {
+    gridEl.innerHTML = "";
+    const note = document.createElement("div");
+    note.className = "note";
+    note.textContent = s.note || "This item is read-only.";
+    gridEl.appendChild(note);
+    updateStatus();
+    return;
+  }
+  measureColumns();
+  render(true);
+  updateStatus();
+}
+
+/** Draw the visible window of cells. Skipped when the window hasn't moved, unless forced. */
+function render(force = false): void {
+  const s = sheet();
+  if (!s || !s.editable) return;
+  const rows = rowCount(s);
+  const cols = colWidths.length;
+  const viewH = wrap.clientHeight - HEAD_H;
+  const viewW = wrap.clientWidth - ROWHEAD_W;
+  const r0 = Math.max(0, Math.floor(wrap.scrollTop / ROW_H) - ROW_OVERSCAN);
+  const r1 = Math.min(rows, Math.ceil((wrap.scrollTop + viewH) / ROW_H) + ROW_OVERSCAN);
+  const c0 = Math.max(0, colAt(wrap.scrollLeft) - COL_OVERSCAN);
+  const c1 = Math.min(cols, colAt(wrap.scrollLeft + viewW) + 1 + COL_OVERSCAN);
+  const key = `${r0}:${r1}:${c0}:${c1}`;
+  if (!force && key === lastWindow) return;
+  if (editing) commitEdit();
+  lastWindow = key;
+
+  const totalW = colLeft[cols];
+  const leftPad = colLeft[c0];
+  const rightPad = totalW - colLeft[c1];
+  const topPad = r0 * ROW_H;
+  const bottomPad = (rows - r1) * ROW_H;
+  const { r1: sr1, r2: sr2, c1: sc1, c2: sc2 } = selection();
+  const isRange = sr1 !== sr2 || sc1 !== sc2;
+
+  const table = document.createElement("table");
+  table.className = "sheet";
+  table.style.width = `${ROWHEAD_W + totalW}px`;
+  const colgroup = document.createElement("colgroup");
+  const addCol = (w: number) => {
+    const col = document.createElement("col");
+    col.style.width = `${w}px`;
+    colgroup.appendChild(col);
+  };
+  addCol(ROWHEAD_W);
+  if (leftPad > 0) addCol(leftPad);
+  for (let c = c0; c < c1; c++) addCol(colWidths[c]);
+  if (rightPad > 0) addCol(rightPad);
+  table.appendChild(colgroup);
+
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  const corner = document.createElement("th");
+  corner.className = "corner";
+  corner.title = "Select all";
+  headRow.appendChild(corner);
+  if (leftPad > 0) headRow.appendChild(pad("th"));
+  for (let c = c0; c < c1; c++) {
+    const th = document.createElement("th");
+    th.className = "colhead";
+    th.dataset.col = String(c);
+    th.textContent = colName(c);
+    if (c >= sc1 && c <= sc2) th.classList.add("head-active");
+    headRow.appendChild(th);
+  }
+  if (rightPad > 0) headRow.appendChild(pad("th"));
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  const span = 1 + (leftPad > 0 ? 1 : 0) + (c1 - c0) + (rightPad > 0 ? 1 : 0);
+  if (topPad > 0) tbody.appendChild(spacerRow(topPad, span));
+  for (let r = r0; r < r1; r++) {
+    const tr = document.createElement("tr");
+    const th = document.createElement("th");
+    th.className = "rowhead";
+    th.dataset.row = String(r);
+    th.textContent = String(r + 1);
+    if (r >= sr1 && r <= sr2) th.classList.add("head-active");
+    tr.appendChild(th);
+    if (leftPad > 0) tr.appendChild(pad("td"));
+    const row = s.cells[r];
+    for (let c = c0; c < c1; c++) {
+      const td = document.createElement("td");
+      td.dataset.row = String(r);
+      td.dataset.col = String(c);
+      const raw = row && row[c] != null ? row[c] : "";
+      const shown = displayValue(r, c, raw);
+      td.textContent = shown;
+      if (looksNumeric(shown)) td.classList.add("num");
+      if (formulas && shown[0] === "#" && typeof raw === "string" && raw[0] === "=") td.classList.add("err");
+      if (r === cursor.r && c === cursor.c) td.classList.add("active");
+      else if (isRange && r >= sr1 && r <= sr2 && c >= sc1 && c <= sc2) td.classList.add("in-range");
+      if (matchSet.has(`${r}:${c}`)) td.classList.add("match");
+      tr.appendChild(td);
+    }
+    if (rightPad > 0) tr.appendChild(pad("td"));
+    tbody.appendChild(tr);
+  }
+  if (bottomPad > 0) tbody.appendChild(spacerRow(bottomPad, span));
+  table.appendChild(tbody);
+  gridEl.replaceChildren(table);
+}
+
+function pad(tag: "th" | "td"): HTMLElement {
+  const el = document.createElement(tag);
+  el.className = "pad";
+  return el;
+}
+
+function spacerRow(height: number, span: number): HTMLTableRowElement {
+  const tr = document.createElement("tr");
+  tr.className = "vpad";
+  const td = document.createElement("td");
+  td.colSpan = span;
+  td.style.height = `${height}px`;
+  tr.appendChild(td);
+  return tr;
+}
+
+function updateStatus(): void {
+  updateFormulaBar();
+  const s = sheet();
+  if (!s) {
+    statusEl.textContent = "";
+    return;
+  }
+  if (!s.editable) {
+    statusEl.textContent = "read-only";
+    return;
+  }
+  const { r1, r2, c1, c2 } = selection();
+  const where =
+    r1 === r2 && c1 === c2
+      ? `${colName(cursor.c)}${cursor.r + 1}`
+      : `${colName(c1)}${r1 + 1}:${colName(c2)}${r2 + 1} (${r2 - r1 + 1}×${c2 - c1 + 1})`;
+  statusEl.textContent = `${rowCount(s)} × ${colCount(s)}  ·  ${where}`;
+}
+
+function renderTabs(): void {
+  tabsEl.innerHTML = "";
+  sheets.forEach((s, i) => {
+    const b = document.createElement("button");
+    b.className = "tab" + (i === active ? " active" : "");
+    b.textContent = s.name + (s.editable ? "" : " 🔒");
+    b.onclick = () => {
+      commitEdit();
+      active = i;
+      anchor = { r: 0, c: 0 };
+      cursor = { r: 0, c: 0 };
+      wrap.scrollTop = 0;
+      wrap.scrollLeft = 0;
+      runSearch();
+      showSheet();
+      persist();
+    };
+    tabsEl.appendChild(b);
+  });
+}
+
+function clampPos(r: number, c: number): Pos {
+  return { r: Math.max(0, Math.min(r, rowCount() - 1)), c: Math.max(0, Math.min(c, colCount() - 1)) };
+}
+
+/** Move the active cell; with `extend`, keep the anchor to grow the range. */
+function select(r: number, c: number, extend = false): void {
+  const s = sheet();
+  if (!s || !s.editable) return;
+  cursor = clampPos(r, c);
+  if (!extend) anchor = { ...cursor };
+  scrollIntoView(cursor.r, cursor.c);
+  render();
+  refreshSelection();
+  updateStatus();
+  persist();
+}
+
+/** Update selection classes in place, without redrawing. */
+function refreshSelection(): void {
+  const { r1, r2, c1, c2 } = selection();
+  const isRange = r1 !== r2 || c1 !== c2;
+  gridEl.querySelectorAll<HTMLElement>("td[data-row]").forEach((td) => {
+    const r = Number(td.dataset.row);
+    const c = Number(td.dataset.col);
+    const isActive = r === cursor.r && c === cursor.c;
+    td.classList.toggle("active", isActive);
+    td.classList.toggle("in-range", !isActive && isRange && r >= r1 && r <= r2 && c >= c1 && c <= c2);
+  });
+  gridEl.querySelectorAll<HTMLElement>("th.colhead").forEach((th) => {
+    const c = Number(th.dataset.col);
+    th.classList.toggle("head-active", c >= c1 && c <= c2);
+  });
+  gridEl.querySelectorAll<HTMLElement>("th.rowhead").forEach((th) => {
+    const r = Number(th.dataset.row);
+    th.classList.toggle("head-active", r >= r1 && r <= r2);
+  });
+}
+
+function scrollIntoView(r: number, c: number): void {
+  const top = r * ROW_H;
+  const viewH = wrap.clientHeight - HEAD_H;
+  if (top < wrap.scrollTop) wrap.scrollTop = top;
+  else if (top + ROW_H > wrap.scrollTop + viewH) wrap.scrollTop = top + ROW_H - viewH;
+  const left = colLeft[c];
+  const right = colLeft[c + 1] ?? left;
+  const viewW = wrap.clientWidth - ROWHEAD_W;
+  if (left < wrap.scrollLeft) wrap.scrollLeft = left;
+  else if (right > wrap.scrollLeft + viewW) wrap.scrollLeft = right - viewW;
+}
+
+function cellEl(r: number, c: number): HTMLElement | null {
+  return gridEl.querySelector(`td[data-row="${r}"][data-col="${c}"]`);
+}
+
+/** Start editing the active cell; `initial` replaces its text (typing over a cell). */
+function startEdit(initial?: string): void {
+  const s = sheet();
+  if (!s || !s.editable) return;
+  commitEdit();
+  anchor = { ...cursor };
+  scrollIntoView(cursor.r, cursor.c);
+  render();
+  refreshSelection();
+  const td = cellEl(cursor.r, cursor.c);
+  if (!td) return;
+  const input = document.createElement("input");
+  input.className = "cell-input";
+  input.value = initial ?? rawValue(cursor.r, cursor.c);
+  td.textContent = "";
+  td.appendChild(input);
+  input.focus();
+  if (initial == null) input.select();
+  editing = { r: cursor.r, c: cursor.c, input };
+  input.addEventListener("keydown", onEditKey);
+  input.addEventListener("blur", () => commitEdit());
+}
+
+function onEditKey(ev: KeyboardEvent): void {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    commitEdit();
+    select(cursor.r + (ev.shiftKey ? -1 : 1), cursor.c);
+  } else if (ev.key === "Tab") {
+    ev.preventDefault();
+    commitEdit();
+    select(cursor.r, cursor.c + (ev.shiftKey ? -1 : 1));
+  } else if (ev.key === "Escape") {
+    ev.preventDefault();
+    const was = editing;
+    editing = null;
+    if (was) {
+      const td = cellEl(was.r, was.c);
+      if (td) td.textContent = displayValue(was.r, was.c, rawValue(was.r, was.c));
+    }
+  }
+  ev.stopPropagation();
+}
+
+/** Write a value into the local copy of the sheet (the host gets its own message). */
+function setLocal(r: number, c: number, value: string): void {
+  engine = null;
+  const s = sheet()!;
+  while (s.cells.length <= r) s.cells.push([]);
+  while (s.cells[r].length <= c) s.cells[r].push("");
+  s.cells[r][c] = value;
+}
+
+function commitEdit(): void {
+  if (!editing) return;
+  const { r, c, input } = editing;
+  editing = null;
+  const value = input.value;
+  const before = rawValue(r, c);
+  setLocal(r, c, value);
+  const td = cellEl(r, c);
+  if (td) {
+    td.textContent = displayValue(r, c, value);
+    td.classList.toggle("num", looksNumeric(displayValue(r, c, value)));
+  }
+  if (before !== value) vscode.postMessage({ type: "editCell", sheet: active, row: r, col: c, value });
+  // Other formula cells may depend on this one.
+  if (formulas && before !== value) render(true);
+}
+
+function pasteBlock(r: number, c: number, values: string[][]): void {
+  for (let i = 0; i < values.length; i++) for (let j = 0; j < values[i].length; j++) setLocal(r + i, c + j, values[i][j]);
+  vscode.postMessage({ type: "paste", sheet: active, row: r, col: c, values });
+  render(true);
+}
+
+function clearSelection(): void {
+  const { r1, r2, c1, c2 } = selection();
+  const blank: string[][] = [];
+  for (let r = r1; r <= r2; r++) blank.push(new Array(c2 - c1 + 1).fill(""));
+  pasteBlock(r1, c1, blank);
+}
+
+/** The selection as tab-separated text, quoting fields the way Excel does. */
+function selectionAsTsv(): string {
+  const { r1, r2, c1, c2 } = selection();
+  const lines: string[] = [];
+  for (let r = r1; r <= r2; r++) {
+    const fields: string[] = [];
+    for (let c = c1; c <= c2; c++) {
+      const v = rawValue(r, c);
+      fields.push(/[\t\n\r"]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+    }
+    lines.push(fields.join("\t"));
+  }
+  return lines.join("\n");
+}
+
+function parseTsv(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let i = 0;
+  let inQuotes = false;
+  let atStart = true;
+  const s = text.replace(/\r\n?/g, "\n").replace(/\n$/, "");
+  while (i < s.length) {
+    const ch = s[i];
+    if (inQuotes) {
+      if (ch === '"' && s[i + 1] === '"') {
+        field += '"';
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        inQuotes = false;
+        i++;
+        continue;
+      }
+      field += ch;
+      i++;
+      continue;
+    }
+    if (ch === '"' && atStart) {
+      inQuotes = true;
+      atStart = false;
+      i++;
+      continue;
+    }
+    if (ch === "\t") {
+      row.push(field);
+      field = "";
+      atStart = true;
+      i++;
+      continue;
+    }
+    if (ch === "\n") {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = "";
+      atStart = true;
+      i++;
+      continue;
+    }
+    field += ch;
+    atStart = false;
+    i++;
+  }
+  row.push(field);
+  rows.push(row);
+  return rows;
+}
+
+function runSearch(): void {
+  const q = searchEl.value.toLowerCase();
+  matches = [];
+  matchSet = new Set();
+  matchIndex = -1;
+  const s = sheet();
+  if (q && s && s.editable) {
+    for (let r = 0; r < s.cells.length; r++) {
+      const row = s.cells[r];
+      for (let c = 0; c < row.length; c++) {
+        const v = row[c];
+        if (v && v.toLowerCase().includes(q)) {
+          matches.push([r, c]);
+          matchSet.add(`${r}:${c}`);
+        }
+      }
+    }
+  }
+  matchesEl.textContent = q ? (matches.length ? `${matches.length} found` : "no matches") : "";
+}
+
+function stepMatch(dir: number): void {
+  if (!matches.length) return;
+  matchIndex = (matchIndex + dir + matches.length) % matches.length;
+  const [r, c] = matches[matchIndex];
+  matchesEl.textContent = `${matchIndex + 1}/${matches.length}`;
+  select(r, c);
+}
+
+let searchTimer: number | undefined;
+searchEl.addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = window.setTimeout(() => {
+    runSearch();
+    if (matches.length) stepMatch(1);
+    else render(true);
+  }, 120);
+});
+searchEl.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    stepMatch(ev.shiftKey ? -1 : 1);
+  } else if (ev.key === "Escape") {
+    searchEl.value = "";
+    runSearch();
+    render(true);
+    wrap.focus();
+  }
+  ev.stopPropagation();
+});
+
+if (fxInput) {
+  fxInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      const s = sheet();
+      if (s && s.editable) {
+        const { r, c } = cursor;
+        const before = rawValue(r, c);
+        const value = fxInput.value;
+        if (before !== value) {
+          setLocal(r, c, value);
+          vscode.postMessage({ type: "editCell", sheet: active, row: r, col: c, value });
+          render(true);
+        }
+      }
+      wrap.focus({ preventScroll: true });
+      updateStatus();
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      fxInput.value = rawValue(cursor.r, cursor.c);
+      wrap.focus({ preventScroll: true });
+    }
+    ev.stopPropagation();
+  });
+  fxInput.addEventListener("blur", () => {
+    fxInput.value = rawValue(cursor.r, cursor.c);
+  });
+}
+
+wrap.tabIndex = 0;
+wrap.addEventListener("scroll", () => {
+  render();
+  persist();
+});
+window.addEventListener("resize", () => render(true));
+
+gridEl.addEventListener("mousedown", (ev) => {
+  const target = ev.target as HTMLElement;
+  if (target.closest("input")) return;
+  const s = sheet();
+  if (!s || !s.editable) return;
+  if (target.closest("th.corner")) {
+    commitEdit();
+    anchor = { r: 0, c: 0 };
+    cursor = { r: rowCount() - 1, c: colCount() - 1 };
+    refreshSelection();
+    updateStatus();
+    return;
+  }
+  const colHead = target.closest<HTMLElement>("th.colhead");
+  if (colHead) {
+    commitEdit();
+    const c = Number(colHead.dataset.col);
+    if (!ev.shiftKey) anchor = { r: 0, c };
+    cursor = { r: rowCount() - 1, c };
+    refreshSelection();
+    updateStatus();
+    return;
+  }
+  const rowHead = target.closest<HTMLElement>("th.rowhead");
+  if (rowHead) {
+    commitEdit();
+    const r = Number(rowHead.dataset.row);
+    if (!ev.shiftKey) anchor = { r, c: 0 };
+    cursor = { r, c: colCount() - 1 };
+    refreshSelection();
+    updateStatus();
+    return;
+  }
+  const td = target.closest<HTMLElement>("td[data-row]");
+  if (td) {
+    commitEdit();
+    wrap.focus({ preventScroll: true });
+    select(Number(td.dataset.row), Number(td.dataset.col), ev.shiftKey);
+    dragging = true;
+    ev.preventDefault();
+  }
+});
+gridEl.addEventListener("mouseover", (ev) => {
+  if (!dragging) return;
+  const td = (ev.target as HTMLElement).closest<HTMLElement>("td[data-row]");
+  if (td) select(Number(td.dataset.row), Number(td.dataset.col), true);
+});
+window.addEventListener("mouseup", () => {
+  dragging = false;
+});
+gridEl.addEventListener("dblclick", (ev) => {
+  const td = (ev.target as HTMLElement).closest<HTMLElement>("td[data-row]");
+  if (td) {
+    select(Number(td.dataset.row), Number(td.dataset.col));
+    startEdit();
+  }
+});
+
+/** Keyboard handling applies only when focus is on the grid, not an input. */
+function gridHasFocus(): boolean {
+  return !editing && document.activeElement !== searchEl && document.activeElement !== fxInput;
+}
+
+document.addEventListener("keydown", (ev) => {
+  if (!gridHasFocus()) return;
+  const s = sheet();
+  if (!s || !s.editable) return;
+  const mod = ev.ctrlKey || ev.metaKey;
+  const page = Math.max(1, Math.floor((wrap.clientHeight - HEAD_H) / ROW_H) - 1);
+  const move = (dr: number, dc: number) => {
+    ev.preventDefault();
+    select(cursor.r + dr, cursor.c + dc, ev.shiftKey);
+  };
+  switch (ev.key) {
+    case "ArrowUp":
+      return move(mod ? -cursor.r : -1, 0);
+    case "ArrowDown":
+      return move(mod ? rowCount() - 1 - cursor.r : 1, 0);
+    case "ArrowLeft":
+      return mod ? move(0, -cursor.c) : move(0, -1);
+    case "ArrowRight":
+      return mod ? move(0, colCount() - 1 - cursor.c) : move(0, 1);
+    case "PageUp":
+      return move(-page, 0);
+    case "PageDown":
+      return move(page, 0);
+    case "Home":
+      return move(mod ? -cursor.r : 0, -cursor.c);
+    case "End":
+      return move(mod ? rowCount() - 1 - cursor.r : 0, colCount() - 1 - cursor.c);
+    case "Tab":
+      ev.preventDefault();
+      select(cursor.r, cursor.c + (ev.shiftKey ? -1 : 1));
+      return;
+    case "Enter":
+    case "F2":
+      ev.preventDefault();
+      startEdit();
+      return;
+    case "Backspace":
+    case "Delete":
+      ev.preventDefault();
+      clearSelection();
+      return;
+  }
+  if (mod && (ev.key === "a" || ev.key === "A")) {
+    ev.preventDefault();
+    anchor = { r: 0, c: 0 };
+    cursor = { r: rowCount() - 1, c: colCount() - 1 };
+    refreshSelection();
+    updateStatus();
+    return;
+  }
+  if (mod && (ev.key === "f" || ev.key === "F")) {
+    ev.preventDefault();
+    searchEl.focus();
+    searchEl.select();
+    return;
+  }
+  // Typing a character starts editing with that character.
+  if (ev.key.length === 1 && !mod && !ev.altKey) {
+    ev.preventDefault();
+    startEdit(ev.key);
+  }
+});
+
+document.addEventListener("copy", (ev) => {
+  if (!gridHasFocus()) return;
+  const s = sheet();
+  if (!s || !s.editable) return;
+  ev.clipboardData?.setData("text/plain", selectionAsTsv());
+  ev.preventDefault();
+});
+document.addEventListener("cut", (ev) => {
+  if (!gridHasFocus()) return;
+  const s = sheet();
+  if (!s || !s.editable) return;
+  ev.clipboardData?.setData("text/plain", selectionAsTsv());
+  ev.preventDefault();
+  clearSelection();
+});
+document.addEventListener("paste", (ev) => {
+  if (!gridHasFocus()) return;
+  const s = sheet();
+  if (!s || !s.editable) return;
+  const text = ev.clipboardData?.getData("text/plain");
+  if (text == null) return;
+  ev.preventDefault();
+  const block = parseTsv(text);
+  const { r1, c1 } = selection();
+  pasteBlock(r1, c1, block);
+  anchor = { r: r1, c: c1 };
+  cursor = clampPos(r1 + block.length - 1, c1 + Math.max(...block.map((r) => r.length)) - 1);
+  render(true);
+  updateStatus();
+});
+
+function structural(op: "addRow" | "addCol" | "delRow" | "delCol"): void {
+  const s = sheet();
+  if (!s || !s.editable) return;
+  commitEdit();
+  const index = op === "addRow" ? cursor.r + 1 : op === "addCol" ? cursor.c + 1 : op === "delRow" ? cursor.r : cursor.c;
+  vscode.postMessage({ type: "structural", sheet: active, op, index });
+}
+document.getElementById("addRow")!.onclick = () => structural("addRow");
+document.getElementById("addCol")!.onclick = () => structural("addCol");
+document.getElementById("delRow")!.onclick = () => structural("delRow");
+document.getElementById("delCol")!.onclick = () => structural("delCol");
+if (matlabBtn) {
+  matlabBtn.onclick = () => {
+    commitEdit();
+    vscode.postMessage({ type: "openInMatlab" });
+  };
+}
+
+window.addEventListener("message", (ev) => {
+  const msg = ev.data;
+  if (!msg || msg.type !== "init") return;
+  const saved = vscode.getState() || {};
+  const first = sheets.length === 0;
+  const want = first ? saved.active ?? 0 : active;
+  sheets = msg.sheets;
+  engine = null;
+  fileName = msg.fileName || "";
+  fileType = msg.fileType || "";
+  // CSV, TSV and .mat keep "=" as plain text.
+  formulas = !["csv", "tsv", "mat"].includes(fileType) && !!window.SheetFormula;
+  active = Math.max(0, Math.min(want, sheets.length - 1));
+  const sel = first ? saved.sel || { r: 0, c: 0 } : cursor;
+  editing = null;
+  if (first && saved.scroll) pendingScroll = saved.scroll;
+  if (matlabBtn) matlabBtn.style.display = fileType === "mat" ? "" : "none";
+  runSearch();
+  cursor = clampPos(sel.r, sel.c);
+  if (anchor.r >= rowCount() || anchor.c >= colCount() || first) anchor = { ...cursor };
+  showSheet();
+  if (pendingScroll) {
+    wrap.scrollTop = pendingScroll.top;
+    wrap.scrollLeft = pendingScroll.left;
+    pendingScroll = undefined;
+    render(true);
+  } else {
+    scrollIntoView(cursor.r, cursor.c);
+    render(true);
+  }
+  updateStatus();
+});
+
+vscode.postMessage({ type: "ready" });
+
+export {};
