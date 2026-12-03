@@ -341,7 +341,8 @@ export function backupBytes(model: Model): Uint8Array {
   const source = model.xlsx;
   if (!source || source.fileType !== model.fileType) return serializeModel(model).bytes;
   const json = new TextEncoder().encode(
-    JSON.stringify({ sheets: model.sheets.map((s) => ({ cells: s.cells, shifts: s.shifts ?? 0 })) }),
+    // Defined names are saved too: a row or column move adjusts them, and the package still holds the old ones.
+    JSON.stringify({ sheets: model.sheets.map((s) => ({ cells: s.cells, shifts: s.shifts ?? 0 })), names: model.names }),
   );
   const out = new Uint8Array(BACKUP_HEADER_BYTES + json.length + source.bytes.length);
   out.set(BACKUP_MAGIC, 0);
@@ -373,6 +374,15 @@ function parseBackup(bytes: Uint8Array, fileType: "xlsx" | "xlsm"): Model {
     model.sheets[i].cells = entry.cells;
     if (typeof entry.shifts === "number" && entry.shifts > 0) model.sheets[i].shifts = entry.shifts;
   });
+  const names = (saved as { names?: unknown }).names;
+  if (Array.isArray(names) && names.every((n) => typeof n?.Name === "string" && typeof n?.Ref === "string")) {
+    model.names = names.map((n: DefinedName) => {
+      const name: DefinedName = { Name: n.Name, Ref: n.Ref };
+      if (typeof n.Sheet === "number") name.Sheet = n.Sheet;
+      if (typeof n.Comment === "string") name.Comment = n.Comment;
+      return name;
+    });
+  }
   return model;
 }
 
@@ -511,6 +521,8 @@ export function referenceStep(model: Model, si: number, step: GridStep): Referen
   const none: ReferenceStep = { redo: () => undefined, undo: () => undefined };
   const move = step.move;
   if (!move || model.fileType === "csv" || model.fileType === "tsv" || model.fileType === "mat") return none;
+  // A row or column added after the last one is not an insert: nothing moves, so no reference changes.
+  if (move.insert && !step.movesCells) return none;
   const sheetName = model.sheets[si]?.name ?? "";
   /**
    * The formulas the move changes, in flat arrays to keep the undo step small:

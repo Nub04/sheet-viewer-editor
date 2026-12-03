@@ -399,17 +399,19 @@ export function movedFormula(formula: string, move: SheetMove, sheetName: string
     if (tok.kind === "space") continue;
     const here = qualifiedHere ?? local;
     qualifiedHere = null;
+    const colon = nextSolid(tokens, i + 1, 1);
+    let far = colon >= 0 && tokens[colon].text === ":" ? nextSolid(tokens, colon + 1, 1) : -1;
+    if (far >= 0 && tokens[far].kind === "sheet") {
+      // Sheet1!A1:Sheet1!B2 names its sheet again at the far end; after a name, Sheet1:Sheet3!A1 is a 3D reference.
+      if (tok.kind !== "cell") continue;
+      far = nextSolid(tokens, far + 1, 1);
+      if (far < 0 || tokens[far].kind !== "cell") continue;
+    }
     if (!here) {
       // Skip the far end of a range that belongs to another sheet.
-      const colon = nextSolid(tokens, i + 1, 1);
-      if (colon >= 0 && tokens[colon].text === ":" && refEnd(tok, move.axis, true)) i = nextSolid(tokens, colon + 1, 1);
-      if (i < 0) break;
+      if (far >= 0 && refEnd(tok, move.axis, true)) i = far;
       continue;
     }
-    const colon = nextSolid(tokens, i + 1, 1);
-    const far = colon >= 0 && tokens[colon].text === ":" ? nextSolid(tokens, colon + 1, 1) : -1;
-    // Sheet1:Sheet3!A1 is a 3D reference; the sheet token after the ":" marks it.
-    if (far >= 0 && tokens[far].kind === "sheet") continue;
     const a = refEnd(tok, move.axis, far >= 0);
     if (!a) continue;
     const b = far >= 0 ? refEnd(tokens[far], move.axis, true) : null;

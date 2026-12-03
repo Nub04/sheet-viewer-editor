@@ -124,6 +124,9 @@ test("movedFormula adjusts references the way Excel does on insert and delete", 
     ['"A1"&T(A1)', row(0, true), true, '"A1"&T(A2)'],
     ["A1048576", row(0, true), true, "#REF!"],
     ["C1*$C$2", col(0, true), true, "D1*$D$2"],
+    ["S!A1:S!B2+1", row(0, true), false, "S!A2:S!B3+1"],
+    ["Other!A1:Other!B2+A5", row(0, true), true, "Other!A1:Other!B2+A6"],
+    ["Other!A1:B2+A5", row(0, true), true, "Other!A1:B2+A6"],
   ];
   for (const [formula, move, local, expected] of cases) {
     assert.equal(wb.movedFormula(formula, move, "S", local), expected, `${formula} ${JSON.stringify(move)}`);
@@ -165,6 +168,45 @@ test("the rewrite after an insert keeps shifted formulas, leaves blank cells out
   const back = XLSX.read(result.bytes, { type: "array", cellFormula: true });
   assert.equal(back.Sheets.Sheet1.C3.f, "A3*B3");
   assert.equal(back.Sheets.Sheet1.A1, undefined);
+});
+
+test("a hot-exit backup after an insert restores the adjusted defined names", () => {
+  const model = wb.parseModel(fx.buildWorkbook(), "xlsx");
+  structural(model, 0, "addRow", 0);
+  const restored = wb.parseModel(wb.backupBytes(model), "xlsx");
+  assert.equal(restored.names.find((n) => n.Name === "Total").Ref, "Sheet1!$C$6");
+  assert.equal(restored.sheets[0].shifts, 1);
+  assert.match(workbookXml(wb.serializeModel(restored).bytes), /Sheet1!\$C\$6/);
+});
+
+test("appending a row or column changes no formula; deleting the last row still turns references into #REF!", () => {
+  const model = wb.parseModel(fx.buildWorkbook(), "xlsx");
+  const formulas = () => JSON.stringify(model.sheets[0].cells.flat().filter((t) => t.startsWith("=")));
+  const before = formulas();
+  const fc = model.sheets[0].fc;
+  structural(model, 0, "addRow", undefined);
+  structural(model, 0, "addCol", undefined);
+  assert.equal(formulas(), before);
+  assert.equal(model.sheets[0].fc, fc);
+  assert.equal(model.names.find((n) => n.Name === "Total").Ref, "Sheet1!$C$5");
+  assert.equal(model.sheets[0].shifts ?? 0, 0);
+
+  const fresh = wb.parseModel(fx.buildWorkbook(), "xlsx");
+  const last = fresh.sheets[0].cells.length - 1;
+  assert.equal(fresh.sheets[0].cells[last][2], "=SUM(A2:A4)");
+  structural(fresh, 0, "delRow", last);
+  // Total pointed at C5, the deleted row.
+  assert.equal(fresh.names.find((n) => n.Name === "Total").Ref, "Sheet1!#REF!");
+});
+
+test("a rewrite writes sheets with no content in every workbook format", () => {
+  for (const type of ["xlsx", "xlsm", "ods", "xls", "xlsb"]) {
+    const model = { fileType: type, sheets: [{ name: "Empty", cells: [["", ""], ["", ""]], editable: true }, { name: "Data", cells: [["1", "=A1+1"]], editable: true }] };
+    const back = wb.parseModel(wb.serializeModel(model).bytes, type);
+    assert.deepEqual(back.sheets.map((s) => s.name), ["Empty", "Data"], type);
+    // .xls and .xlsb are written with values only.
+    assert.equal(back.sheets[1].cells[0][1], ["xls", "xlsb"].includes(type) ? "2" : "=A1+1", type);
+  }
 });
 
 // ------------------------------------------------------------ an insert taken back
