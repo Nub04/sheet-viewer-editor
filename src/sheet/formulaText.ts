@@ -16,7 +16,7 @@ const MAX_COLUMNS = 16384;
  * are left out because Excel writes them without a prefix.
  */
 const XLFN_FUNCTIONS = new Set([
-  "ACOT", "ACOTH", "AGGREGATE", "ARABIC", "ARRAYTOTEXT", "BASE", "BETA.DIST", "BETA.INV", "BINOM.DIST",
+  "ACOT", "ACOTH", "AGGREGATE", "ANCHORARRAY", "ARABIC", "ARRAYTOTEXT", "BASE", "BETA.DIST", "BETA.INV", "BINOM.DIST",
   "BINOM.DIST.RANGE", "BINOM.INV", "BITAND", "BITLSHIFT", "BITOR", "BITRSHIFT", "BITXOR", "BYCOL", "BYROW",
   "CEILING.MATH", "CEILING.PRECISE", "CHISQ.DIST", "CHISQ.DIST.RT", "CHISQ.INV", "CHISQ.INV.RT", "CHISQ.TEST",
   "CHOOSECOLS", "CHOOSEROWS", "COMBINA", "CONCAT", "CONFIDENCE.NORM", "CONFIDENCE.T", "COT", "COTH",
@@ -30,7 +30,7 @@ const XLFN_FUNCTIONS = new Set([
   "NORM.DIST", "NORM.INV", "NORM.S.DIST", "NORM.S.INV", "NUMBERVALUE", "PDURATION", "PERCENTILE.EXC",
   "PERCENTILE.INC", "PERCENTOF", "PERCENTRANK.EXC", "PERCENTRANK.INC", "PERMUTATIONA", "PHI", "PIVOTBY",
   "POISSON.DIST", "QUARTILE.EXC", "QUARTILE.INC", "RANDARRAY", "RANK.AVG", "RANK.EQ", "REDUCE", "REGEXEXTRACT",
-  "REGEXREPLACE", "REGEXTEST", "RRI", "SCAN", "SEC", "SECH", "SEQUENCE", "SHEET", "SHEETS", "SKEW.P", "SORTBY",
+  "REGEXREPLACE", "REGEXTEST", "RRI", "SCAN", "SEC", "SECH", "SEQUENCE", "SHEET", "SHEETS", "SINGLE", "SKEW.P", "SORTBY",
   "STDEV.P", "STDEV.S", "STOCKHISTORY", "SWITCH", "T.DIST", "T.DIST.2T", "T.DIST.RT", "T.INV", "T.INV.2T",
   "T.TEST", "TAKE", "TEXTAFTER", "TEXTBEFORE", "TEXTJOIN", "TEXTSPLIT", "TOCOL", "TOROW", "TRIMRANGE", "UNICHAR",
   "UNICODE", "UNIQUE", "VALUETOTEXT", "VAR.P", "VAR.S", "VSTACK", "WEBSERVICE", "WEIBULL.DIST", "WRAPCOLS",
@@ -179,9 +179,21 @@ function bareParameter(name: string): string {
 export function storedFormula(formula: string): string {
   const tokens = tokenizeFormula(formula);
   const scopes = formula.includes("(") ? parameterScopes(tokens) : [];
+  const spills = formula.includes("#") ? spillStarts(tokens) : null;
   let braces = 0;
   return tokens
     .map((tok, i) => {
+      if (spills) {
+        // A1# (a spill reference) is stored as _xlfn.ANCHORARRAY(A1).
+        if (spills.ends.has(i)) return ")";
+        const opens = spills.starts.get(i);
+        if (opens) return "_xlfn.ANCHORARRAY(".repeat(opens) + storedToken(tok, i);
+      }
+      return storedToken(tok, i);
+    })
+    .join("");
+
+  function storedToken(tok: FormulaToken, i: number): string {
       if (tok.text === "{") braces++;
       else if (tok.text === "}") braces = Math.max(0, braces - 1);
       if (tok.kind === "char" && tok.text === ";" && braces === 0) return ",";
@@ -197,8 +209,39 @@ export function storedFormula(formula: string): string {
       if (XLWS_FUNCTIONS.has(name)) return `_xlfn._xlws.${name}(`;
       if (XLFN_FUNCTIONS.has(name)) return `_xlfn.${name}(`;
       return tok.text;
-    })
-    .join("");
+  }
+}
+
+/**
+ * The spill operators ("#" right after a cell or a closing parenthesis) of a
+ * formula: `ends` holds each "#" token, `starts` where its operand begins
+ * (a sheet name, a cell, or the function or "(" that the ")" closes) and how
+ * many spill operators begin there.
+ */
+function spillStarts(tokens: FormulaToken[]): { starts: Map<number, number>; ends: Set<number> } {
+  const starts = new Map<number, number>();
+  const ends = new Set<number>();
+  /** Token index of each open "(" or function call. */
+  const open: number[] = [];
+  /** Token index where the group closed by each ")" began. */
+  const closedAt = new Map<number, number>();
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.kind === "func" || tok.text === "(") open.push(i);
+    else if (tok.text === ")") {
+      const from = open.pop();
+      if (from !== undefined) closedAt.set(i, from);
+    } else if (tok.kind === "char" && tok.text === "#" && i > 0) {
+      const prev = tokens[i - 1];
+      let from = -1;
+      if (prev.kind === "cell") from = i > 1 && tokens[i - 2].kind === "sheet" ? i - 2 : i - 1;
+      else if (prev.text === ")") from = closedAt.get(i - 1) ?? -1;
+      if (from < 0) continue;
+      ends.add(i);
+      starts.set(from, (starts.get(from) ?? 0) + 1);
+    }
+  }
+  return { starts, ends };
 }
 
 /**
@@ -284,7 +327,150 @@ export function shiftFormula(formula: string, dRow: number, dCol: number): strin
   return texts.join("");
 }
 
+// ------------------------------------------------------------ row and column moves
+
+/** A row or column inserted or deleted on one sheet; `at` counts from 0. */
+export interface SheetMove {
+  axis: "row" | "col";
+  at: number;
+  insert: boolean;
+}
+
+/** The name a sheet token ("Sheet1!" or "'My Sheet'!") qualifies, as Excel compares names. */
+function qualifiedSheet(token: string): string {
+  const name = token.slice(0, -1);
+  return (name.startsWith("'") ? name.slice(1, -1).replace(/''/g, "'") : name).toUpperCase();
+}
+
+/** One end of a reference on the moving axis: its position (from 1), or null when it is not one. */
+interface RefEnd {
+  index: number;
+  /** Builds the token again with a new position. */
+  make(position: number): string;
+}
+
+function refEnd(tok: FormulaToken, axis: "row" | "col", rangeEnd: boolean): RefEnd | null {
+  if (tok.kind === "cell") {
+    const m = /^(\$?)([A-Za-z]{1,3})(\$?)(\d+)$/.exec(tok.text);
+    if (!m) return null;
+    if (axis === "row") return { index: Number(m[4]), make: (n) => `${m[1]}${m[2]}${m[3]}${n}` };
+    return { index: columnNumber(m[2].toUpperCase()), make: (n) => `${m[1]}${columnLetters(n)}${m[3]}${m[4]}` };
+  }
+  if (!rangeEnd) return null;
+  if (axis === "row" && tok.kind === "number") {
+    const m = /^(\$?)(\d+)$/.exec(tok.text);
+    return m ? { index: Number(m[2]), make: (n) => `${m[1]}${n}` } : null;
+  }
+  if (axis === "col" && tok.kind === "name") {
+    const m = /^(\$?)([A-Za-z]{1,3})$/.exec(tok.text);
+    if (!m || columnNumber(m[2].toUpperCase()) > MAX_COLUMNS) return null;
+    return { index: columnNumber(m[2].toUpperCase()), make: (n) => `${m[1]}${columnLetters(n)}` };
+  }
+  return null;
+}
+
+/**
+ * Formula text after a row or column insert or delete, adjusted as Excel
+ * adjusts it: references to cells past the insert or delete move, absolute
+ * ones too; a range grows or shrinks with it; a reference to a deleted cell
+ * becomes #REF!. Only references into `sheetName` change: qualified ones
+ * naming it, and unqualified ones when the formula is on that sheet
+ * (`local`). Everything else, white space included, is kept as it was.
+ * References into other workbooks and 3D references are left alone.
+ */
+export function movedFormula(formula: string, move: SheetMove, sheetName: string, local: boolean): string {
+  const tokens = tokenizeFormula(formula);
+  const texts = tokens.map((t) => t.text);
+  const target = sheetName.toUpperCase();
+  const limit = move.axis === "row" ? MAX_ROWS : MAX_COLUMNS;
+  const line = move.at + 1;
+  let changed = false;
+  /** Whether the next reference points into the moved sheet. */
+  let qualifiedHere: boolean | null = null;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.kind === "sheet") {
+      const prev = nextSolid(tokens, i - 1, -1);
+      // [1]Sheet1!A1 points into another workbook; Sheet1:Sheet3!A1 is a 3D reference.
+      const foreign = prev >= 0 && (tokens[prev].kind === "struct" || tokens[prev].text === ":");
+      qualifiedHere = !foreign && qualifiedSheet(tok.text) === target;
+      continue;
+    }
+    if (tok.kind === "space") continue;
+    const here = qualifiedHere ?? local;
+    qualifiedHere = null;
+    if (!here) {
+      // Skip the far end of a range that belongs to another sheet.
+      const colon = nextSolid(tokens, i + 1, 1);
+      if (colon >= 0 && tokens[colon].text === ":" && refEnd(tok, move.axis, true)) i = nextSolid(tokens, colon + 1, 1);
+      if (i < 0) break;
+      continue;
+    }
+    const colon = nextSolid(tokens, i + 1, 1);
+    const far = colon >= 0 && tokens[colon].text === ":" ? nextSolid(tokens, colon + 1, 1) : -1;
+    // Sheet1:Sheet3!A1 is a 3D reference; the sheet token after the ":" marks it.
+    if (far >= 0 && tokens[far].kind === "sheet") continue;
+    const a = refEnd(tok, move.axis, far >= 0);
+    if (!a) continue;
+    const b = far >= 0 ? refEnd(tokens[far], move.axis, true) : null;
+    // A column letter or a row number is a reference only as an end of a range.
+    if (!b && tok.kind !== "cell") continue;
+    if (b) {
+      // A range: its low end and high end move separately.
+      const lowFirst = a.index <= b.index;
+      const lo = Math.min(a.index, b.index);
+      const hi = Math.max(a.index, b.index);
+      let nlo = lo;
+      let nhi = hi;
+      if (move.insert) {
+        if (lo >= line) nlo++;
+        if (hi >= line) nhi++;
+      } else if (lo === line && hi === line) {
+        nlo = nhi = 0;
+      } else {
+        if (lo > line) nlo--;
+        if (hi >= line) nhi--;
+      }
+      if (nlo < 1 || nhi > limit) {
+        texts[i] = "#REF!";
+        for (let j = i + 1; j <= far; j++) texts[j] = "";
+      } else {
+        texts[i] = a.make(lowFirst ? nlo : nhi);
+        texts[far] = b.make(lowFirst ? nhi : nlo);
+      }
+      changed = true;
+      i = far;
+      continue;
+    }
+    let n = a.index;
+    if (move.insert) {
+      if (n >= line) n++;
+    } else if (n === line) {
+      n = 0;
+    } else if (n > line) {
+      n--;
+    }
+    if (n === a.index) continue;
+    texts[i] = n < 1 || n > limit ? "#REF!" : a.make(n);
+    changed = true;
+  }
+  return changed ? texts.join("") : formula;
+}
+
 // ------------------------------------------------------------ syntax check
+
+/** Functions that return a reference, so "#" may follow their call. */
+const SPILL_CALLS = new Set(["OFFSET", "INDIRECT", "INDEX"]);
+
+/** A name that is spelled like a cell reference, such as the "A1" of "A1[1]". */
+const CELL_LIKE = /^\$?[A-Za-z]{1,3}\$?\d+$/;
+
+/** True when the operand before a ":" (its kind and text) can start a range. */
+function rangeStart(kind: string, text: string): boolean {
+  if (kind === "number") return /^\$?\d+$/.test(text);
+  if (kind === "error") return text.toUpperCase() === "#REF!";
+  return kind === "cell" || kind === "name" || kind === "ref" || kind === ")" || kind === "struct";
+}
 
 const BINARY_OPERATORS = new Set(["*", "/", "^", "&", "=", "<", ">", "<>", "<=", ">=", ":"]);
 /** Operands that can take part in an intersection (a space between two references). */
@@ -320,8 +506,21 @@ export function formulaProblem(formula: string): string | null {
   const tokens = joinedTokens(formula);
   type Frame = "func" | "paren" | "struct" | "brace";
   const stack: Frame[] = [];
-  /** Name of each open function call, parallel to the "func" frames. */
-  const calls: string[] = [];
+  /** Each open function call, parallel to the "func" frames: its name and the arguments read so far. */
+  interface Call {
+    name: string;
+    /** Arguments finished so far. */
+    args: number;
+    /** Tokens in the current argument, and the first of them. */
+    solid: number;
+    first: FormulaToken | null;
+  }
+  const calls: Call[] = [];
+  const newCall = (name: string): Call => ({ name, args: 0, solid: 0, first: null });
+  /** Where an array constant is: at its start, after a sign, after a value or after a separator. */
+  let brace: "start" | "sign" | "value" | "sep" = "start";
+  /** Text of the previous solid token. */
+  let prevText = "";
   let expectOperand = true;
   let spaceBefore = false;
   /**
@@ -340,6 +539,18 @@ export function formulaProblem(formula: string): string | null {
     for (let j = from; j < tokens.length; j++) if (tokens[j].kind !== "space") return tokens[j];
     return undefined;
   };
+  /** True for a LET or LAMBDA argument that declares a name: one plain name. */
+  const isDeclaration = (call: Call) =>
+    call.solid === 1 && call.first?.kind === "name" && !/^(?:TRUE|FALSE)$/i.test(call.first.text);
+  /** Finish the current argument of the innermost call; LET and LAMBDA names are checked. */
+  const endArgument = (call: Call, last: boolean): string | null => {
+    const index = call.args++;
+    const declares = !last && (call.name === "LAMBDA" || (call.name === "LET" && index % 2 === 0));
+    const declaration = isDeclaration(call);
+    call.solid = 0;
+    call.first = null;
+    return declares && !declaration ? `it has a ${call.name} argument that is not a name` : null;
+  };
   /** Take an operand. `ref` says it can be one side of an intersection (a space between references). */
   const operand = (kind: string, ref: boolean): string | null => {
     if (!expectOperand) {
@@ -352,6 +563,7 @@ export function formulaProblem(formula: string): string | null {
     }
     expectOperand = false;
     if (rangeLeft !== null) {
+      if (kind === "text" || kind === "boolean" || (kind === "error" && !isRefError)) return "it has a range with an end that is not a reference";
       if ((rangeLeft === "number") !== (kind === "number")) return "it has a range whose ends do not match";
       rangeLeft = null;
       prev = "ref";
@@ -361,6 +573,8 @@ export function formulaProblem(formula: string): string | null {
     return null;
   };
 
+  /** Whether the token being read is #REF!, which can end a range. */
+  let isRefError = false;
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     if (tok.kind === "space") {
@@ -370,6 +584,7 @@ export function formulaProblem(formula: string): string | null {
     any = true;
     const top = stack[stack.length - 1];
     let problem: string | null = null;
+    isRefError = tok.kind === "error" && tok.text.toUpperCase() === "#REF!";
 
     if (top === "struct") {
       if (tok.text === "[") stack.push("struct");
@@ -381,22 +596,46 @@ export function formulaProblem(formula: string): string | null {
       continue;
     }
     if (top === "brace") {
+      // An array constant holds literals, each with an optional "-" before a number, between single "," or ";".
+      const bad = "it has an array constant Excel cannot read";
       if (tok.text === "}") {
+        if (brace !== "value") return bad;
         stack.pop();
         expectOperand = false;
         prev = "number";
-      } else if (!(tok.kind === "number" || tok.kind === "text" || tok.kind === "error" || /^(?:,|;|-|\+)$/.test(tok.text) || /^(?:TRUE|FALSE)$/i.test(tok.text))) {
-        return tok.text === '"' ? "it has an unterminated string" : "it has an array constant Excel cannot read";
+        prevText = "}";
+      } else if (tok.text === "," || tok.text === ";") {
+        if (brace !== "value") return bad;
+        brace = "sep";
+      } else if (tok.text === "-") {
+        if (brace !== "start" && brace !== "sep") return bad;
+        brace = "sign";
+      } else if (
+        (tok.kind === "number" && tok.text[0] !== "$") ||
+        ((tok.kind === "text" || tok.kind === "error" || /^(?:TRUE|FALSE)$/i.test(tok.text)) && brace !== "sign")
+      ) {
+        if (brace === "value") return bad;
+        brace = "value";
+      } else {
+        return tok.text === '"' ? "it has an unterminated string" : bad;
       }
       spaceBefore = false;
       continue;
     }
 
+    // Count the tokens of the current argument of the innermost call, for LET and LAMBDA.
+    if (top === "func" && !(tok.kind === "char" && (tok.text === "," || tok.text === ";" || tok.text === ")"))) {
+      const call = calls[calls.length - 1];
+      if (call && call.solid++ === 0) call.first = tok;
+    }
+
     const next = tokens[i + 1];
     switch (tok.kind) {
       case "cell":
+        problem = operand("cell", true);
+        break;
       case "name":
-        problem = operand(tok.kind, true);
+        problem = /^(?:TRUE|FALSE)$/i.test(tok.text) ? operand("boolean", false) : operand("name", true);
         break;
       case "number":
         // A row number is a reference when it starts or ends a row range, as in 1:1.
@@ -419,7 +658,11 @@ export function formulaProblem(formula: string): string | null {
           // [1]Sheet1!A1 or [1]!Name: a reference into another workbook; what follows is the operand.
           if (next.text === "!") i++;
         } else if (!expectOperand && !spaceBefore && (prev === "name" || prev === "struct")) {
-          // Table[Column] continues the table name.
+          // Table[Column] continues the table name; A1[1] is not a table.
+          // Excel opens Tbl1[@Qty] but refuses A1[1], so a cell-like name is refused before a plain [Column] only.
+          if (prev === "name" && CELL_LIKE.test(prevText) && !/^\[[@#]/.test(tok.text)) {
+            problem = "it has two values with no operator between them";
+          }
           prev = "struct";
         } else {
           problem = operand("struct", true);
@@ -445,7 +688,7 @@ export function formulaProblem(formula: string): string | null {
           problem = "it has two values with no operator between them";
         } else {
           stack.push("func");
-          calls.push(bareFunctionName(tok.text));
+          calls.push(newCall(bareFunctionName(tok.text)));
           expectOperand = true;
           prev = "func";
           rangeLeft = null;
@@ -461,7 +704,7 @@ export function formulaProblem(formula: string): string | null {
           } else if (callsResult) {
             // LAMBDA(x,x+1)(2): the LAMBDA is called right away.
             stack.push("func");
-            calls.push("");
+            calls.push(newCall(""));
             expectOperand = true;
             prev = "func";
           } else {
@@ -476,7 +719,17 @@ export function formulaProblem(formula: string): string | null {
             problem = prev === "open" ? "it has empty parentheses" : "it has an operator before )";
           } else {
             stack.pop();
-            closedCall = top === "func" ? (calls.pop() ?? null) : null;
+            closedCall = null;
+            if (top === "func") {
+              const call = calls.pop()!;
+              if (prev !== "func") problem = endArgument(call, true);
+              if (!problem && call.name === "LET" && (call.args < 3 || call.args % 2 === 0)) {
+                problem = "it has a LET without a name, a value and a calculation";
+              } else if (!problem && call.name === "LAMBDA" && call.args === 0) {
+                problem = "it has a LAMBDA with no calculation";
+              }
+              closedCall = call.name;
+            }
             rangeLeft = null;
             expectOperand = false;
             prev = ")";
@@ -484,6 +737,7 @@ export function formulaProblem(formula: string): string | null {
         } else if (t === "," || t === ";") {
           if (top === "func") {
             if (expectOperand && prev !== "func" && prev !== ",") problem = "it ends an argument with an operator";
+            else problem = endArgument(calls[calls.length - 1], false);
           } else if (top === "paren") {
             if (expectOperand) problem = "it has an operator before ,";
           } else {
@@ -493,7 +747,11 @@ export function formulaProblem(formula: string): string | null {
           prev = ",";
         } else if (t === "{") {
           if (!expectOperand) problem = "it has two values with no operator between them";
-          else stack.push("brace");
+          else if (rangeLeft !== null) problem = "it has a range with an end that is not a reference";
+          else {
+            stack.push("brace");
+            brace = "start";
+          }
         } else if (t === "}") {
           return "it has an unmatched }";
         } else if (t === "[") {
@@ -517,11 +775,16 @@ export function formulaProblem(formula: string): string | null {
         } else if (BINARY_OPERATORS.has(t)) {
           if (expectOperand) {
             problem = prev === "start" ? `it starts with the operator ${t}` : "it has two operators in a row";
+          } else if (t === ":" && !rangeStart(prev, prevText)) {
+            problem = "it has a range with an end that is not a reference";
           } else {
             if (t === ":") rangeLeft = prev === "number" ? "number" : "ref";
             expectOperand = true;
             prev = "op";
           }
+        } else if (t === "#" && !expectOperand && !spaceBefore && (prev === "cell" || (prev === ")" && SPILL_CALLS.has(closedCall ?? "")))) {
+          // A1# or OFFSET(...)#: the spill range of a reference, stored as _xlfn.ANCHORARRAY.
+          // Excel refuses it after a call that returns an array instead of a reference, such as SEQUENCE(4)#.
         } else if (/^\p{L}$/u.test(t)) {
           problem = operand("letter", true);
         } else {
@@ -532,6 +795,7 @@ export function formulaProblem(formula: string): string | null {
     }
     if (problem) return problem;
     spaceBefore = false;
+    prevText = tokens[i].text;
   }
   if (!any) return "it is empty";
   if (stack.includes("brace")) return "it has unmatched braces";

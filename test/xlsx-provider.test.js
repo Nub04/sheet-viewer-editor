@@ -271,3 +271,70 @@ test("an ordinary save of a patched cell asks nothing", async () => {
   assert.equal(fake.warnings.length, 0);
   assert.equal(fake.writes, 1);
 });
+
+// ------------------------------------------------------------ fixes from verification
+
+test("undo after File: Revert changes the reverted model, so the webview and the saved file agree", async () => {
+  reset();
+  const { file, doc, edits, posted, send } = await open(fx.buildWorkbook());
+  await send({ type: "editCell", sheet: 0, row: 1, col: 0, value: "111" });
+  await doc.save();
+  await send({ type: "editCell", sheet: 0, row: 1, col: 1, value: "222" });
+  await doc.revert();
+  assert.equal(doc.model.sheets[0].cells[1][0], "111");
+  posted.length = 0;
+  // VS Code keeps the edits up to the save point after a revert, so Ctrl+Z reaches the first one.
+  edits[0].undo();
+  assert.deepEqual(posted, [{ type: "cells", sheet: 0, updates: [[1, 0, "2"]] }]);
+  assert.equal(doc.model.sheets[0].cells[1][0], "2");
+  await doc.save();
+  const saved = require(path.join(tmp, "workbook.js")).parseModel(new Uint8Array(fs.readFileSync(file)), "xlsx");
+  assert.equal(saved.sheets[0].cells[1][0], "2");
+});
+
+test("paste undo and redo around an edit that grew the sheet: every redo works", async () => {
+  reset();
+  const { doc, edits, send } = await open(fx.buildWorkbook());
+  const rows = doc.model.sheets[0].cells.length;
+  await send({ type: "paste", sheet: 0, row: 0, col: 0, values: [["p"]] });
+  await send({ type: "editCell", sheet: 0, row: rows + 3, col: 1, value: "far" });
+  assert.equal(doc.model.sheets[0].cells.length, rows + 4);
+  edits[1].undo();
+  // The edit takes back the rows it added.
+  assert.equal(doc.model.sheets[0].cells.length, rows);
+  edits[0].undo();
+  edits[0].redo();
+  edits[1].redo();
+  assert.equal(doc.model.sheets[0].cells[rows + 3][1], "far");
+  assert.equal(doc.model.sheets[0].cells[0][0], "p");
+});
+
+test("a row insert in an xlsx adjusts the formulas, and undo restores them", async () => {
+  reset();
+  const { doc, edits, send } = await open(fx.buildWorkbook());
+  fake.answers.push("Continue");
+  await send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  const cells = () => doc.model.sheets[0].cells;
+  assert.deepEqual(cells()[2].slice(0, 3), ["2", "1.5", "=A3*B3"]);
+  assert.equal(doc.model.sheets[0].shifts, 1);
+  edits[0].undo();
+  assert.deepEqual(cells()[1].slice(0, 3), ["2", "1.5", "=A2*B2"]);
+  assert.equal(doc.model.sheets[0].shifts, 0);
+  // Back as opened: the save patches (no question) and returns the original bytes.
+  await doc.save();
+  assert.equal(fake.warnings.length, 1);
+});
+
+test("an insert taken back by a delete, then an edit, saves as a patch without asking again", async () => {
+  reset();
+  const { doc, send } = await open(fx.buildWorkbook());
+  fake.answers.push("Continue");
+  await send({ type: "structural", sheet: 0, op: "addRow", index: 1 });
+  await send({ type: "structural", sheet: 0, op: "delRow", index: 1 });
+  await send({ type: "editCell", sheet: 0, row: 1, col: 0, value: "42" });
+  assert.equal(doc.model.sheets[0].shifts, 0);
+  await doc.save();
+  // Only the confirm before the insert; the save itself reports no lost formatting.
+  assert.equal(fake.warnings.length, 1);
+  assert.equal(fake.writes, 1);
+});

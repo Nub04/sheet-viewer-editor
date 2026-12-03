@@ -5,6 +5,7 @@
 import * as XLSX from "xlsx";
 import { parseDelimited, serializeDelimited, DelimitedFormat } from "./csv";
 import { MatFile, MatVariable, parseMat, writeMat } from "./mat";
+import { SheetMove, movedFormula } from "./formulaText";
 import {
   CellContent,
   CellUpdate,
@@ -54,6 +55,20 @@ export interface Sheet {
    * this sheet falls back to a rewrite.
    */
   shifts?: number;
+  /**
+   * The moves counted in `shifts`, in order, so an op that takes back the
+   * one before it (an insert deleted again) cancels it. Few entries: one per
+   * insert or delete the user made.
+   */
+  moves?: SheetMove[];
+}
+
+/** A defined name as SheetJS reads and writes it. */
+export interface DefinedName {
+  Name: string;
+  Ref: string;
+  Sheet?: number;
+  Comment?: string;
 }
 
 /**
@@ -84,6 +99,8 @@ export interface Model {
   xlsx?: XlsxSource;
   /** Set by retarget() when an opened .xlsx/.xlsm is saved as another workbook type. */
   convertedFrom?: FileType;
+  /** The workbook's defined names, carried into a rewrite and adjusted by row and column moves. */
+  names?: DefinedName[];
 }
 
 /** The bytes to write, plus warnings for formatting that was dropped and formulas saved as text. */
@@ -101,6 +118,7 @@ export interface SerializeResult {
 const MAX_CELL_CHARS = 32767;
 
 export { formulaProblem, shiftFormula, storedFormula } from "./xlsxPatch";
+export { movedFormula } from "./formulaText";
 
 export const FILE_TYPES = new Set<string>(["xlsx", "xlsm", "xlsb", "xls", "ods", "csv", "tsv", "mat"]);
 
@@ -257,10 +275,25 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
   });
   if (sheets.length === 0) sheets.push({ name: "Sheet1", cells: [[""]], editable: true });
   const model: Model = { fileType, sheets };
+  const names = definedNames(wb);
+  if (names.length > 0) model.names = names;
   if (fileType === "xlsx" || fileType === "xlsm") {
     model.xlsx = openedPackage(bytes, fileType, sheets, formulas, layout, layoutError);
   }
   return model;
+}
+
+/** The defined names of a workbook, without Excel's hidden filter ranges. */
+function definedNames(wb: XLSX.WorkBook): DefinedName[] {
+  const out: DefinedName[] = [];
+  for (const n of wb.Workbook?.Names ?? []) {
+    if (!n || typeof n.Name !== "string" || typeof n.Ref !== "string" || n.Name.startsWith("_xlnm._FilterDatabase")) continue;
+    const name: DefinedName = { Name: n.Name, Ref: n.Ref };
+    if (typeof n.Sheet === "number") name.Sheet = n.Sheet;
+    if (typeof n.Comment === "string") name.Comment = n.Comment;
+    out.push(name);
+  }
+  return out;
 }
 
 /** The rows of a sheet read with `dense: true`; older sheets keyed by address are converted. */
@@ -357,6 +390,8 @@ export type StructuralOp = "addRow" | "addCol" | "delRow" | "delCol";
 export interface GridStep {
   /** True when cells that held content move to another row or column. */
   movesCells: boolean;
+  /** The row or column insert or delete, for a structural step. */
+  move?: SheetMove;
   redo(cells: string[][]): void;
   undo(cells: string[][]): void;
 }
@@ -375,6 +410,7 @@ export function structuralStep(cells: string[][], op: StructuralOp, index: numbe
       const rowWidth = cells[0]?.length || width;
       return {
         movesCells: at < rows,
+        move: { axis: "row", at, insert: true },
         redo: (g) => void g.splice(at, 0, new Array(rowWidth).fill("")),
         undo: (g) => void g.splice(at, 1),
       };
@@ -388,6 +424,7 @@ export function structuralStep(cells: string[][], op: StructuralOp, index: numbe
       });
       return {
         movesCells: at < width,
+        move: { axis: "col", at, insert: true },
         redo: (g) => g.forEach((r, i) => void (skipped.has(i) || r.splice(at, 0, ""))),
         undo: (g) => g.forEach((r, i) => void (skipped.has(i) || r.splice(at, 1))),
       };
@@ -397,6 +434,7 @@ export function structuralStep(cells: string[][], op: StructuralOp, index: numbe
       let removed: string[] = [];
       return {
         movesCells: index < rows - 1,
+        move: { axis: "row", at: index, insert: false },
         redo: (g) => void (removed = g.splice(index, 1)[0]),
         undo: (g) => void g.splice(index, 0, removed),
       };
@@ -407,6 +445,7 @@ export function structuralStep(cells: string[][], op: StructuralOp, index: numbe
       let removed: (string | undefined)[] = [];
       return {
         movesCells: index < width - 1,
+        move: { axis: "col", at: index, insert: false },
         redo: (g) => {
           removed = g.map((r) => (index < r.length ? r.splice(index, 1)[0] : undefined));
         },
@@ -433,6 +472,156 @@ export function structuralEdit(
   const step = structuralStep(after, op, index);
   step?.redo(after);
   return { cells: after, movesCells: step?.movesCells ?? false };
+}
+
+/**
+ * Count a structural step that moved cells on the sheet (`forward` false for
+ * its undo), so a save knows the original package cannot follow. A move that
+ * takes back the one logged before it (insert then delete of the same row,
+ * or the reverse) cancels it: the cells are back where the package has them.
+ */
+export function noteMove(sheet: Sheet, step: GridStep, forward: boolean): void {
+  if (!step.movesCells || !step.move) return;
+  const move: SheetMove = { ...step.move, insert: step.move.insert === forward };
+  const log = (sheet.moves ??= []);
+  const last = log[log.length - 1];
+  if (last && last.axis === move.axis && last.at === move.at && last.insert !== move.insert) {
+    log.pop();
+    sheet.shifts = (sheet.shifts ?? 0) - 1;
+  } else {
+    log.push(move);
+    sheet.shifts = (sheet.shifts ?? 0) + 1;
+  }
+}
+
+/** Formula text, defined names and stored results a structural step changes, to apply after it and take back before its undo. */
+export interface ReferenceStep {
+  redo(model: Model): void;
+  undo(model: Model): void;
+}
+
+/**
+ * The formula changes that go with a row or column insert or delete on sheet
+ * `si`: every formula on every sheet that points at a cell that moved is
+ * adjusted the way Excel adjusts it, and so are the defined names. The
+ * stored results move with their cells. Only the formulas that change are
+ * remembered. CSV, TSV and .mat keep "=" as text and get no changes.
+ */
+export function referenceStep(model: Model, si: number, step: GridStep): ReferenceStep {
+  const none: ReferenceStep = { redo: () => undefined, undo: () => undefined };
+  const move = step.move;
+  if (!move || model.fileType === "csv" || model.fileType === "tsv" || model.fileType === "mat") return none;
+  const sheetName = model.sheets[si]?.name ?? "";
+  /**
+   * The formulas the move changes, in flat arrays to keep the undo step small:
+   * sheet, row and column of each (after the move) in `at`, and its texts.
+   */
+  let changes: { at: Int32Array; before: string[]; after: string[] } | null = null;
+  let fcBefore: (Record<string, [string, unknown]> | undefined)[] = [];
+  let fcAfter: (Record<string, [string, unknown]> | undefined)[] = [];
+  let namesBefore: DefinedName[] | undefined;
+  let namesAfter: DefinedName[] | undefined;
+  // The cells and the formula cache hold the same texts, so each is adjusted once (per sheet kind).
+  let memo: [Map<string, string>, Map<string, string>] | null = null;
+  const moved = (text: string, local: boolean) => {
+    const seen = memo![local ? 0 : 1];
+    let out = seen.get(text);
+    if (out === undefined) {
+      const formula = text.slice(1);
+      const after = movedFormula(formula, move, sheetName, local);
+      out = after === formula ? text : "=" + after;
+      seen.set(text, out);
+    }
+    return out;
+  };
+  return {
+    redo(m) {
+      if (changes === null) {
+        const at: number[] = [];
+        const before: string[] = [];
+        const after: string[] = [];
+        memo = [new Map(), new Map()];
+        fcBefore = m.sheets.map((s) => s.fc);
+        fcAfter = m.sheets.map((s, k) => (s.fc ? movedCache(s.fc, k === si ? move : null, (t) => moved(t, k === si)) : undefined));
+        m.sheets.forEach((s, k) => {
+          s.cells.forEach((row, r) =>
+            row.forEach((text, c) => {
+              if (text.length < 2 || text[0] !== "=") return;
+              const next = moved(text, k === si);
+              if (next === text) return;
+              at.push(k, r, c);
+              before.push(text);
+              after.push(next);
+            }),
+          );
+        });
+        namesBefore = m.names;
+        namesAfter = m.names?.map((n) => {
+          const ref = movedFormula(n.Ref, move, sheetName, false);
+          return ref === n.Ref ? n : { ...n, Ref: ref };
+        });
+        memo = null;
+        changes = { at: Int32Array.from(at), before, after };
+      }
+      for (let i = 0; i < changes.before.length; i++) {
+        const row = m.sheets[changes.at[3 * i]]?.cells[changes.at[3 * i + 1]];
+        const c = changes.at[3 * i + 2];
+        if (row && row[c] === changes.before[i]) row[c] = changes.after[i];
+      }
+      m.sheets.forEach((s, k) => {
+        if (s.fc === fcBefore[k]) s.fc = fcAfter[k];
+      });
+      if (m.names === namesBefore) m.names = namesAfter;
+    },
+    undo(m) {
+      for (let i = 0; changes && i < changes.before.length; i++) {
+        const row = m.sheets[changes.at[3 * i]]?.cells[changes.at[3 * i + 1]];
+        const c = changes.at[3 * i + 2];
+        if (row && row[c] === changes.after[i]) row[c] = changes.before[i];
+      }
+      m.sheets.forEach((s, k) => {
+        if (s.fc === fcAfter[k]) s.fc = fcBefore[k];
+      });
+      if (m.names === namesAfter) m.names = namesBefore;
+    },
+  };
+}
+
+/**
+ * A sheet's formula cache after a move: keys follow their cells when `move`
+ * is set (this is the moved sheet), and each formula text is adjusted.
+ * Entries for deleted cells are dropped. The same object comes back when
+ * nothing changes, so an undo step holds no copy of it.
+ */
+function movedCache(
+  fc: Record<string, [string, unknown]>,
+  move: SheetMove | null,
+  adjust: (text: string) => string,
+): Record<string, [string, unknown]> {
+  const out: Record<string, [string, unknown]> = {};
+  let changed = false;
+  const rows = move?.axis === "row";
+  for (const key in fc) {
+    const entry = fc[key];
+    let outKey = key;
+    if (move) {
+      const colon = key.indexOf(":");
+      const pos = rows ? Number(key.slice(0, colon)) : Number(key.slice(colon + 1));
+      const next = !move.insert && pos === move.at ? -1 : move.insert ? (pos >= move.at ? pos + 1 : pos) : pos > move.at ? pos - 1 : pos;
+      if (next < 0) {
+        changed = true;
+        continue;
+      }
+      if (next !== pos) {
+        changed = true;
+        outKey = rows ? next + key.slice(colon) : key.slice(0, colon + 1) + next;
+      }
+    }
+    const formula = adjust(entry[0]);
+    if (formula !== entry[0]) changed = true;
+    out[outKey] = formula === entry[0] ? entry : [formula, entry[1]];
+  }
+  return changed ? out : fc;
 }
 
 /**
@@ -466,6 +655,7 @@ export function pasteStep(cells: string[][], row: number, col: number, block: st
     undo(g) {
       before.forEach(({ length, values }, i) => {
         const line = g[row + i];
+        if (!line) return;
         for (let j = 0; j < values.length; j++) line[col + j] = values[j];
         line.length = length;
       });
@@ -765,6 +955,8 @@ function rewriteWorkbook(model: Model, invalid: string[], truncated: string[]): 
     for (let n = 2; used.has(name); n++) name = `${sheet.name.slice(0, 28)} ${n}`;
     used.add(name);
     const cellValue = (raw: string, r: number, c: number) => {
+      // An empty cell is left out, not written as an empty string that formulas would read as text.
+      if (raw === "") return null;
       const v = typedValue(clampText(raw, () => `${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`, truncated));
       return packaged && typeof v === "string" ? escapeEncodedUnderscores(v) : v;
     };
@@ -772,6 +964,8 @@ function rewriteWorkbook(model: Model, invalid: string[], truncated: string[]): 
     applyFormulas(ws, sheet, si, engine, model.fileType, invalid);
     XLSX.utils.book_append_sheet(wb, ws, name);
   });
+  // Defined names go only into .xlsx/.xlsm, the formats checked against Excel.
+  if (packaged && model.names && model.names.length > 0) wb.Workbook = { Names: model.names.map((n) => ({ ...n })) };
   const out = XLSX.write(wb, { type: "array", bookType: model.fileType as XLSX.BookType });
   return new Uint8Array(out);
 }

@@ -475,6 +475,7 @@ function onEditKey(ev: KeyboardEvent): void {
       const td = cellEl(was.r, was.c);
       if (td) td.textContent = displayValue(was.r, was.c, rawValue(was.r, was.c));
     }
+    layoutAfterEdit();
   }
   ev.stopPropagation();
 }
@@ -504,6 +505,7 @@ function commitEdit(): void {
   if (before !== value) vscode.postMessage({ type: "editCell", sheet: active, row: r, col: c, value });
   // Other formula cells may depend on this one.
   if (formulas && before !== value) render(true);
+  layoutAfterEdit();
 }
 
 function pasteBlock(r: number, c: number, values: string[][]): void {
@@ -950,6 +952,28 @@ window.addEventListener("message", (ev) => {
   if (input && kept.caret != null) input.setSelectionRange(kept.caret, kept.caret);
 });
 
+/**
+ * Layout a cells diff could not do while a cell was being typed into: "render"
+ * draws rows that arrived, "measure" also sizes a column that arrived.
+ */
+let pendingLayout: "render" | "measure" | null = null;
+
+/** Once the edit closes, draw what a cells diff left for later. */
+function layoutAfterEdit(): void {
+  const pending = pendingLayout;
+  if (!pending) return;
+  pendingLayout = null;
+  // Not now: commitEdit can run inside render(), which is still drawing the old window.
+  queueMicrotask(() => {
+    if (editing) {
+      pendingLayout = pendingLayout === "measure" ? "measure" : pending;
+      return;
+    }
+    if (pending === "measure") showSheet();
+    else render(true);
+  });
+}
+
 // Undo or redo of a cell edit: the host sends only the changed cells
 // ({type:"cells", sheet, updates:[[row, col, value], ...]}), not the whole model.
 window.addEventListener("message", (ev) => {
@@ -968,12 +992,23 @@ window.addEventListener("message", (ev) => {
   if (msg.sheet !== active || applied.length === 0) return;
   if (searchEl.value) runSearch();
   if (editing) {
-    // A full render would commit the cell being typed into; refresh the others in place.
-    for (const [r, c] of applied) {
-      if (r === editing.r && c === editing.c) continue;
-      const td = cellEl(r, c);
-      if (td) td.textContent = displayValue(r, c, rawValue(r, c));
-    }
+    // A full render would commit the cell being typed into; refresh the others in place:
+    // the changed cells and every formula on screen, since formulas may depend on them.
+    const changed = new Set(applied.map(([r, c]) => `${r}:${c}`));
+    const at = editing;
+    gridEl.querySelectorAll<HTMLElement>("td[data-row]").forEach((td) => {
+      const r = Number(td.dataset.row);
+      const c = Number(td.dataset.col);
+      if (r === at.r && c === at.c) return;
+      const raw = rawValue(r, c);
+      if (!changed.has(`${r}:${c}`) && !(formulas && raw[0] === "=")) return;
+      const shown = displayValue(r, c, raw);
+      td.textContent = shown;
+      td.classList.toggle("num", looksNumeric(shown));
+    });
+    // Rows and columns that are not drawn yet are laid out when the edit closes.
+    const measure = pendingLayout === "measure" || applied.some(([, c]) => c >= colWidths.length);
+    pendingLayout = measure ? "measure" : "render";
   } else if (applied.some(([, c]) => c >= colWidths.length)) {
     showSheet(); // a new column: measure the columns again
   } else {

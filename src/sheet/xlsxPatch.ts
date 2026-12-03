@@ -407,6 +407,16 @@ interface Parts {
 const unreadable = () => new XlsxPatchError("the file is not a readable zip package");
 
 /**
+ * Rethrow a zip error the fflate fallback must not handle. A package with two
+ * entries of one name is read differently by each reader (SheetJS shows the
+ * first, fflate keeps the last), so it is not patched at all.
+ */
+function checkFallback(err: unknown): void {
+  if (!(err instanceof ZipFormatError)) throw err;
+  if (err.message === "duplicate entry name") throw new XlsxPatchError("the package has two parts with the same name");
+}
+
+/**
  * Open a package for patching. The fast path inflates only the parts that are
  * read and copies every other entry's compressed bytes; a zip it does not
  * handle (zip64, say) goes through fflate, which inflates and deflates all.
@@ -416,7 +426,7 @@ function openParts(bytes: Uint8Array): Parts {
   try {
     zip = ZipPackage.open(bytes);
   } catch (err) {
-    if (!(err instanceof ZipFormatError)) throw err;
+    checkFallback(err);
   }
   if (zip) {
     const pkg = zip;
@@ -462,7 +472,7 @@ function readSome(bytes: Uint8Array, names: string[]): Record<string, Uint8Array
     }
     return out;
   } catch (err) {
-    if (!(err instanceof ZipFormatError)) throw err;
+    checkFallback(err);
   }
   const wanted = new Set(names);
   try {

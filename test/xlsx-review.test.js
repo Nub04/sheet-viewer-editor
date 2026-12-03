@@ -68,7 +68,7 @@ test("an edit in a table's totals row falls back with a warning; clearing it and
 // ------------------------------------------------------------ formula syntax
 
 // Each of these was written by the old check and refused by Excel's normal open.
-const REFUSED_BY_EXCEL = ["{1,2", "*A1", "Total: 5", "1+*2", "B2=>2", "$", "'Sheet 1'A1", "1,2", ":B2", "B2#", "SUM(1+)", "()", "A1:3"];
+const REFUSED_BY_EXCEL = ["{1,2", "*A1", "Total: 5", "1+*2", "B2=>2", "$", "'Sheet 1'A1", "1,2", ":B2", "SUM(1+)", "()", "A1:3"];
 // Each of these Excel opens (some show #NAME?, which is Excel's own reading).
 const OPENED_BY_EXCEL = ["B2..B3", "@B2:B3", " see note", "B2++B3", "sum(b2:b3)", "SUM(B2:B5)", "{1,2;3,4}", "Tbl1[@Qty]*5", "[@[Unit Price]]*2", "Größe*2", "A1:A3 B2", "#REF!+1", "SUM(Sheet1!2:3)", "INDEX(A:A,3):B5", "IF(A1,,1)", "LET(x,1,x+1)", "50%%", "A1<>B1"];
 

@@ -244,22 +244,38 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   private editCell(doc: SheetDocument, si: number, row: number, col: number, value: string): void {
     const sheet = doc.model.sheets[si];
     if (!sheet || !sheet.editable) return;
+    const before = sheet.cells[row]?.[col] ?? "";
+    if (before === value) return;
     // Workbooks stay rectangular; CSV rows keep their own length.
     const rectangular = doc.model.fileType !== "csv" && doc.model.fileType !== "tsv";
-    const width = sheet.cells[0]?.length || 1;
-    while (sheet.cells.length <= row) sheet.cells.push(rectangular ? new Array(width).fill("") : []);
-    while (sheet.cells[row].length <= col) sheet.cells[row].push("");
-    const before = sheet.cells[row][col];
-    if (before === value) return;
+    // The step finds its sheet when it runs: after File: Revert, doc.model is a new model.
+    // Rows and columns it adds are part of the step, so undo removes them and redo adds them again.
+    let grown: { rows: number; rowLength: number } | null = null;
     doc.applyEdit({
       label: "Edit cell",
       redo: () => {
-        sheet.cells[row][col] = value;
+        const cells = doc.model.sheets[si]?.cells;
+        if (!cells) return undefined;
+        grown = { rows: cells.length, rowLength: cells[row]?.length ?? 0 };
+        const width = cells[0]?.length || 1;
+        while (cells.length <= row) cells.push(rectangular ? new Array(width).fill("") : []);
+        while (cells[row].length <= col) cells[row].push("");
+        cells[row][col] = value;
         return { sheet: si, updates: [[row, col, value]] };
       },
       undo: () => {
-        sheet.cells[row][col] = before;
-        return { sheet: si, updates: [[row, col, before]] };
+        const cells = doc.model.sheets[si]?.cells;
+        if (!cells || !cells[row] || col >= cells[row].length) return undefined;
+        cells[row][col] = before;
+        const was = grown;
+        grown = null;
+        const addedRows = !!was && cells.length > was.rows;
+        const addedCols = !!was && row < was.rows && cells[row].length > was.rowLength;
+        if (!addedRows && !addedCols) return { sheet: si, updates: [[row, col, before]] };
+        // Take back the rows and columns the edit added; the webview gets the whole model again.
+        if (addedCols) cells[row].length = was!.rowLength;
+        if (addedRows) cells.length = was!.rows;
+        return undefined;
       },
     });
   }
@@ -285,10 +301,17 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     // A .mat variable keeps its size: paste is clipped to it.
     // The undo step keeps only the overwritten block, not copies of the sheet.
     const step = workbook().pasteStep(sheet.cells, row, col, block, doc.model.fileType === "mat");
+    // The step finds its sheet when it runs: after File: Revert, doc.model is a new model.
     doc.applyEdit({
       label: "Paste",
-      redo: () => step.redo(sheet.cells),
-      undo: () => step.undo(sheet.cells),
+      redo: () => {
+        const cells = doc.model.sheets[si]?.cells;
+        if (cells) step.redo(cells);
+      },
+      undo: () => {
+        const cells = doc.model.sheets[si]?.cells;
+        if (cells) step.undo(cells);
+      },
     });
     doc.notifyModelChanged();
   }
@@ -313,17 +336,24 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     if (doc.model.sheets[si] !== sheet) return;
     const step = workbook().structuralStep(sheet.cells, op as StructuralOp, index);
     if (!step) return;
-    // Cells that moved are counted, so the next save rewrites this sheet instead of patching it.
-    const shift = step.movesCells ? 1 : 0;
+    // Formulas on every sheet that point at cells that moved are adjusted with them.
+    const refs = workbook().referenceStep(doc.model, si, step);
     doc.applyEdit({
       label: op,
       redo: () => {
-        step.redo(sheet.cells);
-        sheet.shifts = (sheet.shifts ?? 0) + shift;
+        const now = doc.model.sheets[si];
+        if (!now) return;
+        step.redo(now.cells);
+        refs.redo(doc.model);
+        // Cells that moved are logged, so the next save rewrites this sheet instead of patching it.
+        workbook().noteMove(now, step, true);
       },
       undo: () => {
-        step.undo(sheet.cells);
-        sheet.shifts = (sheet.shifts ?? 0) - shift;
+        const now = doc.model.sheets[si];
+        if (!now) return;
+        refs.undo(doc.model);
+        step.undo(now.cells);
+        workbook().noteMove(now, step, false);
       },
     });
     doc.notifyModelChanged();
