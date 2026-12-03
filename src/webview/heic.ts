@@ -53,7 +53,37 @@ function getDecoder(msg: LoadMessage): Promise<any> {
   return decoderPromise;
 }
 
-function toPage(image: any, label: string): ImagePage {
+/**
+ * The image handles of one load. They live in the decoder's wasm memory, which never
+ * shrinks, so a reload releases the previous load's handles (and with them its copy of
+ * the file). A handle that is being drawn is released when its draw ends.
+ */
+interface Batch {
+  images: any[];
+  drawing: number;
+  released: boolean;
+}
+
+let heifDecoder: any;
+let currentBatch: Batch | undefined;
+
+function freeBatch(batch: Batch): void {
+  for (const image of batch.images) {
+    try {
+      image.free();
+    } catch {
+      /* already gone */
+    }
+  }
+  batch.images = [];
+}
+
+function releaseBatch(batch: Batch): void {
+  batch.released = true;
+  if (batch.drawing === 0) freeBatch(batch);
+}
+
+function toPage(image: any, label: string, batch: Batch): ImagePage {
   const width: number = image.get_width();
   const height: number = image.get_height();
   return {
@@ -62,8 +92,15 @@ function toPage(image: any, label: string): ImagePage {
     height,
     draw: () =>
       new Promise((resolve, reject) => {
+        if (batch.released) {
+          reject(new Error("This image was closed."));
+          return;
+        }
         const pixels = new Uint8ClampedArray(width * height * 4);
+        batch.drawing++;
         image.display({ data: pixels, width, height }, (result: unknown) => {
+          batch.drawing--;
+          if (batch.released && batch.drawing === 0) freeBatch(batch);
           if (result) resolve(rgbaToCanvas(width, height, pixels));
           else reject(new Error("HEIF decoding failed."));
         });
@@ -73,15 +110,20 @@ function toPage(image: any, label: string): ImagePage {
 
 onLoad(async (msg) => {
   const lib = await getDecoder(msg);
-  const images: any[] = new lib.HeifDecoder().decode(msg.bytes);
-  if (!images || images.length === 0) {
+  // One decoder for the page: each decode() frees the context of the one before.
+  heifDecoder ??= new lib.HeifDecoder();
+  const images: any[] = heifDecoder.decode(msg.bytes) ?? [];
+  if (currentBatch) releaseBatch(currentBatch);
+  const batch: Batch = { images, drawing: 0, released: false };
+  currentBatch = batch;
+  if (images.length === 0) {
     throw new Error("No images could be decoded. The file may be damaged or use an unsupported codec.");
   }
   const primary = Math.max(0, images.findIndex((img) => img.is_primary()));
   // Primary image first, the rest in file order.
   const order = [primary, ...images.map((_, i) => i).filter((i) => i !== primary)];
   const pages = order.map((index, position) =>
-    toPage(images[index], index === primary ? "Primary image" : `Image ${position + 1}`),
+    toPage(images[index], index === primary ? "Primary image" : `Image ${position + 1}`, batch),
   );
   await showImageViewer(msg.name, pages, [
     ["Format", msg.ext.toUpperCase()],

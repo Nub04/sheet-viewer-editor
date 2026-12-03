@@ -323,6 +323,74 @@ test("HEIC: a wasm fetch that fails outright says the decoder could not be loade
   }
 });
 
+test("HEIC: a reload frees the previous image handles, waiting for a draw still in flight", async () => {
+  const dom = installDom();
+  const { FakeElement } = require("./webview-logic-dom");
+  const realContext = FakeElement.prototype.getContext;
+  FakeElement.prototype.getContext = () => ({
+    createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData() {},
+  });
+  const freed = [];
+  const draws = [];
+  let decoders = 0;
+  let load = 0;
+  globalThis.libheif = (module) => {
+    module.HeifDecoder = class {
+      constructor() {
+        decoders++;
+      }
+      decode() {
+        const tag = load++;
+        return [0, 1].map((i) => ({
+          name: `${tag}.${i}`,
+          handle: 1,
+          get_width: () => 2,
+          get_height: () => 2,
+          is_primary: () => i === 0,
+          display(_, done) {
+            assert.ok(this.handle, `${this.name} drawn after it was freed`);
+            draws.push({ name: this.name, done });
+          },
+          free() {
+            this.handle = null;
+            freed.push(this.name);
+          },
+        }));
+      }
+    };
+    module.onRuntimeInitialized();
+  };
+  const msg = { type: "load", name: "x.heic", ext: "heic", kind: "heic", bytes: new Uint8Array(4), wasm: new Uint8Array(1) };
+  try {
+    loadTs("src/webview/heic.ts");
+    const first = dom.message(msg);
+    await flushAll();
+    draws.shift().done(true); // load 0, primary image
+    await first;
+    dom.fire(dom.document.body, "keydown", { key: "ArrowRight" }); // load 0, image 2 starts drawing
+    await flushAll();
+    assert.deepEqual(draws.map((d) => d.name), ["0.1"]);
+    const second = dom.message(msg);
+    await flushAll();
+    assert.deepEqual(freed, [], "a handle that is being drawn is not freed yet");
+    draws.shift().done(true);
+    await flushAll();
+    assert.deepEqual(freed.sort(), ["0.0", "0.1"], "freed once its draw ended");
+    draws.shift().done(true); // load 1, primary image
+    await second;
+    const third = dom.message(msg);
+    await flushAll();
+    assert.deepEqual(freed.sort(), ["0.0", "0.1", "1.0", "1.1"]);
+    draws.shift().done(true);
+    await third;
+    assert.equal(decoders, 1, "one decoder for the page");
+  } finally {
+    FakeElement.prototype.getContext = realContext;
+    delete globalThis.libheif;
+  }
+});
+
 /** Boot grid.ts on the fake DOM with the elements of the grid page. */
 function bootGrid(state) {
   const ids = ["grid-wrap", "grid", "tabs", "filename", "status", "search", "matches", "matlabBtn", "fx", "fname", "addRow", "addCol", "delRow", "delCol"];
