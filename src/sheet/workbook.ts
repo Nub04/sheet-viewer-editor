@@ -94,7 +94,8 @@ export interface XlsxSource {
 export interface Model {
   fileType: FileType;
   sheets: Sheet[];
-  mat?: { file: MatFile; sheetVars: MatVariable[]; original: string[] };
+  /** `original`: each variable's grid as opened, to tell which ones a save must re-encode. */
+  mat?: { file: MatFile; sheetVars: MatVariable[]; original: string[][][] };
   delimited?: { delimiter: string; format: DelimitedFormat };
   xlsx?: XlsxSource;
   /** Set by retarget() when an opened .xlsx/.xlsm is saved as another workbook type. */
@@ -174,10 +175,11 @@ function rectangular(rows: unknown[][]): string[][] {
   let width = 1;
   for (const r of rows) width = Math.max(width, r ? r.length : 0);
   return rows.map((r) => {
-    const out: string[] = [];
+    // Sized up front: a pushed row keeps spare capacity for its whole life.
+    const out: string[] = new Array(width);
     for (let c = 0; c < width; c++) {
       const v = r ? r[c] : undefined;
-      out.push(v == null ? "" : cellText(v));
+      out[c] = v == null ? "" : cellText(v);
     }
     return out;
   });
@@ -273,6 +275,9 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
     formulas.push(rawFormulas);
     return { name, cells, editable: true, fc };
   });
+  // SheetJS holds the last shared-string table in a module variable until the next read.
+  const strings = (wb as { Strings?: unknown }).Strings;
+  if (Array.isArray(strings)) strings.length = 0;
   if (sheets.length === 0) sheets.push({ name: "Sheet1", cells: [[""]], editable: true });
   const model: Model = { fileType, sheets };
   const names = definedNames(wb);
@@ -693,9 +698,22 @@ function parseMatModel(bytes: Uint8Array): Model {
       note: "No supported variables found in this .mat file.",
     });
   }
-  // Snapshot each variable so saving re-encodes only the ones that changed.
-  const original = vars.map((v) => JSON.stringify(v.data));
+  // Saving re-encodes only the variables that changed. The grids the parse made are
+  // kept as they are: a save replaces v.data, it never changes it in place.
+  const original = vars.map((v) => v.data);
   return { fileType: "mat", sheets, mat: { file, sheetVars: vars, original } };
+}
+
+/** True when two grids have the same rows, each of the same length and text. */
+function sameRows(a: string[][], b: string[][] | undefined): boolean {
+  if (!b || a.length !== b.length) return false;
+  for (let r = 0; r < a.length; r++) {
+    const x = a[r];
+    const y = b[r];
+    if (x.length !== y.length) return false;
+    for (let c = 0; c < x.length; c++) if (x[c] !== y[c]) return false;
+  }
+  return true;
 }
 
 /** Grid text to a typed SheetJS value. Numeric-looking text is stored as a number. */
@@ -769,7 +787,7 @@ export function serializeModel(model: Model): SerializeResult {
       const v = sheetVars[i];
       if (!v || !v.editable) return;
       const data = v.className === "char" ? sheet.cells.map((r) => [r[0] ?? ""]) : sheet.cells.map((r) => r.slice());
-      if (JSON.stringify(data) !== original[i]) {
+      if (!sameRows(data, original[i])) {
         v.data = data;
         edited.add(v);
       }

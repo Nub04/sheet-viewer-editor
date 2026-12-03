@@ -393,21 +393,19 @@ class ByteWriter {
   i32(v: number): void {
     this.scratch(4, (d) => d.setInt32(0, v | 0, this.le));
   }
-  pad8(): void {
-    while (this.chunks.length % 8 !== 0) this.chunks.push(0);
-  }
   result(): Uint8Array {
     return new Uint8Array(this.chunks);
   }
 }
 
 function element(le: boolean, type: number, payload: Uint8Array): Uint8Array {
-  const w = new ByteWriter(le);
-  w.u32(type);
-  w.u32(payload.length);
-  w.push(payload);
-  w.pad8();
-  return w.result();
+  // Tag, payload, zero padding to 8 bytes. Written straight into one buffer: the payload can be megabytes.
+  const out = new Uint8Array(8 + payload.length + ((8 - (payload.length % 8)) % 8));
+  const view = new DataView(out.buffer);
+  view.setUint32(0, type, le);
+  view.setUint32(4, payload.length, le);
+  out.set(payload, 8);
+  return out;
 }
 
 /** Parse grid text as a double the way a MATLAB user would type it. */

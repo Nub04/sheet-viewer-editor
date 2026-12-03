@@ -8,6 +8,10 @@ export interface DelimitedFormat {
   trailingNewline: boolean;
 }
 
+const QUOTE = 0x22;
+const CR = 0x0d;
+const LF = 0x0a;
+
 export function parseDelimited(
   bytes: Uint8Array,
   delimiter: string,
@@ -18,60 +22,75 @@ export function parseDelimited(
   const eol = /\r\n/.test(text) ? "\r\n" : "\n";
   const trailingNewline = /\r?\n$/.test(text);
 
+  // Fields are cut from the text with slice(): building them a character at a
+  // time leaves chains of concatenated strings that cost several times the text.
   const rows: string[][] = [];
+  const delim = delimiter.charCodeAt(0);
   let row: string[] = [];
-  let field = "";
-  let inQuotes = false;
-  let atFieldStart = true;
   let i = 0;
   const n = text.length;
   while (i < n) {
-    const ch = text[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') {
-          field += '"';
-          i += 2;
+    let field: string;
+    if (text.charCodeAt(i) === QUOTE) {
+      // A quote only opens a quoted field at the start of the field. "" inside is one quote,
+      // and text after the closing quote belongs to the field too.
+      field = "";
+      let start = ++i;
+      for (;;) {
+        const q = text.indexOf('"', i);
+        if (q < 0) {
+          // Unterminated: the rest of the file is the field.
+          field += text.slice(start);
+          i = n;
+          break;
+        }
+        if (text.charCodeAt(q + 1) === QUOTE) {
+          field += text.slice(start, q + 1);
+          i = start = q + 2;
           continue;
         }
-        inQuotes = false;
-        i++;
-        continue;
+        field += text.slice(start, q);
+        i = q + 1;
+        break;
       }
-      field += ch;
-      i++;
-      continue;
+      start = i;
+      while (i < n) {
+        const ch = text.charCodeAt(i);
+        if (ch === delim || ch === CR || ch === LF) break;
+        i++;
+      }
+      if (i > start) field += text.slice(start, i);
+    } else {
+      const start = i;
+      while (i < n) {
+        const ch = text.charCodeAt(i);
+        if (ch === delim || ch === CR || ch === LF) break;
+        i++;
+      }
+      field = text.slice(start, i);
     }
-    // A quote only opens a quoted field at the start of the field.
-    if (ch === '"' && atFieldStart) {
-      inQuotes = true;
-      atFieldStart = false;
-      i++;
-      continue;
-    }
-    if (ch === delimiter) {
-      row.push(field);
-      field = "";
-      atFieldStart = true;
-      i++;
-      continue;
-    }
-    if (ch === "\r" || ch === "\n") {
-      row.push(field);
+    row.push(field);
+    if (i >= n) {
       rows.push(row);
       row = [];
-      field = "";
-      atFieldStart = true;
-      i += ch === "\r" && text[i + 1] === "\n" ? 2 : 1;
+      break;
+    }
+    const ch = text.charCodeAt(i);
+    if (ch === delim) {
+      i++;
+      // A delimiter at the very end leaves one more, empty, field.
+      if (i >= n) {
+        row.push("");
+        rows.push(row);
+        row = [];
+      }
       continue;
     }
-    field += ch;
-    atFieldStart = false;
-    i++;
-  }
-  if (field !== "" || row.length > 0 || (!trailingNewline && n > 0)) {
-    row.push(field);
     rows.push(row);
+    row = [];
+    i += ch === CR && text.charCodeAt(i + 1) === LF ? 2 : 1;
+    // A lone CR at the very end is not a trailing newline: one more, empty, row follows.
+    if (i >= n && !trailingNewline) rows.push([""]);
   }
   if (rows.length === 0) rows.push([""]);
   return { rows, bom, eol, trailingNewline };

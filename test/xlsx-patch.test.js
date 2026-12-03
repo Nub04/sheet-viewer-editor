@@ -667,3 +667,17 @@ test("a backup of a CSV model is the same bytes as a save", () => {
   const model = wb.parseModel(new TextEncoder().encode("a,b\n1,2\n"), "csv");
   assert.deepEqual(wb.backupBytes(model), wb.serializeModel(model).bytes);
 });
+
+test("shared strings stay right when workbooks are opened one after another", () => {
+  const book = (words) => {
+    const out = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(out, XLSX.utils.aoa_to_sheet([words, [1, ...words]]), "S");
+    return new Uint8Array(XLSX.write(out, { type: "array", bookType: "xlsx", bookSST: true }));
+  };
+  const a = book(["alpha", "beta"]);
+  const b = book(["gamma", "delta", "alpha"]);
+  const cellsOf = (bytes) => wb.parseModel(bytes, "xlsx").sheets[0].cells;
+  assert.deepEqual(cellsOf(a), [["alpha", "beta", ""], ["1", "alpha", "beta"]]);
+  assert.deepEqual(cellsOf(b), [["gamma", "delta", "alpha", ""], ["1", "gamma", "delta", "alpha"]]);
+  assert.deepEqual(cellsOf(a), [["alpha", "beta", ""], ["1", "alpha", "beta"]]);
+});
