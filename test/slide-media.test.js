@@ -691,7 +691,7 @@ test("the pptx webview never puts a full-size slide through <img> or Image() (re
   assert.doesNotMatch(src, /el\("img", \{ class: "pp-slide"/);
   assert.doesNotMatch(src, /new Image\(/);
   assert.match(src, /createImageBitmap\(blob\)/);
-  assert.ok((src.match(/\.close\(\)/g) || []).length >= 3, "bitmaps are closed when dropped, superseded and drawn");
+  assert.ok((src.match(/\.close\(\)/g) || []).length >= 2, "bitmaps are closed when dropped (pptx-webview.test.js checks when)");
   // The only <img> elements are thumbnails (thumb URLs) and GIF overlays (blob URLs).
   const imgs = [...src.matchAll(/el\(\s*"img",\s*\{([^}]*)\}/g)].map((m) => m[1]);
   assert.equal(imgs.length, 2);

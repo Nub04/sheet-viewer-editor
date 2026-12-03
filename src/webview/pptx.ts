@@ -128,14 +128,15 @@ let cardEls: HTMLElement[] = [];
 
 /** One slide PNG on its way to (or held as) an ImageBitmap. */
 interface Decode {
+  index: number;
   src: string;
   done: Promise<ImageBitmap | undefined>;
   bmp?: ImageBitmap;
   dropped: boolean;
 }
 
-function decode(src: string): Decode {
-  const d: Decode = { src, dropped: false, done: Promise.resolve(undefined) };
+function decode(index: number, src: string): Decode {
+  const d: Decode = { index, src, dropped: false, done: Promise.resolve(undefined) };
   d.done = fetch(src)
     .then((r) => {
       if (!r.ok) throw new Error(String(r.status));
@@ -164,38 +165,55 @@ function drop(d: Decode | undefined): void {
   d.bmp = undefined;
 }
 
-/** The decode of the slide on the canvas (or on its way there). */
+/**
+ * The decode of the slide on the canvas (or on its way there). Its bitmap is kept while the
+ * slide is shown, so stepping to a neighbour hands it over as that neighbour's preload:
+ * paging one way decodes one slide per turn.
+ */
 let current: Decode | undefined;
 /** What the canvas shows now; "" when it is empty. */
 let drawnSrc = "";
+/** A slide whose PNG couldn't be loaded: its message stays until the slide changes. */
+let failedSrc = "";
 
 /** Free the canvas's pixels (outline, error page, a new deck). */
 function clearCanvas(): void {
   drop(current);
   current = undefined;
   drawnSrc = "";
+  failedSrc = "";
   canvas.width = 0;
   canvas.height = 0;
   canvas.hidden = true;
 }
 
+/** Let the current decode go: kept as a preload if it is a neighbour of the new slide, else closed. */
+function releaseCurrent(next: number): void {
+  const prev = current;
+  current = undefined;
+  if (!prev) return;
+  const neighbour = Math.abs(prev.index - next) === 1 && S.slides[prev.index - 1]?.src === prev.src;
+  if (neighbour && !preloads.has(prev.index)) preloads.set(prev.index, prev);
+  else drop(prev);
+}
+
 function showSlide(index: number, src: string): void {
   if (current?.src === src) return;
-  drop(current);
+  // Take the preload first: syncPreloads (after this) would close it as no longer a neighbour.
   let d = preloads.get(index);
   if (d && d.src === src) preloads.delete(index);
-  else d = decode(src);
+  else d = decode(index, src);
+  releaseCurrent(index);
   current = d;
   const mine = d;
   void mine.done.then((bmp) => {
-    // A newer slide took over: drop() already closed this one.
+    // A newer slide took over: this one is a preload now, or already closed.
     if (current !== mine || S.mode !== "slides") return;
     if (!bmp) {
+      current = undefined;
+      failedSrc = src;
       drawnSrc = "";
-      canvas.hidden = true;
-      placeholder.hidden = false;
-      progress.hidden = true;
-      placeholderText.textContent = `Couldn't load slide ${index}.`;
+      showFailed(index);
       return;
     }
     if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
@@ -203,13 +221,18 @@ function showSlide(index: number, src: string): void {
       canvas.height = bmp.height;
     }
     canvas.getContext("2d")?.drawImage(bmp, 0, 0);
-    bmp.close();
-    mine.bmp = undefined;
     drawnSrc = src;
     canvas.hidden = false;
     placeholder.hidden = true;
     placeMediaLayer();
   });
+}
+
+function showFailed(index: number): void {
+  canvas.hidden = true;
+  placeholder.hidden = false;
+  progress.hidden = true;
+  placeholderText.textContent = `Couldn't load slide ${index}.`;
 }
 
 // ---- moving media ------------------------------------------------------------
@@ -362,7 +385,7 @@ function syncPreloads(): void {
     }
   }
   for (const [i, src] of want) {
-    if (!preloads.has(i)) preloads.set(i, decode(src));
+    if (!preloads.has(i)) preloads.set(i, decode(i, src));
   }
 }
 
@@ -461,8 +484,8 @@ function refresh(follow = false): void {
   side.hidden = outline;
   notesPane.hidden = outline || !S.notesOn;
   syncMedia();
-  syncPreloads();
   if (outline) {
+    syncPreloads();
     cardEls.forEach((c, k) => c.classList.toggle("active", k + 1 === S.index));
     if (follow) cardEls[S.index - 1]?.scrollIntoView({ block: "nearest" });
     return;
@@ -472,6 +495,7 @@ function refresh(follow = false): void {
   if (follow) thumbEls[S.index - 1]?.scrollIntoView({ block: "nearest" });
 
   if (S.count === 0) {
+    syncPreloads();
     clearCanvas();
     placeholder.hidden = false;
     placeholderText.textContent = EMPTY_DECK;
@@ -481,7 +505,10 @@ function refresh(follow = false): void {
   }
   progress.hidden = false;
   const slide = S.slides[S.index - 1];
-  if (slide) {
+  if (slide && slide.src === failedSrc) {
+    showFailed(S.index);
+    notesText.textContent = slide.notes || "No speaker notes for this slide.";
+  } else if (slide) {
     showSlide(S.index, slide.src);
     canvas.setAttribute("aria-label", `Slide ${S.index} of ${S.count}${slide.hidden ? " (hidden)" : ""}`);
     canvas.style.width = S.actual ? `${S.width / (window.devicePixelRatio || 1)}px` : "";
@@ -495,8 +522,7 @@ function refresh(follow = false): void {
     }
     notesText.textContent = slide.notes || "No speaker notes for this slide.";
   } else {
-    drop(current);
-    current = undefined;
+    releaseCurrent(S.index);
     canvas.hidden = true;
     placeholder.hidden = false;
     placeholderText.textContent = `Rendering slide ${S.index} of ${S.count}…`;
@@ -504,6 +530,8 @@ function refresh(follow = false): void {
     progress.value = S.arrived;
     notesText.textContent = "Notes appear when this slide is rendered.";
   }
+  // After showSlide, which has taken its own preload (if any) and handed the old slide over.
+  syncPreloads();
 }
 
 const EMPTY_DECK = "This presentation has no slides.";
