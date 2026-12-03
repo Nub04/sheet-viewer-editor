@@ -195,7 +195,7 @@
     "build": "node esbuild.js --production",
     "watch": "node esbuild.js --watch",
     "typecheck": "tsc -p .",
-    "test": "node test/run.js",
+    "test": "node esbuild.js && node --test test/",
     "package": "vsce package --no-dependencies --allow-missing-repository"
   },
   "dependencies": {
