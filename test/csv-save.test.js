@@ -54,6 +54,15 @@ const FILES = [
   ["LF file with a CRLF inside one quoted field", utf8('k,h2\n"x\r\ny",z\nq,r\n'), "csv"],
   ["classic Mac CR-only line endings", utf8("k,b\rc,d\r"), "csv"],
   ["last row is an empty quoted field, no trailing newline", utf8('k,b\n""'), "csv"],
+  ["mixed CRLF and LF line endings", utf8("k,b\r\nc,d\ne,f\n"), "csv"],
+  ["fields quoted although they need no quotes", utf8('k,"b"\n"c","d"\n'), "csv"],
+  ["text after a closing quote", utf8('k,"a"b\n'), "csv"],
+  ["quote in the middle of an unquoted field", utf8('k,a"b\n'), "csv"],
+  ["file ends inside a quoted field", utf8('k,"bc'), "csv"],
+  ["file ends inside a quoted field after a newline", utf8('k,"bc\n'), "csv"],
+  ["TSV with an unquoted field holding a quote", utf8('k\t5" pipe\tx\n'), "tsv"],
+  ["escaped quotes in a quoted field", utf8('k,"a""b",""""\n'), "csv"],
+  ["Windows-1252 with quoted fields and CRLF", new Uint8Array([...Buffer.from('k,"caf'), 0xe9, ...Buffer.from('"\r\n'), 0x93, ...Buffer.from(",x\r\n")]), "csv"],
 ];
 
 for (const [name, bytes, type] of FILES) {
@@ -113,6 +122,107 @@ test("an empty file and a lone line break stay as they are", async () => {
     await s.edit(0, 0, 0, "x");
     await s.edit(0, 0, 0, "");
     assert.equal(Buffer.from(await s.save()).toString(), text, JSON.stringify(text));
+  }
+});
+
+test("a CSV that ends inside a quote reads the same after a save", async () => {
+  const bytes = utf8('k,"bc\n');
+  const before = h.workbook.parseModel(bytes, "csv").sheets[0].cells;
+  const s = await h.open(bytes, "f.csv");
+  await s.edit(0, 0, 0, "k2");
+  const after = h.workbook.parseModel(await s.save(), "csv").sheets[0].cells;
+  assert.deepEqual(after.slice(1), before.slice(1), `${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+  assert.deepEqual(after[0].slice(1), before[0].slice(1));
+});
+
+test("a row or column added after a field that never closes its quote is not swallowed by it", async () => {
+  const s = await h.open(utf8('k,"bc\nd'), "f.csv");
+  await s.edit(0, 1, 0, "x");
+  assert.deepEqual(h.workbook.parseModel(await s.save(), "csv").sheets[0].cells, [["k", "bc\nd"], ["x"]]);
+  const t = await h.open(utf8('k,"bc\nd'), "f.csv");
+  await t.edit(0, 0, 2, "y");
+  assert.deepEqual(h.workbook.parseModel(await t.save(), "csv").sheets[0].cells, [["k", "bc\nd", "y"]]);
+});
+
+// ---- rows that were not edited keep their bytes
+
+test("an edited row keeps its own line ending and new rows take the most common one", async () => {
+  const s = await h.open(utf8('k,"b"\r\nc,d\ne,"f"\n'), "f.csv");
+  await s.edit(0, 0, 0, "K");
+  await s.edit(0, 3, 1, "new");
+  assert.equal(Buffer.from(await s.save()).toString(), 'K,"b"\r\nc,d\ne,"f"\n,new\n');
+});
+
+test("only the cell that changed is written again, the rest of its row keeps its quotes", async () => {
+  const s = await h.open(utf8('"a",k,"c"\n'), "f.csv");
+  await s.edit(0, 0, 1, "x,y");
+  assert.equal(Buffer.from(await s.save()).toString(), '"a","x,y","c"\n');
+});
+
+test("inserting and deleting rows leaves the bytes of the other rows alone", async () => {
+  const bytes = utf8('k,"b"\r\n"c",d\n"e" ,f\r\n');
+  const s = await h.open(bytes, "f.csv");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  await s.edit(0, 0, 0, "top");
+  assert.equal(Buffer.from(await s.save()).toString(), 'top,\r\nk,"b"\r\n"c",d\n"e" ,f\r\n');
+  await s.send({ type: "structural", sheet: 0, op: "delRow", index: 2 });
+  assert.equal(Buffer.from(await s.save()).toString(), 'top,\r\nk,"b"\r\n"e" ,f\r\n');
+  s.undo();
+  s.undo();
+  s.undo();
+  assert.ok(Buffer.from(await s.save()).equals(Buffer.from(bytes)));
+});
+
+test("deleting the last row of a file without a final newline keeps it without one", async () => {
+  const s = await h.open(utf8('k,"b"\r\nc,d\r\ne,f'), "f.csv");
+  await s.send({ type: "structural", sheet: 0, op: "delRow", index: 2 });
+  assert.equal(Buffer.from(await s.save()).toString(), 'k,"b"\r\nc,d');
+});
+
+test("an empty row moved after a lone CR is not merged into a CRLF", async () => {
+  // Rows a (CR), x (LF), "" (LF). Deleting x puts the empty row right after the CR.
+  const s = await h.open(utf8("a\rx\n\n"), "f.csv");
+  await s.send({ type: "structural", sheet: 0, op: "delRow", index: 1 });
+  assert.deepEqual(h.workbook.parseModel(await s.save(), "csv").sheets[0].cells, [["a"], [""]]);
+});
+
+test("Save As .tsv from a .csv writes tabs, not the CSV's own row text", async () => {
+  const s = await h.open(utf8('k,"b"\nc,d\n'), "f.csv");
+  assert.equal(Buffer.from(await s.saveAs("out.tsv")).toString(), "k\tb\nc\td\n");
+});
+
+// Random files and random edits: a save must read back as the grid it was made from.
+test("random files save unchanged, and after random edits read back as the grid", () => {
+  let seed = 12345;
+  const rand = (n) => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    return seed % n;
+  };
+  const alphabet = ["a", "b", '"', '"', ",", "\r", "\n", "\r\n", "\t", "é"];
+  const str = (len) => Array.from({ length: len }, () => alphabet[rand(alphabet.length)]).join("");
+  const norm = (cells) => cells.map((r) => (r.length === 0 ? [""] : r));
+  for (let iter = 0; iter < 6000; iter++) {
+    const type = rand(4) === 0 ? "tsv" : "csv";
+    const bytes = utf8(str(rand(24)));
+    const model = h.workbook.parseModel(bytes, type);
+    assert.deepEqual([...h.workbook.serializeModel(model).bytes], [...bytes], JSON.stringify(Buffer.from(bytes).toString()));
+    const cells = model.sheets[0].cells;
+    for (let k = rand(4); k > 0; k--) {
+      const op = rand(7);
+      if (op === 0) cells.splice(rand(cells.length + 1), 0, [str(rand(4))]);
+      else if (op === 6) cells.splice(rand(cells.length), 0, ...cells.splice(rand(cells.length), 1));
+      else if (op === 1 && cells.length > 1) cells.splice(rand(cells.length), 1);
+      else if (op === 2) cells[rand(cells.length)].push(str(rand(3)));
+      else if (op === 3) cells.push(Array.from({ length: rand(3) }, () => str(rand(3))));
+      else {
+        const row = cells[rand(cells.length)];
+        row[rand(row.length + 1)] = str(rand(4));
+        for (let c = 0; c < row.length; c++) row[c] ??= "";
+      }
+    }
+    const want = norm(cells.map((r) => r.slice()));
+    const out = h.workbook.serializeModel(model).bytes;
+    assert.deepEqual(h.workbook.parseModel(out, type).sheets[0].cells, want, `${JSON.stringify(Buffer.from(bytes).toString())} -> ${JSON.stringify(Buffer.from(out).toString())}`);
   }
 });
 

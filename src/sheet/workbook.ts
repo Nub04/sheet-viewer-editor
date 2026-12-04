@@ -3,7 +3,7 @@
 // and loaded the first time a spreadsheet opens, so previews never load
 // SheetJS.
 import * as XLSX from "xlsx";
-import { parseDelimited, serializeDelimited, encodeText, representable, DelimitedFormat, TextEncodingName } from "./csv";
+import { parseDelimited, serializeDelimited, encodeText, representable, DelimitedFormat, DelimitedSource, TextEncodingName } from "./csv";
 import { MatFile, MatVariable, parseMat, writeMat } from "./mat";
 import { SheetMove, movedFormula } from "./formulaText";
 import {
@@ -96,7 +96,8 @@ export interface Model {
   sheets: Sheet[];
   /** `original`: each variable's grid as opened, to tell which ones a save must re-encode. */
   mat?: { file: MatFile; sheetVars: MatVariable[]; original: string[][][] };
-  delimited?: { delimiter: string; format: DelimitedFormat };
+  /** `source`: the text the file was read from, so a save writes unedited rows exactly as they were. */
+  delimited?: { delimiter: string; format: DelimitedFormat; source?: DelimitedSource };
   xlsx?: XlsxSource;
   /** Set by retarget() when an opened .xlsx/.xlsm is saved as another workbook type. */
   convertedFrom?: FileType;
@@ -251,6 +252,7 @@ function parseDelimitedModel(bytes: Uint8Array, fileType: "csv" | "tsv", utf8Bac
     delimited: {
       delimiter,
       format: { bom: parsed.bom, eol: parsed.eol, trailingNewline: parsed.trailingNewline, encoding: parsed.encoding },
+      source: parsed.source,
     },
     sheets: [{ name: fileType.toUpperCase(), cells: parsed.rows, editable: true }],
   };
@@ -846,7 +848,7 @@ function serializeDelimitedModel(model: Model, encodingOverride?: TextEncodingNa
   const delimiter = model.fileType === "tsv" ? "\t" : ",";
   const format: DelimitedFormat = model.delimited?.format ?? { bom: false, eol: "\n", trailingNewline: true, encoding: "utf-8" };
   const cells = model.sheets[0]?.cells ?? [[""]];
-  const text = serializeDelimited(cells, delimiter, format);
+  const text = serializeDelimited(cells, delimiter, format, model.delimited?.source);
   const encoding = encodingOverride ?? format.encoding;
   const bytes = encodeText(text, encoding, format.bom);
   if (bytes) return { bytes };

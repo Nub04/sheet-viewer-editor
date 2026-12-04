@@ -121,6 +121,27 @@ const CR = 0x0d;
 const LF = 0x0a;
 
 /**
+ * Where each row of a delimited file sits in its text, so a save writes the
+ * rows that were not edited exactly as they were: their quotes, line endings
+ * and all. Offsets into the text the parse already made, not copies of it.
+ */
+export interface DelimitedSource {
+  text: string;
+  delimiter: string;
+  /**
+   * The row arrays the parse made, in file order. Edits change a row array
+   * in place, and row inserts and deletes move whole arrays, so an array
+   * still names the source row it came from.
+   */
+  rows: string[][];
+  /**
+   * bounds[2k] is where row k starts, bounds[2k+1] where its fields end and
+   * its line ending starts; bounds[2 * rows.length] is the text's length.
+   */
+  bounds: Uint32Array;
+}
+
+/**
  * Read a delimited file. `utf8Backup` reads the bytes as UTF-8 (a hot-exit
  * backup, written in UTF-8 whatever the file's own encoding is).
  */
@@ -128,7 +149,7 @@ export function parseDelimited(
   bytes: Uint8Array,
   delimiter: string,
   utf8Backup = false,
-): DelimitedFormat & { rows: string[][] } {
+): DelimitedFormat & { rows: string[][]; source: DelimitedSource } {
   let text: string;
   let bom: boolean;
   let encoding: TextEncodingName;
@@ -153,6 +174,18 @@ export function parseDelimited(
   let row: string[] = [];
   let i = 0;
   const n = text.length;
+  let bounds = new Uint32Array(1024);
+  let nb = 0;
+  const mark = (start: number, end: number) => {
+    if (nb + 3 > bounds.length) {
+      const grown = new Uint32Array(bounds.length * 2);
+      grown.set(bounds);
+      bounds = grown;
+    }
+    bounds[nb++] = start;
+    bounds[nb++] = end;
+  };
+  let rowStart = 0;
   while (i < n) {
     let field: string;
     if (text.charCodeAt(i) === QUOTE) {
@@ -196,6 +229,7 @@ export function parseDelimited(
     row.push(field);
     if (i >= n) {
       rows.push(row);
+      mark(rowStart, n);
       row = [];
       break;
     }
@@ -206,27 +240,37 @@ export function parseDelimited(
       if (i >= n) {
         row.push("");
         rows.push(row);
+        mark(rowStart, n);
         row = [];
       }
       continue;
     }
     rows.push(row);
+    mark(rowStart, i);
     row = [];
     const loneCr = ch === CR && text.charCodeAt(i + 1) !== LF;
     if (loneCr) cr++;
     else if (ch === CR) crlf++;
     else lf++;
     i += ch === CR && !loneCr ? 2 : 1;
+    rowStart = i;
     if (i >= n) {
       // A lone CR at the very end is not a trailing newline: one more, empty, row follows.
-      if (loneCr) rows.push([""]);
-      else trailingNewline = true;
+      if (loneCr) {
+        rows.push([""]);
+        mark(n, n);
+      } else trailingNewline = true;
     }
   }
-  if (rows.length === 0) rows.push([""]);
+  if (rows.length === 0) {
+    rows.push([""]);
+    mark(0, 0);
+  }
+  bounds[nb++] = n;
   // The most common line ending, for rows that have none of their own. A tie keeps CRLF, then LF.
   const eol = crlf === 0 && lf === 0 && cr === 0 ? "\n" : crlf >= lf && crlf >= cr ? "\r\n" : lf >= cr ? "\n" : "\r";
-  return { rows, bom, eol, trailingNewline, encoding };
+  const source: DelimitedSource = { text, delimiter, rows: rows.slice(), bounds: bounds.slice(0, nb) };
+  return { rows, bom, eol, trailingNewline, encoding, source };
 }
 
 function quoteField(value: string, delimiter: string): string {
@@ -235,8 +279,20 @@ function quoteField(value: string, delimiter: string): string {
     : value;
 }
 
-/** The file's text, without its BOM. encodeText() turns it into bytes. */
-export function serializeDelimited(rows: string[][], delimiter: string, format: DelimitedFormat): string {
+/**
+ * The file's text, without its BOM. encodeText() turns it into bytes. With the
+ * `source` the rows were read from, a row whose cells all read as they did is
+ * written as its original text, and an edited row keeps the original text of
+ * its unchanged fields and its own line ending. Rows from nowhere get the
+ * most common line ending.
+ */
+export function serializeDelimited(
+  rows: string[][],
+  delimiter: string,
+  format: DelimitedFormat,
+  source?: DelimitedSource,
+): string {
+  if (source && source.delimiter === delimiter && rows.length > 0) return serializeFromSource(rows, format, source);
   const body = rows.map((r) => r.map((v) => quoteField(v ?? "", delimiter)).join(delimiter)).join(format.eol);
   if (format.trailingNewline) return body + format.eol;
   // A last row holding one empty field, after a line break and with nothing after it, would read
@@ -246,4 +302,184 @@ export function serializeDelimited(rows: string[][], delimiter: string, format: 
 
 function isEmptyRow(row: string[] | undefined): boolean {
   return !row || row.length === 0 || (row.length === 1 && !row[0]);
+}
+
+// Where readField() found the field: its value is text[valueStart, valueEnd)
+// when `plain`, and otherwise has to be built by fieldValue().
+let valueStart = 0;
+let valueEnd = 0;
+let plain = true;
+let unclosed = false;
+
+/**
+ * Find the field that starts at `i` in a row whose fields end at `end`, the
+ * way parseDelimited() reads it. Returns where the field ends: at a
+ * delimiter, or at `end`. Within a row no line break is outside quotes.
+ */
+function readField(text: string, i: number, end: number, delim: number): number {
+  unclosed = false;
+  if (text.charCodeAt(i) !== QUOTE) {
+    let k = i;
+    while (k < end && text.charCodeAt(k) !== delim) k++;
+    valueStart = i;
+    valueEnd = k;
+    plain = true;
+    return k;
+  }
+  plain = true;
+  let q = i + 1;
+  for (;;) {
+    q = text.indexOf('"', q);
+    if (q < 0 || q >= end) {
+      // Not closed: the field runs to the end of the file.
+      unclosed = true;
+      valueStart = i + 1;
+      valueEnd = end;
+      return end;
+    }
+    if (text.charCodeAt(q + 1) === QUOTE) {
+      plain = false;
+      q += 2;
+      continue;
+    }
+    break;
+  }
+  valueStart = i + 1;
+  valueEnd = q;
+  let k = q + 1;
+  while (k < end && text.charCodeAt(k) !== delim) k++;
+  if (k > q + 1) plain = false;
+  return k;
+}
+
+/** The value of a quoted field at `i` that readField() found not plain. */
+function fieldValue(text: string, i: number, fieldEnd: number): string {
+  let value = "";
+  let start = i + 1;
+  for (;;) {
+    const q = text.indexOf('"', start);
+    if (q < 0 || q >= fieldEnd) return value + text.slice(start, fieldEnd);
+    if (text.charCodeAt(q + 1) === QUOTE) {
+      value += text.slice(start, q + 1);
+      start = q + 2;
+      continue;
+    }
+    return value + text.slice(start, q) + text.slice(q + 1, fieldEnd);
+  }
+}
+
+/** True when the field readField() just found at `i` reads as `value`. */
+function fieldIs(text: string, i: number, fieldEnd: number, value: string): boolean {
+  // slice() and === compare faster than startsWith() at an offset.
+  if (plain) return valueEnd - valueStart === value.length && text.slice(valueStart, valueEnd) === value;
+  return fieldValue(text, i, fieldEnd) === value;
+}
+
+/**
+ * Source row `o` written for `row`: its original text when every field reads
+ * the same, or else each unchanged field's original text and each other
+ * field quoted afresh. `last`: nothing comes after this row in the file, the
+ * one place where a field that never closes its quote can be kept.
+ */
+function sourceLine(source: DelimitedSource, o: number, row: string[], last: boolean): string | null {
+  const { text, bounds } = source;
+  const delimiter = source.delimiter;
+  const delim = delimiter.charCodeAt(0);
+  const start = bounds[2 * o];
+  const end = bounds[2 * o + 1];
+  const width = row.length || 1;
+  // First pass: is the row unchanged?
+  let i = start;
+  let c = 0;
+  let same = true;
+  for (;;) {
+    const fieldEnd = readField(text, i, end, delim);
+    if (c >= width || !fieldIs(text, i, fieldEnd, row[c] ?? "") || (unclosed && !last)) {
+      same = false;
+      break;
+    }
+    c++;
+    if (fieldEnd >= end) break;
+    i = fieldEnd + 1;
+  }
+  if (same && c === width) return null;
+  // Second pass: keep what reads the same, quote the rest.
+  const out: string[] = [];
+  i = start;
+  c = 0;
+  for (;;) {
+    if (c >= width) break;
+    const fieldEnd = readField(text, i, end, delim);
+    const value = row[c] ?? "";
+    const keep = fieldIs(text, i, fieldEnd, value) && (!unclosed || (last && c === width - 1));
+    out.push(keep ? text.slice(i, fieldEnd) : quoteField(value, delimiter));
+    c++;
+    if (fieldEnd >= end) break;
+    i = fieldEnd + 1;
+  }
+  for (; c < width; c++) out.push(quoteField(row[c] ?? "", delimiter));
+  return out.join(delimiter);
+}
+
+function serializeFromSource(rows: string[][], format: DelimitedFormat, source: DelimitedSource): string {
+  const { text, bounds } = source;
+  const delimiter = source.delimiter;
+  const srcRows = source.rows;
+  const nSrc = srcRows.length;
+  // The file's own final line ending (or none), for whichever row ends up last.
+  const finalEol = text.slice(bounds[2 * nSrc - 1], bounds[2 * nSrc]);
+  const parts: string[] = [];
+  // Unchanged source rows that follow each other are written as one slice of the text.
+  let runStart = -1;
+  let runEnd = -1;
+  let index: Map<string[], number> | undefined;
+  let next = 0;
+  let afterLoneCr = false;
+  const n = rows.length;
+  for (let r = 0; r < n; r++) {
+    const row = rows[r];
+    const last = r === n - 1;
+    // Which source row this is. Rows are mostly where they were, so the next one is tried first.
+    let o = -1;
+    if (next < nSrc && srcRows[next] === row) o = next++;
+    else {
+      index ??= new Map(srcRows.map((x, k) => [x, k]));
+      const k = index.get(row);
+      if (k !== undefined) {
+        o = k;
+        next = k + 1;
+      }
+    }
+    let eol: string;
+    if (last) eol = finalEol;
+    else if (o >= 0 && bounds[2 * o + 2] > bounds[2 * o + 1]) eol = text.slice(bounds[2 * o + 1], bounds[2 * o + 2]);
+    else eol = format.eol;
+    let line = o >= 0 ? sourceLine(source, o, row, last) : row.map((v) => quoteField(v ?? "", delimiter)).join(delimiter);
+    const empty = line === null ? bounds[2 * o] === bounds[2 * o + 1] : line === "";
+    // An empty line reads as no row at the very end of the file (unless a lone CR comes
+    // before it, or it is the only row), and an LF right after a lone CR joins it into a
+    // CRLF. "" is an empty row either way.
+    if (empty && ((eol === "" && r > 0 && !afterLoneCr) || (afterLoneCr && eol.charCodeAt(0) === LF))) line = '""';
+    afterLoneCr = eol === "\r";
+    if (line === null) {
+      // Unchanged: the original text, up to the end of its line ending when that is the one it gets.
+      const from = bounds[2 * o];
+      const ownEol = bounds[2 * o + 2] - bounds[2 * o + 1] === eol.length && text.startsWith(eol, bounds[2 * o + 1]);
+      const to = ownEol ? bounds[2 * o + 2] : bounds[2 * o + 1];
+      if (from !== runEnd || runStart < 0) {
+        if (runStart >= 0) parts.push(text.slice(runStart, runEnd));
+        runStart = from;
+      }
+      runEnd = to;
+      if (ownEol) continue;
+      parts.push(text.slice(runStart, runEnd), eol);
+      runStart = -1;
+      continue;
+    }
+    if (runStart >= 0) parts.push(text.slice(runStart, runEnd));
+    runStart = -1;
+    parts.push(line, eol);
+  }
+  if (runStart >= 0) parts.push(text.slice(runStart, runEnd));
+  return parts.join("");
 }
