@@ -879,3 +879,12 @@ test("Save As .ods keeps the fractions of a second an elapsed-seconds format sho
   const ws = sheetOf(out);
   assert.ok(Math.abs(ws.A1.v - value) < 1e-9);
 });
+
+test("a date format with conditions shows each value by the section its condition picks", async () => {
+  const z = "[<1]h:mm;m/d/yyyy";
+  const src = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(src, XLSX.utils.aoa_to_sheet([[{ t: "n", v: 0.25, z }, { t: "n", v: 45000, z }]]), "S");
+  const s = await h.open(new Uint8Array(XLSX.write(src, { type: "array", bookType: "xlsx" })), "a.xlsx");
+  assert.deepEqual(s.doc.model.sheets[0].cells[0], ["06:00", "2023-03-15"]);
+  assert.equal(Buffer.from(await s.saveAs("a.csv")).toString(), "06:00,2023-03-15\n");
+});

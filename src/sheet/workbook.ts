@@ -304,6 +304,27 @@ class DateTexts {
   }
 }
 
+const CONDITION = /\[(<=|>=|<>|<|>|=)\s*(-?\d*\.?\d+)\]/;
+
+/**
+ * The section of a number format with conditions that Excel shows `value`
+ * with: the first whose condition holds, or the first without one after
+ * them. Undefined for a format without conditions, or when no section fits.
+ */
+function conditionalSection(format: string, value: number): string | undefined {
+  if (!CONDITION.test(format)) return undefined;
+  const sections = format.match(/(?:"[^"]*"|\\.|[^;"\\])+/g) ?? [];
+  for (const section of sections) {
+    const m = CONDITION.exec(section);
+    if (!m) return section;
+    const n = Number(m[2]);
+    const holds =
+      m[1] === "<" ? value < n : m[1] === ">" ? value > n : m[1] === "=" ? value === n : m[1] === "<=" ? value <= n : m[1] === ">=" ? value >= n : value !== n;
+    if (holds) return section;
+  }
+  return undefined;
+}
+
 /** A cell's grid text. Dates read as text in the same form in every time zone (see dateText). */
 function cellText(cell: XLSX.CellObject, dates: DateTexts): string {
   const v = cell.v;
@@ -312,7 +333,12 @@ function cellText(cell: XLSX.CellObject, dates: DateTexts): string {
       return typeof v === "string" ? v : String(v ?? "");
     case "n": {
       const kind = dateKind(cell.z as string | undefined);
-      return kind ? dates.text(v as number, cell.z as string, kind) : String(v);
+      if (!kind) return String(v);
+      // A format with conditions ("[<1]h:mm;m/d/yyyy") shows the value by the section its condition picks.
+      const section = conditionalSection(cell.z as string, v as number);
+      if (section === undefined) return dates.text(v as number, cell.z as string, kind);
+      const own = dateKind(section);
+      return own ? dates.text(v as number, section, own) : String(v);
     }
     case "b":
       return v ? "TRUE" : "FALSE";
@@ -1707,7 +1733,7 @@ function rewriteWorkbook(
         if (typeof v !== "string") rows[r][c] = { t: "s", v: packaged ? escapeEncodedUnderscores(text) : text };
       },
       (r, c, value, format) => {
-        if (format !== "") rows[r][c] = { t: "n", v: value, z: model.fileType === "ods" ? odsDateFormat(format) : format };
+        if (format !== "") rows[r][c] = { t: "n", v: value, z: model.fileType === "ods" ? odsDateFormat(format, value) : format };
         // An .ods cell holds an error only as a formula's result: the error stays its text, and the save says so.
         else if (model.fileType === "ods") textErrors.push(`${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`);
         else rows[r][c] = { t: "e", v: value };
@@ -1718,7 +1744,7 @@ function rewriteWorkbook(
     // A formula's number result keeps the date format its cell had.
     eachKeptFormula(sheet, (r, c, format) => {
       const cell = ws["!data"]![r]?.[c];
-      if (cell?.t === "n") cell.z = model.fileType === "ods" ? odsDateFormat(format) : format;
+      if (cell?.t === "n") cell.z = model.fileType === "ods" ? odsDateFormat(format, cell.v as number) : format;
     });
     XLSX.utils.book_append_sheet(wb, ws, name);
   });
@@ -1742,8 +1768,14 @@ function rewriteWorkbook(
  * quoted; a format that then shows another kind of value, or
  * that the writer still cannot read (such as an era year), becomes a plain
  * date, time or date and time of the same kind, so the cell stays a date.
+ * With `value`, a format with conditions is first cut to the section that shows it.
  */
-function odsDateFormat(format: string): string {
+function odsDateFormat(format: string, value?: number): string {
+  // The writer reads one section: a format with conditions gives the section that shows this value, when that is a date.
+  if (value !== undefined) {
+    const section = conditionalSection(format, value);
+    if (section !== undefined && dateKind(section)) format = section;
+  }
   let out = odsFormats.get(format);
   if (out !== undefined) return out;
   const kind = dateKind(format);
