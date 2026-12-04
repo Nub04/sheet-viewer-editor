@@ -244,6 +244,17 @@ function withDuplicateName(entries) {
   return new Uint8Array(bytes);
 }
 
+// The rebuild keys entries by name on a plain object, so of two entries with the
+// same name only the last was written back and the first was lost without a word.
+test("docx save through the rebuild fallback refuses two entries with the same name rather than merge them", async () => {
+  const good = withDuplicateName(docxEntries());
+  assert.equal(verifyZip(good).filter((n) => n === "docProps/dup.xml").length, 2);
+  await assert.rejects(edit.applyEdits(withJunkBeforeEnd(good), { 0: "Edited" }), /same name.*not saved/s);
+  // The fast path copies both entries as they are.
+  const out = await edit.applyEdits(good, { 0: "Edited" });
+  assert.equal(verifyZip(out).filter((n) => n === "docProps/dup.xml").length, 2);
+});
+
 // ------------------------------------------------------------ .xlsx patches (ZipPackage.write)
 
 test("xlsx patch save produces an archive whose every entry checks out, in node and in Python", async () => {
