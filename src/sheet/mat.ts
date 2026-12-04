@@ -536,6 +536,16 @@ function elementBytes(le: boolean, v: MatVariable): Uint8Array {
   return inflateSync(v.raw.subarray(8, 8 + view.getUint32(4, le)));
 }
 
+/**
+ * The width of a variable's grid: its widest row. A cell typed past the last column widens only its own
+ * row; the other rows' missing cells are empty, so they are written as 0, like added rows and columns.
+ */
+function gridWidth(cells: string[][]): number {
+  let width = 0;
+  for (const row of cells) if (row.length > width) width = row.length;
+  return width;
+}
+
 /** Write grid text as element `i` of `view`, in miTYPE `mi` of class `className`. */
 function encodeValue(view: DataView, i: number, mi: number, size: number, text: string, className: string, le: boolean): void {
   const p = i * size;
@@ -574,7 +584,7 @@ function encodeValue(view: DataView, i: number, mi: number, size: number, text: 
 function numericData(le: boolean, v: MatVariable, edit: MatEdit, fmt: { mi: number; size: number }): Uint8Array {
   const { cells, original } = edit;
   const rows = cells.length;
-  const cols = rows > 0 ? cells[0].length : 0;
+  const cols = gridWidth(cells);
   const data = new Uint8Array(rows * cols * fmt.size);
   const view = new DataView(data.buffer);
   const rows0 = original.length;
@@ -653,7 +663,7 @@ function writeMatrix(le: boolean, v: MatVariable, edit: MatEdit): Uint8Array {
   } else {
     const fmt = WRITE_FORMAT[v.className] ?? WRITE_FORMAT.double;
     rows = edit.cells.length;
-    cols = rows > 0 ? edit.cells[0].length : 0;
+    cols = gridWidth(edit.cells);
     cls = fmt.cls;
     dataType = fmt.mi;
     data = numericData(le, v, edit, fmt);

@@ -701,3 +701,12 @@ test(".mat: a char array stored as miUTF8 stays single bytes while its text is A
   out = await s.save();
   assert.deepEqual(charRows(readMat(out)[0]), ["ab", "é€"]);
 });
+
+test(".mat: a number typed past the last column of a lower row widens the variable instead of being dropped", async () => {
+  const bytes = file(matrix("A", "double", [[1, 2], [3, 4]]));
+  const s = await h.open(bytes, "a.mat");
+  await s.edit(0, 1, 2, "9");
+  const v = readMat(await s.save())[0];
+  assert.deepEqual(v.dims, [2, 3]);
+  assert.deepEqual(v.values, [1, 3, 2, 4, 0, 9], "the 9 is kept and the new cell above it is 0");
+});
