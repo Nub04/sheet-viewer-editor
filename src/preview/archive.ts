@@ -85,6 +85,19 @@ abstract class BaseArchive implements Archive {
   }
 }
 
+/**
+ * The entry `name` from what unzipSync returned. fflate stores the entries on a
+ * plain object, so only its own properties are entries, except that an entry
+ * named "__proto__" was stored as the object's prototype.
+ */
+function unzipped(files: Record<string, Uint8Array>, name: string): Uint8Array | undefined {
+  if (name === "__proto__") {
+    const proto: unknown = Object.getPrototypeOf(files);
+    return proto instanceof Uint8Array ? proto : undefined;
+  }
+  return Object.prototype.hasOwnProperty.call(files, name) ? files[name] : undefined;
+}
+
 class ZipArchive extends BaseArchive {
   format = "zip";
   constructor(private bytes: Uint8Array) {
@@ -107,7 +120,7 @@ class ZipArchive extends BaseArchive {
   async read(path: string): Promise<Uint8Array> {
     // A name can repeat. Only its first copy is inflated, the one entry() describes.
     let found = false;
-    const data = unzipSync(this.bytes, { filter: (f) => !found && f.name === path && (found = true) })[path];
+    const data = unzipped(unzipSync(this.bytes, { filter: (f) => !found && f.name === path && (found = true) }), path);
     if (!data) throw new Error(`${path} is not in the archive.`);
     return data;
   }
@@ -134,7 +147,7 @@ class ZipArchive extends BaseArchive {
       const pending = new Set(batch);
       const files = unzipSync(this.bytes, { filter: (f) => pending.delete(f.name) });
       for (const name of batch) {
-        const data = files[name];
+        const data = unzipped(files, name);
         delete files[name];
         if (data && (await each(name, data)) === false) return;
       }
