@@ -579,3 +579,25 @@ test("a save that reads back the same does not ask", async () => {
   }
 });
 
+// ---- a first field that starts with U+FEFF
+
+test("a first field that starts with U+FEFF is quoted when its row is written afresh, so it does not read as a BOM", async () => {
+  // UTF-8: an edit of the row, and Save As .tsv.
+  const s = await h.open(utf8('"﻿a",b\n'), "f.csv");
+  assert.deepEqual(s.doc.model.sheets[0].cells, [["﻿a", "b"]]);
+  const tsv = await s.saveAs("out.tsv");
+  const back = h.workbook.parseModel(tsv, "tsv");
+  assert.equal(back.delimited.format.bom, false);
+  assert.deepEqual(back.sheets[0].cells, [["﻿a", "b"]]);
+  await s.edit(0, 0, 1, "c");
+  await s.edit(0, 0, 0, "﻿z");
+  const csv = h.workbook.parseModel(await s.save(), "csv");
+  assert.equal(csv.delimited.format.bom, false);
+  assert.deepEqual(csv.sheets[0].cells, [["﻿z", "c"]]);
+  // Windows-1252: the bytes EF BB BF at the start of a quoted first field.
+  const w = await h.open(new Uint8Array(latin('"\xef\xbb\xbfx",\xe9\xe8\n')), "w.csv");
+  assert.equal(w.doc.model.delimited.format.encoding, "windows-1252");
+  const wt = h.workbook.parseModel(await w.saveAs("w.tsv"), "tsv");
+  assert.equal(wt.delimited.format.bom, false);
+  assert.deepEqual(wt.sheets[0].cells, w.doc.model.sheets[0].cells);
+});

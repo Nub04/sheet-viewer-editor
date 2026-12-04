@@ -479,6 +479,30 @@ export function serializeDelimited(
   format: DelimitedFormat,
   source?: DelimitedSource,
 ): string {
+  return quoteLeadingBom(serializeRows(rows, delimiter, format, source), delimiter, format);
+}
+
+/**
+ * `text` with its first field quoted when, unquoted, it would start the file
+ * with the bytes of a UTF-8 byte order mark (U+FEFF, or "ï»¿" in Windows-1252)
+ * and so be read as one and dropped. A file read without a BOM never started
+ * that way unquoted, so no unedited bytes change.
+ */
+function quoteLeadingBom(text: string, delimiter: string, format: DelimitedFormat): string {
+  if (format.bom || text.charCodeAt(0) === QUOTE) return text;
+  const lead = text.startsWith("\ufeff") || (format.encoding === "windows-1252" && text.startsWith("\u00ef\u00bb\u00bf"));
+  if (!lead) return text;
+  const delim = delimiter.charCodeAt(0);
+  let end = 0;
+  while (end < text.length) {
+    const ch = text.charCodeAt(end);
+    if (ch === delim || ch === CR || ch === LF) break;
+    end++;
+  }
+  return '"' + text.slice(0, end).replace(/"/g, '""') + '"' + text.slice(end);
+}
+
+function serializeRows(rows: string[][], delimiter: string, format: DelimitedFormat, source?: DelimitedSource): string {
   if (source && source.delimiter === delimiter && rows.length > 0) return serializeFromSource(rows, format, source);
   const body = rows.map((r) => r.map((v) => quoteField(v ?? "", delimiter)).join(delimiter)).join(format.eol);
   if (format.trailingNewline) {
