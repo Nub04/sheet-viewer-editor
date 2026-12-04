@@ -1239,7 +1239,8 @@ function applyFormulas(
         // Excel's own spelling of the formula (with _xlfn. prefixes) is written to xlsx/xlsm only.
         cell.f = isPackage ? storedFormula(raw.slice(1)) : raw.slice(1);
       }
-      ws[XLSX.utils.encode_cell({ r, c })] = cell;
+      // Dense: rows of cells, not one property per "A1" key.
+      (ws["!data"]![r] ??= [])[c] = cell;
     }
   }
 }
@@ -1606,11 +1607,11 @@ function rewriteWorkbook(model: Model, invalid: string[], truncated: string[], b
         else rows[r][c] = { t: "e", v: value };
       },
     );
-    const ws = XLSX.utils.aoa_to_sheet(rows);
+    const ws = XLSX.utils.aoa_to_sheet(rows, { dense: true });
     applyFormulas(ws, sheet, si, engine, model.fileType, invalid, textNotFormulas(sheet));
     // A formula's number result keeps the date format its cell had.
     eachKeptFormula(sheet, (r, c, format) => {
-      const cell = ws[XLSX.utils.encode_cell({ r, c })];
+      const cell = ws["!data"]![r]?.[c];
       if (cell?.t === "n") cell.z = model.fileType === "ods" ? odsDateFormat(format) : format;
     });
     XLSX.utils.book_append_sheet(wb, ws, name);
