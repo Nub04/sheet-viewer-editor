@@ -1752,7 +1752,7 @@ function odsDateFormat(format: string): string {
   // quoted, since it drops them otherwise.
   out = first
     .replace(/\[(?![hms]+\])[^\]]*\]/gi, "")
-    .replace(/"[^"]*"|\\(.)|am\/pm|a\/p|\[[hms]+\]|s+\.0+|[ymdhs]+|[/:]|([^"])/gi, (t, escaped?: string, other?: string) =>
+    .replace(/"[^"]*"|\\(.)|am\/pm|a\/p|\[[hms]+\](?:\.0+)?|s+\.0+|[ymdhs]+|[/:]|([^"])/gi, (t, escaped?: string, other?: string) =>
       t[0] === '"' ? t : escaped !== undefined || other !== undefined ? (t.endsWith('"') ? "" : `"${escaped ?? other}"`) : t.toLowerCase(),
     )
     // One quoted run, not adjacent ones: the writer reads "" inside quotes as a quote mark.
@@ -1767,10 +1767,6 @@ function odsDateFormat(format: string): string {
 }
 const odsFormats = new Map<string, string>();
 
-/**
- * Convert a model for "Save As" to another format. A .csv or .tsv holds one
- * sheet: `sheet` (the one on screen) of a workbook or .mat file.
- */
 /** True for text that spreadsheet programs run as a formula when they read it from a CSV: "=x", "+A1", "-A1", "@SUM(..)", not a number. */
 function runsAsFormula(text: string): boolean {
   const first = text.charCodeAt(0);
@@ -1779,6 +1775,10 @@ function runsAsFormula(text: string): boolean {
   return first === 61 || first === 64 || !/^[+-](\d+\.?\d*|\.\d+)([eE][+-]?\d+)?%?$/.test(text);
 }
 
+/**
+ * Convert a model for "Save As" to another format. A .csv or .tsv holds one
+ * sheet: `sheet` (the one on screen) of a workbook or .mat file.
+ */
 export function retarget(model: Model, target: string, sheet = 0): Model {
   if (target === model.fileType || !FILE_TYPES.has(target)) return model;
   if (target === "mat") {

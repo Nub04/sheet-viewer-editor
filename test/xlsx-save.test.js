@@ -867,3 +867,15 @@ test("a true/false cell shows and saves to .csv as TRUE/FALSE, as a formula's tr
   const back = sheetOf(await s.save());
   assert.deepEqual([back.A2.t, back.A2.v, back.B2.t, back.B2.v], ["b", true, "b", false]);
 });
+
+test("Save As .ods keeps the fractions of a second an elapsed-seconds format shows", async () => {
+  const value = 0.5 + 1.5 / 86400;
+  const src = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(src, XLSX.utils.aoa_to_sheet([[{ t: "n", v: value, z: "[ss].0" }, { t: "n", v: value, z: "[h]:mm:ss.00" }]]), "S");
+  const s = await h.open(new Uint8Array(XLSX.write(src, { type: "array", bookType: "xlsx" })), "a.xlsx");
+  const grid = s.doc.model.sheets[0].cells[0];
+  const out = await s.saveAs("b.ods");
+  assert.deepEqual(h.workbook.parseModel(out, "ods").sheets[0].cells[0], grid);
+  const ws = sheetOf(out);
+  assert.ok(Math.abs(ws.A1.v - value) < 1e-9);
+});
