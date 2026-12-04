@@ -166,8 +166,13 @@ code --install-extension sheet-viewer-editor-0.5.2.vsix
   names, and macros stay in the file. `.xls`, `.xlsb`, and `.ods` files, Save As
   to another type, and a few edits the patcher cannot do safely (for example a row
   inserted in the middle of a sheet) rebuild the workbook from its values, which
-  drops formatting; the extension asks before such a save. Numeric-looking text is
-  stored as a number on save; everything else stays text.
+  drops formatting; the extension asks before such a save and says what is lost.
+  A rebuild keeps each cell you did not edit as it was: text such as `007` stays
+  text, and dates stay dates with their date format. A cell you type
+  numeric-looking text into is stored as a number. Dates show as `2023-03-15`,
+  `2023-03-15 18:00` or `18:00`, by their format, on the same day in every time
+  zone. Save As `.csv` or `.tsv` writes the sheet on screen, and asks first when
+  the workbook has others.
 - **CSV / TSV:** every field is kept as the exact text in the file, so leading
   zeros, long IDs, `1.50`, and dates are never converted. A file saved without
   edits is byte-for-byte the same, including its BOM, line endings, and quoting.
