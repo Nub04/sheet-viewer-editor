@@ -616,3 +616,28 @@ for (const target of ["out.xls", "out.xlsb"]) {
     assert.match(asked[0].message, /not the byte/);
   });
 }
+
+test("Save As .tsv that joins stray bytes when it quotes a field afresh asks first", async () => {
+  // Read as Windows-1252 (one UTF-8 pair, C3 A9, and three other bytes): a quoted field with text after its
+  // closing quote, "Ç"ƒÑ. Written afresh for TSV it loses its quotes, C7 83 turns into a UTF-8 character,
+  // and the file would read as UTF-8 with stray bytes.
+  const bytes = new Uint8Array(latin('"\xc7"\x83\xd1,\xc3\xa9\n'));
+  const s = await h.open(bytes, "f.csv");
+  assert.equal(s.doc.model.delimited.format.encoding, "windows-1252");
+  const out = require("path").join(h.tmp, `${Math.random().toString(36).slice(2)}-out.tsv`);
+  h.fake.warnings.length = 0;
+  h.fake.answers.push(undefined);
+  await assert.rejects(s.provider.saveCustomDocumentAs(s.doc, s.doc.uri.constructor.file(out)), /cancel/i);
+  assert.equal(require("fs").existsSync(out), false, "nothing written on No");
+  const asked = h.fake.warnings.filter((w) => w.modal);
+  assert.equal(asked.length, 1);
+  assert.match(asked[0].message, /opened again/);
+});
+
+test("a row that starts with U+FEFF and becomes the first row is quoted, so it does not read as a BOM", async () => {
+  const s = await h.open(utf8("a,b\n﻿x,y\n"), "f.csv");
+  await s.send({ type: "structural", sheet: 0, op: "delRow", index: 0 });
+  const back = h.workbook.parseModel(await s.save(), "csv");
+  assert.equal(back.delimited.format.bom, false);
+  assert.deepEqual(back.sheets[0].cells, [["﻿x", "y"]]);
+});
