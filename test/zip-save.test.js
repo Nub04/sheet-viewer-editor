@@ -21,7 +21,7 @@ const fx = require("./xlsx-fixtures.js");
 const edit = require("../dist/docxedit.js");
 const wb = require("../dist/workbook.js");
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sve-holes-zip-"));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sve-zip-save-"));
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 // ------------------------------------------------------------ independent checks
