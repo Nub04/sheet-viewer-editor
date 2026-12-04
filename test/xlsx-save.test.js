@@ -9,6 +9,7 @@ const fs = require("fs");
 const path = require("path");
 const { execFileSync } = require("child_process");
 const XLSX = require("xlsx");
+const { unzipSync } = require("fflate");
 const fx = require("./xlsx-fixtures.js");
 const h = require("./helpers/sheet-provider.js");
 
@@ -77,6 +78,50 @@ const sheetOf = (bytes, i = 0) => {
   const wb = XLSX.read(bytes, { type: "array", cellNF: true });
   return wb.Sheets[wb.SheetNames[i]];
 };
+
+const part = (bytes, name) => unzipSync(bytes, { filter: (f) => f.name === name })[name];
+
+// ------------------------------------------------------------ the patch path (no rows or columns moved)
+
+test("xlsx one edit: sharedStrings.xml is untouched and every other cell reads the same, rich text included", async () => {
+  const bytes = book();
+  const s = await h.open(bytes, "a.xlsx");
+  await s.edit(0, 3, 0, "5"); // A4
+  const out = await s.save();
+  assert.ok(Buffer.from(part(out, "xl/sharedStrings.xml")).equals(Buffer.from(part(bytes, "xl/sharedStrings.xml"))));
+  const a = sheetOf(bytes);
+  const b = sheetOf(out);
+  for (const ref of ["A1", "B1", "C1", "A2", "B2", "C2", "D2", "E2", "A3", "B3", "C3", "D3", "C4", "D4", "C6", "A5", "A6"]) {
+    assert.equal(b[ref].t, a[ref].t, ref);
+    assert.equal(b[ref].v, a[ref].v, ref);
+  }
+  assert.equal(b.B1.r === undefined ? "plain" : "rich", a.B1.r === undefined ? "plain" : "rich");
+  assert.equal(b.B5.f, a.B5.f, "shared formula dependent kept");
+  assert.equal(b.A4.v, 5);
+});
+
+test("xlsx: a second workbook opened in the same process does not disturb the first one's save", async () => {
+  const first = await h.open(book(), "a.xlsx");
+  const second = await h.open(fx.buildWorkbook(), "b.xlsx");
+  await second.edit(0, 1, 0, "7");
+  await second.save();
+  await first.edit(0, 0, 0, "Renamed");
+  const b = sheetOf(await first.save());
+  assert.equal(b.A1.v, "Renamed");
+  assert.equal(b.B1.v, "Bold and plain");
+  assert.equal(b.A2.v, "007");
+  assert.equal(b.C6.v, "Bold and plain");
+});
+
+test("xlsx: the never-edited cells of a reopened (hot-exit backup) workbook save unchanged", async () => {
+  const s = await h.open(book(), "a.xlsx");
+  await s.edit(0, 3, 0, "5");
+  const restored = h.workbook.parseModel(h.workbook.backupBytes(s.doc.model), "xlsx");
+  const out = h.workbook.serializeModel(restored).bytes;
+  assert.ok(Buffer.from(part(out, "xl/sharedStrings.xml")).equals(Buffer.from(part(book(), "xl/sharedStrings.xml"))));
+  assert.equal(sheetOf(out).A4.v, 5);
+  assert.equal(sheetOf(out).B1.v, "Bold and plain");
+});
 
 // ------------------------------------------------------------ dates and the time zone
 
