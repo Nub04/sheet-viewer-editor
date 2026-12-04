@@ -198,9 +198,12 @@ const BACKUP_MAGIC = new TextEncoder().encode("SEBKUP01");
 const BACKUP_HEADER_BYTES = BACKUP_MAGIC.length + 4;
 
 /**
- * Prefix of a hot-exit backup of a CSV/TSV that is not UTF-8. The backup holds
- * the text in UTF-8, which can hold any edit, and names the file's encoding
- * on the first line, so a restored file is still saved in that encoding.
+ * Prefix of a hot-exit backup of a CSV/TSV that is not UTF-8, or that holds
+ * an unpaired surrogate. The backup holds the text in UTF-8, which can hold
+ * any edit, and names the file's encoding on the first line, so a restored
+ * file is still saved in that encoding. Text with an unpaired surrogate,
+ * which UTF-8 cannot hold, is kept as UTF-16LE code units instead, and the
+ * first line says so after a space.
  */
 const CSV_BACKUP_MAGIC = new TextEncoder().encode("\0SVE-CSV-BACKUP\0");
 
@@ -210,11 +213,11 @@ export function parseModel(bytes: Uint8Array, fileType: FileType): Model {
   }
   if ((fileType === "csv" || fileType === "tsv") && startsWith(bytes, CSV_BACKUP_MAGIC)) {
     const eol = bytes.indexOf(0x0a, CSV_BACKUP_MAGIC.length);
-    const name = new TextDecoder().decode(bytes.subarray(CSV_BACKUP_MAGIC.length, eol));
-    if (eol < 0 || !["windows-1252", "utf-16le", "utf-16be"].includes(name)) {
+    const [name, body = "utf-8", ...rest] = new TextDecoder().decode(bytes.subarray(CSV_BACKUP_MAGIC.length, eol)).split(" ");
+    if (eol < 0 || !["utf-8", "windows-1252", "utf-16le", "utf-16be"].includes(name) || (body !== "utf-8" && body !== "utf-16le") || rest.length > 0) {
       throw new Error("This Sheet Editor backup is damaged and cannot be restored.");
     }
-    const model = parseDelimitedModel(bytes.subarray(eol + 1), fileType, true);
+    const model = parseDelimitedModel(bytes.subarray(eol + 1), fileType, body);
     model.delimited!.format.encoding = name as TextEncodingName;
     return model;
   }
@@ -244,9 +247,9 @@ function readLayout(bytes: Uint8Array, fileType: FileType): { layout?: SheetLayo
   }
 }
 
-function parseDelimitedModel(bytes: Uint8Array, fileType: "csv" | "tsv", utf8Backup: boolean): Model {
+function parseDelimitedModel(bytes: Uint8Array, fileType: "csv" | "tsv", backup?: "utf-8" | "utf-16le"): Model {
   const delimiter = fileType === "tsv" ? "\t" : ",";
-  const parsed = parseDelimited(bytes, delimiter, utf8Backup);
+  const parsed = parseDelimited(bytes, delimiter, backup);
   return {
     fileType,
     delimited: {
@@ -260,7 +263,7 @@ function parseDelimitedModel(bytes: Uint8Array, fileType: "csv" | "tsv", utf8Bac
 
 function parse(bytes: Uint8Array, fileType: FileType): Model {
   if (fileType === "mat") return parseMatModel(bytes);
-  if (fileType === "csv" || fileType === "tsv") return parseDelimitedModel(bytes, fileType, false);
+  if (fileType === "csv" || fileType === "tsv") return parseDelimitedModel(bytes, fileType);
 
   // xlfn keeps the _xlfn. prefix on formulas, so they can be written back as Excel stores them.
   // Dense sheets (rows of cell arrays) read faster and use less memory than one key per cell.
@@ -371,14 +374,17 @@ function openedPackage(
  * patched. Other formats back up as a normal save.
  */
 export function backupBytes(model: Model): Uint8Array {
-  const encoding = model.delimited?.format.encoding;
-  if ((model.fileType === "csv" || model.fileType === "tsv") && encoding && encoding !== "utf-8") {
-    const result = serializeModel(model, "utf-8");
-    const head = new TextEncoder().encode(`${encoding}\n`);
-    const out = new Uint8Array(CSV_BACKUP_MAGIC.length + head.length + result.bytes.length);
+  if (model.fileType === "csv" || model.fileType === "tsv") {
+    const { text, format } = delimitedText(model);
+    // Never refused: an unpaired surrogate the save would refuse is kept, so the edit is not lost.
+    const utf8 = encodeText(text, "utf-8", format.bom);
+    if (utf8 && format.encoding === "utf-8") return utf8;
+    const body = utf8 ?? new Uint8Array(Buffer.from(format.bom ? "\ufeff" + text : text, "utf16le"));
+    const head = new TextEncoder().encode(utf8 ? `${format.encoding}\n` : `${format.encoding} utf-16le\n`);
+    const out = new Uint8Array(CSV_BACKUP_MAGIC.length + head.length + body.length);
     out.set(CSV_BACKUP_MAGIC, 0);
     out.set(head, CSV_BACKUP_MAGIC.length);
-    out.set(result.bytes, CSV_BACKUP_MAGIC.length + head.length);
+    out.set(body, CSV_BACKUP_MAGIC.length + head.length);
     return out;
   }
   const source = model.xlsx;
@@ -844,12 +850,16 @@ const ENCODING_NAMES: Record<TextEncodingName, string> = {
  * that encoding cannot store, the bytes are UTF-8 and `encodingWarning` says
  * so; text no encoding can write (an unpaired surrogate) is refused.
  */
-function serializeDelimitedModel(model: Model, encodingOverride?: TextEncodingName): SerializeResult {
+function delimitedText(model: Model): { text: string; format: DelimitedFormat; cells: string[][] } {
   const delimiter = model.fileType === "tsv" ? "\t" : ",";
   const format: DelimitedFormat = model.delimited?.format ?? { bom: false, eol: "\n", trailingNewline: true, encoding: "utf-8" };
   const cells = model.sheets[0]?.cells ?? [[""]];
-  const text = serializeDelimited(cells, delimiter, format, model.delimited?.source);
-  const encoding = encodingOverride ?? format.encoding;
+  return { text: serializeDelimited(cells, delimiter, format, model.delimited?.source), format, cells };
+}
+
+function serializeDelimitedModel(model: Model): SerializeResult {
+  const { text, format, cells } = delimitedText(model);
+  const encoding = format.encoding;
   const bytes = encodeText(text, encoding, format.bom);
   if (bytes) return { bytes };
   const utf8 = encodeText(text, "utf-8", format.bom);
@@ -870,8 +880,7 @@ function serializeDelimitedModel(model: Model, encodingOverride?: TextEncodingNa
   };
 }
 
-/** `encodingOverride` writes a CSV/TSV in that encoding instead of its own (for hot-exit backups). */
-export function serializeModel(model: Model, encodingOverride?: TextEncodingName): SerializeResult {
+export function serializeModel(model: Model): SerializeResult {
   if (model.fileType === "mat" && model.mat) {
     const { file, sheetVars, original } = model.mat;
     const edited = new Set<MatVariable>();
@@ -886,7 +895,7 @@ export function serializeModel(model: Model, encodingOverride?: TextEncodingName
     });
     return { bytes: writeMat(file, edited) };
   }
-  if (model.fileType === "csv" || model.fileType === "tsv") return serializeDelimitedModel(model, encodingOverride);
+  if (model.fileType === "csv" || model.fileType === "tsv") return serializeDelimitedModel(model);
 
   // Same format as opened: patch the original package so only edited cells change.
   // `invalid` collects the cells whose formulas Excel cannot read; they are saved as text.

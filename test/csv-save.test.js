@@ -361,3 +361,22 @@ test("a hot-exit backup keeps the encoding the file was read in", async () => {
   restored.sheets[0].cells[0][1] = "é";
   assert.deepEqual([...h.workbook.serializeModel(restored).bytes], [...bytes]);
 });
+
+for (const [name, bytes] of [
+  ["UTF-8", utf8("k,b\n")],
+  ["Windows-1252", new Uint8Array([0x6b, 0x2c, 0xe9, 0x0a])],
+]) {
+  test(`a hot-exit backup of a ${name} file keeps a value with an unpaired surrogate`, async () => {
+    const s = await h.open(bytes, "f.csv");
+    await s.edit(0, 0, 0, "x\uD800y");
+    const destination = s.doc.uri.constructor.file(s.file + ".backup");
+    const backup = await s.provider.backupCustomDocument(s.doc, { destination });
+    // Restoring gives back the same cells and encoding, and the value is still refused on save.
+    const restored = await s.provider.openCustomDocument(s.doc.uri, { backupId: backup.id });
+    assert.deepEqual(restored.model.sheets[0].cells, s.doc.model.sheets[0].cells);
+    assert.equal(restored.model.delimited.format.encoding, s.doc.model.delimited.format.encoding);
+    await assert.rejects(s.provider.saveCustomDocument(restored), /A1/);
+    assert.deepEqual([...require("fs").readFileSync(s.file)], [...bytes]);
+    await backup.delete();
+  });
+}

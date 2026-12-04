@@ -142,19 +142,24 @@ export interface DelimitedSource {
 }
 
 /**
- * Read a delimited file. `utf8Backup` reads the bytes as UTF-8 (a hot-exit
- * backup, written in UTF-8 whatever the file's own encoding is).
+ * Read a delimited file. `backup` reads the bytes of a hot-exit backup, which
+ * holds the text in UTF-8, or in UTF-16LE code units when it has an unpaired
+ * surrogate, whatever the file's own encoding is.
  */
 export function parseDelimited(
   bytes: Uint8Array,
   delimiter: string,
-  utf8Backup = false,
+  backup?: "utf-8" | "utf-16le",
 ): DelimitedFormat & { rows: string[][]; source: DelimitedSource } {
   let text: string;
   let bom: boolean;
   let encoding: TextEncodingName;
-  if (utf8Backup) {
-    text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
+  if (backup) {
+    // Node's UTF-16LE decoder keeps unpaired surrogates; TextDecoder would make them U+FFFD.
+    text =
+      backup === "utf-16le"
+        ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf16le")
+        : new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
     bom = text.charCodeAt(0) === 0xfeff;
     if (bom) text = text.slice(1);
     encoding = "utf-8";
