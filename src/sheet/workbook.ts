@@ -3,7 +3,7 @@
 // and loaded the first time a spreadsheet opens, so previews never load
 // SheetJS.
 import * as XLSX from "xlsx";
-import { parseDelimited, serializeDelimited, encodeText, representable, DelimitedFormat, DelimitedSource, TextEncodingName } from "./csv";
+import { parseDelimited, serializeDelimited, encodeText, representable, countStrayBytes, DelimitedFormat, DelimitedSource, TextEncodingName } from "./csv";
 import { MatFile, MatVariable, parseMat, writeMat } from "./mat";
 import { SheetMove, movedFormula } from "./formulaText";
 import {
@@ -203,7 +203,8 @@ const BACKUP_HEADER_BYTES = BACKUP_MAGIC.length + 4;
  * any edit, and names the file's encoding on the first line, so a restored
  * file is still saved in that encoding. Text with an unpaired surrogate,
  * which UTF-8 cannot hold, is kept as UTF-16LE code units instead, and the
- * first line says so after a space.
+ * first line says so after a space: "utf-16le". "stray-bytes" there marks a
+ * UTF-8 file with bytes that are not UTF-8 (see DelimitedFormat).
  */
 const CSV_BACKUP_MAGIC = new TextEncoder().encode("\0SVE-CSV-BACKUP\0");
 
@@ -213,12 +214,14 @@ export function parseModel(bytes: Uint8Array, fileType: FileType): Model {
   }
   if ((fileType === "csv" || fileType === "tsv") && startsWith(bytes, CSV_BACKUP_MAGIC)) {
     const eol = bytes.indexOf(0x0a, CSV_BACKUP_MAGIC.length);
-    const [name, body = "utf-8", ...rest] = new TextDecoder().decode(bytes.subarray(CSV_BACKUP_MAGIC.length, eol)).split(" ");
-    if (eol < 0 || !["utf-8", "windows-1252", "utf-16le", "utf-16be"].includes(name) || (body !== "utf-8" && body !== "utf-16le") || rest.length > 0) {
+    const [name, ...flags] = new TextDecoder().decode(bytes.subarray(CSV_BACKUP_MAGIC.length, eol)).split(" ");
+    const known = ["utf-16le", "stray-bytes"];
+    if (eol < 0 || !["utf-8", "windows-1252", "utf-16le", "utf-16be"].includes(name) || flags.some((f) => !known.includes(f))) {
       throw new Error("This Sheet Editor backup is damaged and cannot be restored.");
     }
-    const model = parseDelimitedModel(bytes.subarray(eol + 1), fileType, body);
+    const model = parseDelimitedModel(bytes.subarray(eol + 1), fileType, flags.includes("utf-16le") ? "utf-16le" : "utf-8");
     model.delimited!.format.encoding = name as TextEncodingName;
+    if (flags.includes("stray-bytes")) model.delimited!.format.strayBytes = true;
     return model;
   }
   return withPrototypeGuard(() => parse(bytes, fileType));
@@ -254,7 +257,13 @@ function parseDelimitedModel(bytes: Uint8Array, fileType: "csv" | "tsv", backup?
     fileType,
     delimited: {
       delimiter,
-      format: { bom: parsed.bom, eol: parsed.eol, trailingNewline: parsed.trailingNewline, encoding: parsed.encoding },
+      format: {
+        bom: parsed.bom,
+        eol: parsed.eol,
+        trailingNewline: parsed.trailingNewline,
+        encoding: parsed.encoding,
+        ...(parsed.strayBytes && { strayBytes: true }),
+      },
       source: parsed.source,
     },
     sheets: [{ name: fileType.toUpperCase(), cells: parsed.rows, editable: true }],
@@ -380,7 +389,8 @@ export function backupBytes(model: Model): Uint8Array {
     const utf8 = encodeText(text, "utf-8", format.bom);
     if (utf8 && format.encoding === "utf-8") return utf8;
     const body = utf8 ?? new Uint8Array(Buffer.from(format.bom ? "\ufeff" + text : text, "utf16le"));
-    const head = new TextEncoder().encode(utf8 ? `${format.encoding}\n` : `${format.encoding} utf-16le\n`);
+    const flags = (utf8 ? "" : " utf-16le") + (format.strayBytes ? " stray-bytes" : "");
+    const head = new TextEncoder().encode(`${format.encoding}${flags}\n`);
     const out = new Uint8Array(CSV_BACKUP_MAGIC.length + head.length + body.length);
     out.set(CSV_BACKUP_MAGIC, 0);
     out.set(head, CSV_BACKUP_MAGIC.length);
@@ -824,11 +834,11 @@ function applyFormulas(
 }
 
 /** Where a delimited file's cells hold text `encoding` cannot store, as A1 references. */
-function unrepresentableCells(cells: string[][], encoding: TextEncodingName): string[] {
+function unrepresentableCells(cells: string[][], encoding: TextEncodingName, strayBytes = false): string[] {
   const refs: string[] = [];
   cells.forEach((row, r) =>
     row.forEach((v, c) => {
-      if (v && !representable(v, encoding)) refs.push(XLSX.utils.encode_cell({ r, c }));
+      if (v && !representable(v, encoding, strayBytes)) refs.push(XLSX.utils.encode_cell({ r, c }));
     }),
   );
   return refs;
@@ -845,11 +855,12 @@ const ENCODING_NAMES: Record<TextEncodingName, string> = {
   "utf-16be": "UTF-16BE",
 };
 
-/**
- * A CSV/TSV in the encoding it was read in. When edited cells hold characters
- * that encoding cannot store, the bytes are UTF-8 and `encodingWarning` says
- * so; text no encoding can write (an unpaired surrogate) is refused.
- */
+/** Bytes a CSV/TSV read as UTF-8 had that are not UTF-8 (see DelimitedFormat.strayBytes); 0 for other files. */
+export function strayByteCount(model: Model): number {
+  const delimited = model.delimited;
+  return delimited?.format.strayBytes && delimited.source ? countStrayBytes(delimited.source.text) : 0;
+}
+
 function delimitedText(model: Model): { text: string; format: DelimitedFormat; cells: string[][] } {
   const delimiter = model.fileType === "tsv" ? "\t" : ",";
   const format: DelimitedFormat = model.delimited?.format ?? { bom: false, eol: "\n", trailingNewline: true, encoding: "utf-8" };
@@ -857,14 +868,19 @@ function delimitedText(model: Model): { text: string; format: DelimitedFormat; c
   return { text: serializeDelimited(cells, delimiter, format, model.delimited?.source), format, cells };
 }
 
+/**
+ * A CSV/TSV in the encoding it was read in. When edited cells hold characters
+ * that encoding cannot store, the bytes are UTF-8 and `encodingWarning` says
+ * so; text no encoding can write (an unpaired surrogate) is refused.
+ */
 function serializeDelimitedModel(model: Model): SerializeResult {
   const { text, format, cells } = delimitedText(model);
   const encoding = format.encoding;
-  const bytes = encodeText(text, encoding, format.bom);
+  const bytes = encodeText(text, encoding, format.bom, format.strayBytes);
   if (bytes) return { bytes };
   const utf8 = encodeText(text, "utf-8", format.bom);
   if (!utf8) {
-    const refs = unrepresentableCells(cells, "utf-8");
+    const refs = unrepresentableCells(cells, "utf-8", format.strayBytes);
     throw new Error(
       `Sheet Editor cannot save cell(s) ${cellList(refs)}: they hold a broken character (an unpaired UTF-16 surrogate) ` +
         "that no text encoding can store. Retype those cells, then save again.",
@@ -876,7 +892,8 @@ function serializeDelimitedModel(model: Model): SerializeResult {
     encoding: "utf-8",
     encodingWarning:
       `This file was read as ${ENCODING_NAMES[encoding]}, which cannot store the characters in cell(s) ${cellList(refs)}. ` +
-      `Saving will write the whole file as UTF-8 instead; programs that expect ${ENCODING_NAMES[encoding]} may then show its accented letters wrongly.`,
+      `Saving will write the whole file as UTF-8 instead, every character as the grid shows it, so check that its accented letters look right there; ` +
+      `programs that expect ${ENCODING_NAMES[encoding]} may then show them wrongly.`,
   };
 }
 

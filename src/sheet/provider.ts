@@ -179,6 +179,14 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   async openCustomDocument(uri: vscode.Uri, ctx: vscode.CustomDocumentOpenContext): Promise<SheetDocument> {
     const doc = await SheetDocument.create(uri, ctx.backupId);
     doc.onDidChangeCustomDocument((e) => this._onDidChangeCustomDocument.fire(e));
+    const stray = workbook().strayByteCount(doc.model);
+    if (stray > 0) {
+      // Not awaited: the editor should open while the message is up.
+      void vscode.window.showWarningMessage(
+        `"${path.basename(uri.path)}" is UTF-8 except for ${stray === 1 ? "1 byte that is" : `${stray} bytes that are`} not valid UTF-8. ` +
+          "The grid shows each as \ufffd, and saving writes them back unchanged.",
+      );
+    }
     return doc;
   }
 

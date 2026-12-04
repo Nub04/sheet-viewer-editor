@@ -380,3 +380,92 @@ for (const [name, bytes] of [
     await backup.delete();
   });
 }
+
+// ---- UTF-8 files with a few bytes that are not UTF-8
+
+// "name,city\nJosé,Köln\nx,<96>\n": UTF-8, except for one stray Windows-1252 en dash.
+const strayFile = () => new Uint8Array(Buffer.concat([Buffer.from("name,city\nJosé,Köln\nx,"), Buffer.from([0x96]), Buffer.from("\n")]));
+
+test("a UTF-8 file with a stray byte reads as UTF-8, and says so on open", async () => {
+  h.fake.warnings.length = 0;
+  const s = await h.open(strayFile(), "f.csv");
+  assert.deepEqual(s.doc.model.sheets[0].cells, [["name", "city"], ["José", "Köln"], ["x", "\uDC96"]]);
+  assert.equal(s.doc.model.delimited.format.encoding, "utf-8");
+  const notes = h.fake.warnings.filter((w) => !w.modal);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].message, /UTF-8/);
+  assert.match(notes[0].message, /1 byte/);
+  await s.edit(0, 0, 0, "x");
+  await s.edit(0, 0, 0, "name");
+  assert.ok(Buffer.from(await s.save()).equals(Buffer.from(strayFile())));
+});
+
+test("an edit to a UTF-8 file with a stray byte is written in UTF-8 and leaves the rest as it was", async () => {
+  for (const value of ["日本", "é"]) {
+    h.fake.warnings.length = 0;
+    const s = await h.open(strayFile(), "f.csv");
+    await s.edit(0, 2, 0, value);
+    const out = Buffer.from(await s.save());
+    assert.equal(h.fake.warnings.filter((w) => w.modal).length, 0, "no question");
+    const want = Buffer.concat([Buffer.from(`name,city\nJosé,Köln\n${value},`), Buffer.from([0x96]), Buffer.from("\n")]);
+    assert.ok(out.equals(want), `${value}: ${out.toString("hex")}`);
+  }
+});
+
+test("a file that is mostly Windows-1252 still reads as Windows-1252", () => {
+  // café, naïve, and one pair (C3 A9) that happens to be valid UTF-8.
+  const bytes = new Uint8Array(Buffer.from("caf\xe9,na\xefve,\xc3\xa9\n", "latin1"));
+  const model = h.workbook.parseModel(bytes, "csv");
+  assert.equal(model.delimited.format.encoding, "windows-1252");
+  assert.deepEqual(model.sheets[0].cells, [["café", "naïve", "Ã©"]]);
+});
+
+test("random bytes save back unchanged, whichever way they are read", () => {
+  let seed = 4242;
+  const rand = (n) => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    return seed % n;
+  };
+  const pieces = ["a", ",", "\n", "\r", '"', ...["é", "日", "\u{1F600}"].map((c) => [...Buffer.from(c)])];
+  for (let iter = 0; iter < 4000; iter++) {
+    const bytes = [];
+    for (let k = rand(20); k > 0; k--) {
+      const p = rand(pieces.length + 3);
+      if (p >= pieces.length) bytes.push(0x80 + rand(0x80));
+      else if (typeof pieces[p] === "string") bytes.push(pieces[p].charCodeAt(0));
+      else bytes.push(...pieces[p].slice(0, rand(3) === 0 ? rand(pieces[p].length) : pieces[p].length));
+    }
+    const input = new Uint8Array(bytes);
+    const model = h.workbook.parseModel(input, "csv");
+    const show = Buffer.from(input).toString("hex");
+    assert.equal(Buffer.from(h.workbook.serializeModel(model).bytes).toString("hex"), show);
+    // A backup restores to the same cells, and saves the same bytes.
+    const restored = h.workbook.parseModel(h.workbook.backupBytes(model), "csv");
+    assert.deepEqual(restored.sheets[0].cells, model.sheets[0].cells, show);
+    assert.equal(Buffer.from(h.workbook.serializeModel(restored).bytes).toString("hex"), show);
+  }
+});
+
+test("a hot-exit backup of a UTF-8 file with a stray byte restores it as one, after edits", async () => {
+  const s = await h.open(strayFile(), "f.csv");
+  await s.edit(0, 0, 0, "名前");
+  const restored = h.workbook.parseModel(h.workbook.backupBytes(s.doc.model), "csv");
+  assert.deepEqual(restored.sheets[0].cells, s.doc.model.sheets[0].cells);
+  const want = Buffer.concat([Buffer.from("名前,city\nJosé,Köln\nx,"), Buffer.from([0x96]), Buffer.from("\n")]);
+  assert.ok(Buffer.from(h.workbook.serializeModel(restored).bytes).equals(want));
+});
+
+test("an unpaired low surrogate typed into a clean UTF-8 file is still refused", async () => {
+  const s = await h.open(utf8("k,b\n"), "f.csv");
+  await s.edit(0, 0, 0, "x\uDC96");
+  await assert.rejects(s.provider.saveCustomDocument(s.doc), /A1/);
+});
+
+test("the question before a Windows-1252 file turns into UTF-8 says the text is written as the grid shows it", async () => {
+  const s = await h.open(new Uint8Array([0x6b, 0x2c, 0xe9, 0x0a]), "f.csv");
+  await s.edit(0, 0, 1, "日本");
+  h.fake.warnings.length = 0;
+  h.fake.answers.push(undefined);
+  await assert.rejects(s.provider.saveCustomDocument(s.doc), /cancel/i);
+  assert.match(h.fake.warnings[0].message, /as the grid shows/);
+});

@@ -5,7 +5,8 @@
 /**
  * How a delimited file's bytes are read and written back. A file that is not
  * valid UTF-8 (or UTF-16 after its BOM) is read as Windows-1252, which maps
- * every byte to a character and back, so its bytes survive a save.
+ * every byte to a character and back, so its bytes survive a save; unless it
+ * is mostly UTF-8, see `strayBytes`.
  */
 export type TextEncodingName = "utf-8" | "windows-1252" | "utf-16le" | "utf-16be";
 
@@ -14,6 +15,12 @@ export interface DelimitedFormat {
   eol: string;
   trailingNewline: boolean;
   encoding: TextEncodingName;
+  /**
+   * A UTF-8 file with some bytes that are not UTF-8. Each such byte b is read
+   * as the unpaired surrogate U+DC00 + b and written back as b, so the rest
+   * is not misread as Windows-1252, and a save keeps the byte.
+   */
+  strayBytes?: boolean;
 }
 
 /** Windows-1252 bytes 0x80-0x9F as the WHATWG decoder reads them; the five unused bytes map to U+0081 etc. */
@@ -37,8 +44,68 @@ function decodeCp1252(bytes: Uint8Array): string {
   return new TextDecoder("utf-16le").decode(units);
 }
 
-/** The text and how it was encoded. Strict: bytes that do not decode fall back to Windows-1252, never to U+FFFD. */
-export function decodeText(bytes: Uint8Array): { text: string; bom: boolean; encoding: TextEncodingName } {
+/** Length of the valid UTF-8 sequence at `i` (a byte 0x80 or above), or 0 when none starts there. */
+function utf8Length(bytes: Uint8Array, i: number): number {
+  const b = bytes[i];
+  // Past the end, bytes[k] is undefined and fails every test below.
+  const b1 = bytes[i + 1];
+  if (b < 0xc2 || b > 0xf4 || (b1 & 0xc0) !== 0x80) return 0;
+  if (b < 0xe0) return 2;
+  if ((bytes[i + 2] & 0xc0) !== 0x80) return 0;
+  // E0 needs A0-BF next (no overlong forms), ED 80-9F (no surrogates).
+  if (b < 0xf0) return (b === 0xe0 && b1 < 0xa0) || (b === 0xed && b1 > 0x9f) ? 0 : 3;
+  // F0 needs 90-BF next (no overlong forms), F4 80-8F (nothing past U+10FFFF).
+  if ((bytes[i + 3] & 0xc0) !== 0x80 || (b === 0xf0 && b1 < 0x90) || (b === 0xf4 && b1 > 0x8f)) return 0;
+  return 4;
+}
+
+/**
+ * Bytes that failed to decode as UTF-8, read as UTF-8 with each byte that
+ * does not fit read as U+DC00 + byte; or null when they look more like
+ * another encoding: fewer valid multi-byte characters than stray bytes.
+ */
+function decodeStrayUtf8(bytes: Uint8Array): string | null {
+  let good = 0;
+  let stray = 0;
+  for (let i = 0; i < bytes.length; ) {
+    if (bytes[i] < 0x80) {
+      i++;
+      continue;
+    }
+    const len = utf8Length(bytes, i);
+    if (len) good++;
+    // Far more stray bytes than characters so far: another encoding, without reading on.
+    else if (++stray > 64 + 4 * good) return null;
+    i += len || 1;
+  }
+  if (good === 0 || good < stray) return null;
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  const parts: string[] = [];
+  let from = 0;
+  for (let i = 0; i < bytes.length; ) {
+    if (bytes[i] < 0x80) {
+      i++;
+      continue;
+    }
+    const len = utf8Length(bytes, i);
+    if (len) {
+      i += len;
+      continue;
+    }
+    if (i > from) parts.push(decoder.decode(bytes.subarray(from, i)));
+    parts.push(String.fromCharCode(0xdc00 + bytes[i]));
+    from = ++i;
+  }
+  if (bytes.length > from) parts.push(decoder.decode(bytes.subarray(from)));
+  return parts.join("");
+}
+
+/**
+ * The text and how it was encoded. Strict: bytes that do not decode fall back
+ * to Windows-1252, or for a file that is mostly UTF-8 are kept as stray
+ * bytes, never read as U+FFFD.
+ */
+export function decodeText(bytes: Uint8Array): { text: string; bom: boolean; encoding: TextEncodingName; strayBytes?: boolean } {
   const b0 = bytes[0];
   const b1 = bytes[1];
   if ((b0 === 0xff && b1 === 0xfe) || (b0 === 0xfe && b1 === 0xff)) {
@@ -55,21 +122,62 @@ export function decodeText(bytes: Uint8Array): { text: string; bom: boolean; enc
   try {
     return { text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body), bom, encoding: "utf-8" };
   } catch {
+    const text = decodeStrayUtf8(body);
+    if (text !== null) return { text, bom, encoding: "utf-8", strayBytes: true };
     return { text: decodeCp1252(body), bom, encoding: "windows-1252" };
   }
 }
 
-/** True when `text` has a UTF-16 surrogate without its pair, which no encoding can write. */
-function hasLoneSurrogate(text: string): boolean {
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+
+/**
+ * True when `text` has a UTF-16 surrogate without its pair, which no encoding
+ * can write; with `strayBytes`, one that is not U+DC80-U+DCFF (a stray byte).
+ */
+function hasLoneSurrogate(text: string, strayBytes = false): boolean {
   if (!/[\ud800-\udfff]/.test(text)) return false;
-  return /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(text);
+  LONE_SURROGATE.lastIndex = 0;
+  for (let m = LONE_SURROGATE.exec(text); m; m = LONE_SURROGATE.exec(text)) {
+    const c = text.charCodeAt(m.index);
+    if (!strayBytes || c < 0xdc80 || c > 0xdcff) return true;
+  }
+  return false;
 }
 
 /** True when `text` can be written in `encoding` and read back the same. */
-export function representable(text: string, encoding: TextEncodingName): boolean {
-  if (encoding !== "windows-1252") return !hasLoneSurrogate(text);
+export function representable(text: string, encoding: TextEncodingName, strayBytes = false): boolean {
+  if (encoding !== "windows-1252") return !hasLoneSurrogate(text, strayBytes && encoding === "utf-8");
   for (let i = 0; i < text.length; i++) if (cp1252Byte(text.charCodeAt(i)) < 0) return false;
   return true;
+}
+
+/** How many stray bytes (unpaired U+DC80-U+DCFF) `text` holds. */
+export function countStrayBytes(text: string): number {
+  let n = 0;
+  LONE_SURROGATE.lastIndex = 0;
+  for (let m = LONE_SURROGATE.exec(text); m; m = LONE_SURROGATE.exec(text)) if (text.charCodeAt(m.index) >= 0xdc80) n++;
+  return n;
+}
+
+/**
+ * `text` in UTF-8, with each U+DC80-U+DCFF that has no pair written as the
+ * byte it stands for; null when it has another unpaired surrogate.
+ */
+function encodeStrayUtf8(text: string): Uint8Array | null {
+  const encoder = new TextEncoder();
+  const parts: Uint8Array[] = [];
+  let from = 0;
+  LONE_SURROGATE.lastIndex = 0;
+  for (let m = LONE_SURROGATE.exec(text); m; m = LONE_SURROGATE.exec(text)) {
+    const c = text.charCodeAt(m.index);
+    if (c < 0xdc80 || c > 0xdcff) return null;
+    if (m.index > from) parts.push(encoder.encode(text.slice(from, m.index)));
+    parts.push(new Uint8Array([c - 0xdc00]));
+    from = m.index + 1;
+  }
+  if (from === 0) return encoder.encode(text);
+  if (text.length > from) parts.push(encoder.encode(text.slice(from)));
+  return Buffer.concat(parts);
 }
 
 function cp1252Byte(code: number): number {
@@ -81,9 +189,13 @@ function cp1252Byte(code: number): number {
   return cp1252Bytes.get(code) ?? -1;
 }
 
-/** `text` in `encoding`, with its BOM if `bom`; null when some character cannot be written in it. */
-export function encodeText(text: string, encoding: TextEncodingName, bom: boolean): Uint8Array | null {
+/**
+ * `text` in `encoding`, with its BOM if `bom`; null when some character
+ * cannot be written in it. `strayBytes`: see DelimitedFormat.
+ */
+export function encodeText(text: string, encoding: TextEncodingName, bom: boolean, strayBytes = false): Uint8Array | null {
   if (encoding === "utf-8") {
+    if (strayBytes) return encodeStrayUtf8(bom ? "\ufeff" + text : text);
     const out = new TextEncoder().encode(bom ? "\ufeff" + text : text);
     // The encoder writes an unpaired surrogate as U+FFFD (EF BF BD); look closer only if that is there.
     const view = Buffer.from(out.buffer, out.byteOffset, out.byteLength);
@@ -154,6 +266,7 @@ export function parseDelimited(
   let text: string;
   let bom: boolean;
   let encoding: TextEncodingName;
+  let strayBytes: boolean | undefined;
   if (backup) {
     // Node's UTF-16LE decoder keeps unpaired surrogates; TextDecoder would make them U+FFFD.
     text =
@@ -164,7 +277,7 @@ export function parseDelimited(
     if (bom) text = text.slice(1);
     encoding = "utf-8";
   } else {
-    ({ text, bom, encoding } = decodeText(bytes));
+    ({ text, bom, encoding, strayBytes } = decodeText(bytes));
   }
   // Line endings are counted where rows end, so a line break inside a quoted field is not one.
   let crlf = 0;
@@ -275,7 +388,7 @@ export function parseDelimited(
   // The most common line ending, for rows that have none of their own. A tie keeps CRLF, then LF.
   const eol = crlf === 0 && lf === 0 && cr === 0 ? "\n" : crlf >= lf && crlf >= cr ? "\r\n" : lf >= cr ? "\n" : "\r";
   const source: DelimitedSource = { text, delimiter, rows: rows.slice(), bounds: bounds.slice(0, nb) };
-  return { rows, bom, eol, trailingNewline, encoding, source };
+  return { rows, bom, eol, trailingNewline, encoding, ...(strayBytes && { strayBytes }), source };
 }
 
 function quoteField(value: string, delimiter: string): string {
