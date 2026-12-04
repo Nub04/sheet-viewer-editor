@@ -275,6 +275,17 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
       v.note = "UTF-8 char array with multi-byte characters, shown read-only";
       return v;
     }
+    if (dataTag.type === miUTF8) {
+      // One byte per character, so a byte past ASCII is not UTF-8: what it stands for would be a guess,
+      // and a save would write that guess for every row.
+      const bytes = new Uint8Array(view.buffer, view.byteOffset + dataTag.dataOffset, count);
+      for (let i = 0; i < count; i++) {
+        if (bytes[i] >= 0x80) {
+          v.note = "UTF-8 char array with bytes that are not UTF-8, shown read-only";
+          return v;
+        }
+      }
+    }
     // Each row as stored, trailing spaces and NULs included, so a save writes unedited rows back exactly.
     // Codes in the usual types are read straight from the data; a row is made from them in one go,
     // since a string grown a character at a time is kept as a chain of pieces.

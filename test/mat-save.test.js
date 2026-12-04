@@ -786,6 +786,24 @@ test(".mat: a char array stored as miUTF8 stays single bytes while its text is A
   assert.deepEqual(charRows(readMat(out)[0]), ["ab", "é€"]);
 });
 
+test(".mat: a char array stored as miUTF8 with a byte that is not ASCII is shown read-only and saved as it was", async () => {
+  // ["a\xe9b"; "xyz"] as miUTF8, one byte per character: 0xE9 alone is not UTF-8, so what it stands for is a guess.
+  const flags = new Uint8Array(8);
+  flags[0] = 4;
+  const dims = new Uint8Array(8);
+  new DataView(dims.buffer).setInt32(0, 2, true);
+  new DataView(dims.buffer).setInt32(4, 3, true);
+  const el = element(mi.MATRIX, concat([element(mi.UINT32, flags), element(mi.INT32, dims), element(mi.INT8, Buffer.from("U")), element(mi.UTF8, Buffer.from([0x61, 0x78, 0xe9, 0x79, 0x62, 0x7a]))]));
+  const bytes = file(matrix("A", "double", [[1]]), el);
+  const s = await h.open(bytes, "a.mat");
+  assert.equal(s.doc.model.sheets[1].editable, false, "the char array is read-only");
+  await s.edit(1, 1, 0, "XYZ");
+  await s.edit(0, 0, 0, "2");
+  const out = await s.save();
+  assert.ok(same(out.subarray(out.length - el.length), el), "the char array keeps its bytes");
+  assert.equal(readMat(out)[0].values[0], 2);
+});
+
 test(".mat: a number typed past the last column of a lower row widens the variable instead of being dropped", async () => {
   const bytes = file(matrix("A", "double", [[1, 2], [3, 4]]));
   const s = await h.open(bytes, "a.mat");
