@@ -941,3 +941,16 @@ test("a date format with conditions shows the same text in the grid, in a .csv a
     }),
   );
 });
+
+test("Save As .csv says the true/false cells are written as TRUE and FALSE", async () => {
+  const ws = XLSX.utils.aoa_to_sheet([[true, { t: "s", v: "TRUE" }, 1]]);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "S");
+  const s = await h.open(new Uint8Array(XLSX.write(wb, { type: "array", bookType: "xlsx" })), "a.xlsx");
+  h.fake.warnings.length = 0;
+  assert.equal(Buffer.from(await s.saveAs("a.csv")).toString(), "TRUE,TRUE,1\n");
+  const notes = h.fake.warnings.filter((w) => !w.modal && /TRUE and FALSE/.test(w.message));
+  assert.equal(notes.length, 1, h.fake.warnings.map((w) => w.message).join(" | "));
+  assert.match(notes[0].message, /A1/);
+  assert.doesNotMatch(notes[0].message, /B1/);
+});

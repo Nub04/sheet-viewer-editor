@@ -161,6 +161,8 @@ export interface Model {
    * which spreadsheet programs that open the file may run as formulas.
    */
   runnable?: string[];
+  /** Set by retarget() with `runnable`: the true/false cells (not text), which the .csv/.tsv holds as TRUE and FALSE. */
+  booleans?: string[];
 }
 
 /**
@@ -174,7 +176,7 @@ export interface CellNote {
   text: (keys: string[]) => string;
 }
 
-export type CellNoteName = "formula" | "text" | "value" | "type" | "formulaText" | "char" | "reread";
+export type CellNoteName = "formula" | "text" | "value" | "type" | "formulaText" | "bool" | "char" | "reread";
 
 /** The cell reference a CellNote key starts with. */
 function refOf(key: string): string {
@@ -1373,6 +1375,11 @@ function serializeDelimitedModel(model: Model): SerializeResult {
       "Excel and other spreadsheet programs that open it may run them as formulas.",
   );
   const formulaTextWarning = formulaText?.text(formulaText.keys);
+  // Earlier versions wrote a workbook's true/false cells as true and false; say that they are now TRUE and FALSE.
+  const bool = cellNote(
+    model.booleans ?? [],
+    (keys) => `Cell(s) ${cellList(keys)} hold true/false values, which the .${model.fileType} file holds as TRUE and FALSE, as Excel writes them.`,
+  );
   const bytes = encodeText(text, encoding, format.bom, format.strayBytes, format.mixedUtf8);
   // Only a file whose encoding was a guess can read back otherwise; UTF-8 and UTF-16 files always read the same.
   if (bytes) {
@@ -1384,7 +1391,7 @@ function serializeDelimitedModel(model: Model): SerializeResult {
       sheetWarning,
       formulaTextWarning,
       rereadWarning: reread?.text(reread.keys),
-      cellNotes: { formulaText, reread },
+      cellNotes: { formulaText, bool, reread },
     };
   }
   const utf8 = encodeText(text, "utf-8", format.bom);
@@ -1400,7 +1407,7 @@ function serializeDelimitedModel(model: Model): SerializeResult {
     bytes: utf8,
     sheetWarning,
     formulaTextWarning,
-    cellNotes: { formulaText },
+    cellNotes: { formulaText, bool },
     encoding: "utf-8",
     encodingWarning:
       `This file was read as ${ENCODING_NAMES[encoding]}, which cannot store the characters in cell(s) ${cellList(refs)}. ` +
@@ -1925,10 +1932,16 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
     );
     const others = model.sheets.filter((_, i) => i !== si).map((s) => s.name);
     const runnable: string[] = [];
+    const booleans: string[] = [];
     if (model.fileType !== "mat") {
+      // Text "TRUE" is listed among the kept text cells; a cell that shows TRUE and is not there holds true/false.
+      const keptText = new Set<string>();
+      eachKept(chosen, (r, c) => void keptText.add(`${r}:${c}`), null);
       cells.forEach((row, r) =>
         row.forEach((v, c) => {
           if (runsAsFormula(v)) runnable.push(XLSX.utils.encode_cell({ r, c }));
+          const raw = chosen.cells[r][c];
+          if ((raw === "TRUE" || raw === "FALSE") && !keptText.has(`${r}:${c}`)) booleans.push(XLSX.utils.encode_cell({ r, c }));
         }),
       );
     }
@@ -1941,6 +1954,7 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
       sheets: [{ ...chosen, cells }],
       oneOf: others.length > 0 ? { index: si, name: chosen.name, others, noun } : undefined,
       runnable,
+      booleans,
     };
   }
   // Another format never patches the original package; the save warns that the rewrite drops formatting.
