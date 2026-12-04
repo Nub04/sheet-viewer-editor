@@ -237,6 +237,13 @@ test("docx save through the rebuild fallback refuses an entry named __proto__ ra
   assert.ok(verifyZip(out).includes("__proto__"));
 });
 
+/** The archive with every "DUP.xml" in its headers renamed "dup.xml", so two entries share that name. */
+function withDuplicateName(entries) {
+  const bytes = Buffer.from(zipSync({ ...entries, "docProps/dup.xml": strToU8("first copy"), "docProps/DUP.xml": strToU8("second copy") }, { level: 6 }));
+  for (let at = bytes.indexOf("docProps/DUP.xml"); at >= 0; at = bytes.indexOf("docProps/DUP.xml", at + 1)) bytes.write("docProps/dup.xml", at, "latin1");
+  return new Uint8Array(bytes);
+}
+
 // ------------------------------------------------------------ .xlsx patches (ZipPackage.write)
 
 test("xlsx patch save produces an archive whose every entry checks out, in node and in Python", async () => {
@@ -302,6 +309,19 @@ test("xlsx patch through fflate does not lose a part named __proto__ without a w
   assert.match(warning ?? "", /cannot keep the original formatting.*__proto__/s);
   assert.ok(!verifyZip(out).some((n) => /^\d+\/$/.test(n)), "no junk folder entries");
   assert.equal(wb.parseModel(out, "xlsx").sheets[0].cells[1][0], "42");
+});
+
+// Through fflate two parts with the same name became one, the last, with no
+// warning; the fast reader refuses such a package. Both now give the warning.
+test("xlsx patch through fflate does not merge two parts with the same name without a word", () => {
+  const good = withDuplicateName(fx.entriesOf(fx.buildWorkbook()));
+  for (const bytes of [good, withZip64Locator(good)]) {
+    const model = wb.parseModel(bytes, "xlsx");
+    model.sheets[0].cells[1][0] = "42";
+    const { bytes: out, warning } = wb.serializeModel(model);
+    assert.match(warning ?? "", /cannot keep the original formatting.*two parts with the same name/s);
+    assert.equal(wb.parseModel(out, "xlsx").sheets[0].cells[1][0], "42");
+  }
 });
 
 test("xlsx patch through the fast zip reader keeps a part named __proto__", { skip: !HAVE_PY && "python3 not found" }, () => {

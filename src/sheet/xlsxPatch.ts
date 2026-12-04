@@ -451,14 +451,17 @@ function openParts(bytes: Uint8Array): Parts {
     };
   }
   // fflate keys the parts by name on a plain object, where a part named __proto__ would
-  // become the prototype and be lost, with junk written in its place: such a package
-  // is not patched.
+  // become the prototype and be lost, with junk written in its place, and of two parts
+  // with one name only the last would be kept: such a package is not patched.
   const reserved = () => new XlsxPatchError('the package has a part named "__proto__", which its zip layout cannot keep');
+  const seen = new Set<string>();
   let unzipped: Record<string, Uint8Array>;
   try {
     unzipped = unzipSync(bytes, {
       filter: (f) => {
         if (f.name === "__proto__") throw reserved();
+        if (seen.has(f.name)) throw new XlsxPatchError("the package has two parts with the same name");
+        seen.add(f.name);
         return true;
       },
     });
