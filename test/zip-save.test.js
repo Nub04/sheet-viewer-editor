@@ -102,7 +102,7 @@ function pythonCheck(bytes) {
     "assert bad is None, 'bad member: %r' % bad",
     "print(len(z.infolist()))",
   ].join("\n");
-  return Number(execFileSync("nice", ["-n", "19", "python3", "-I", "-c", code, file], { encoding: "utf8" }).trim());
+  return Number(execFileSync("python3", ["-I", "-c", code, file], { encoding: "utf8" }).trim());
 }
 
 /** Rebuild a zip with Python in a given style: data descriptors, stored members, comment, extra fields. */
@@ -133,7 +133,7 @@ with open(out, "wb") as raw:
             info.extra = b"\\x75\\x78\\x0b\\x00\\x01\\x04\\xe8\\x03\\x00\\x00\\x04\\xe8\\x03\\x00\\x00"
             z.writestr(info, open(f, "rb").read())
 `;
-  execFileSync("nice", ["-n", "19", "python3", "-I", "-c", code, JSON.stringify([listing, out, stream, stored, comment])]);
+  execFileSync("python3", ["-I", "-c", code, JSON.stringify([listing, out, stream, stored, comment])]);
   return new Uint8Array(fs.readFileSync(out));
 }
 
