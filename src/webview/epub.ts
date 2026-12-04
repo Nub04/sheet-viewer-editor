@@ -118,8 +118,9 @@ pre { white-space: pre-wrap; }`;
 
 // ---------- the book ----------
 
-class Book {
-  private files: Record<string, Uint8Array>;
+export class Book {
+  /** The zip's entries by name. A Map, so a path from the package ("constructor") finds no Object.prototype member. */
+  private files: Map<string, Uint8Array>;
   private manifestById = new Map<string, ManifestItem>();
   private manifestByPath = new Map<string, ManifestItem>();
   private resourceUrls = new Map<string, string>();
@@ -130,11 +131,11 @@ class Book {
   private opfDoc: Document;
 
   constructor(bytes: Uint8Array, fallbackTitle: string) {
-    this.files = unzipSync(bytes);
+    this.files = new Map(Object.entries(unzipSync(bytes)));
     const container = this.text("META-INF/container.xml");
     if (!container) throw new Error("This EPUB has no META-INF/container.xml.");
     const opfPath = byLocalName(parseXml(container), "rootfile")[0]?.getAttribute("full-path");
-    if (!opfPath || !this.files[opfPath]) {
+    if (!opfPath || !this.files.has(opfPath)) {
       throw new Error("The EPUB package document could not be found.");
     }
     this.opfDoc = parseXml(this.text(opfPath)!);
@@ -154,7 +155,7 @@ class Book {
     this.spine = byLocalName(this.opfDoc, "itemref")
       .filter((ref) => ref.getAttribute("linear") !== "no")
       .map((ref) => this.manifestById.get(ref.getAttribute("idref") || ""))
-      .filter((item): item is ManifestItem => !!item && !!this.files[item.path]);
+      .filter((item): item is ManifestItem => !!item && this.files.has(item.path));
     if (this.spine.length === 0) throw new Error("This EPUB has no readable chapters.");
 
     this.title = byLocalName(this.opfDoc, "title")[0]?.textContent?.trim() || fallbackTitle;
@@ -163,7 +164,7 @@ class Book {
   }
 
   private text(path: string): string | undefined {
-    const data = this.files[path];
+    const data = this.files.get(path);
     return data ? utf8.decode(data) : undefined;
   }
 
@@ -268,7 +269,7 @@ class Book {
   /** blob: URL for a file in the zip (cached). The empty string is a placeholder that breaks CSS import cycles. */
   resourceUrl(path: string): string | undefined {
     if (this.resourceUrls.has(path)) return this.resourceUrls.get(path);
-    const data = this.files[path];
+    const data = this.files.get(path);
     if (!data) return undefined;
     const type = this.mimeFor(path);
     this.resourceUrls.set(path, "");
