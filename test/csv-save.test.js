@@ -191,6 +191,20 @@ test("Save As .tsv from a .csv writes tabs, not the CSV's own row text", async (
   assert.equal(Buffer.from(await s.saveAs("out.tsv")).toString(), "k\tb\nc\td\n");
 });
 
+test("Save As the other delimiter ends with the file's own final line ending", async () => {
+  // The most common line ending is a lone CR, but the last line ends in LF or CRLF.
+  for (const [input, want] of [
+    ["a\rb\rc\n", "a\rb\rc\n"],
+    ["a\rb\rc\r\n", "a\rb\rc\r\n"],
+    ['a\rb\r""\n', 'a\rb\r""\n'],
+  ]) {
+    const s = await h.open(utf8(input), "f.csv");
+    const out = await s.saveAs("out.tsv");
+    assert.equal(Buffer.from(out).toString(), want, JSON.stringify(input));
+    assert.deepEqual(h.workbook.parseModel(out, "tsv").sheets[0].cells, h.workbook.parseModel(utf8(input), "csv").sheets[0].cells);
+  }
+});
+
 // Random files and random edits: a save must read back as the grid it was made from.
 test("random files save unchanged, and after random edits read back as the grid", () => {
   let seed = 12345;
@@ -223,6 +237,10 @@ test("random files save unchanged, and after random edits read back as the grid"
     const want = norm(cells.map((r) => r.slice()));
     const out = h.workbook.serializeModel(model).bytes;
     assert.deepEqual(h.workbook.parseModel(out, type).sheets[0].cells, want, `${JSON.stringify(Buffer.from(bytes).toString())} -> ${JSON.stringify(Buffer.from(out).toString())}`);
+    // Save As the other delimiter reads back as the same grid too.
+    const other = type === "csv" ? "tsv" : "csv";
+    const conv = h.workbook.serializeModel(h.workbook.retarget(model, other)).bytes;
+    assert.deepEqual(h.workbook.parseModel(conv, other).sheets[0].cells, want, `${JSON.stringify(Buffer.from(bytes).toString())} as .${other} -> ${JSON.stringify(Buffer.from(conv).toString())}`);
   }
 });
 

@@ -294,7 +294,13 @@ export function serializeDelimited(
 ): string {
   if (source && source.delimiter === delimiter && rows.length > 0) return serializeFromSource(rows, format, source);
   const body = rows.map((r) => r.map((v) => quoteField(v ?? "", delimiter)).join(delimiter)).join(format.eol);
-  if (format.trailingNewline) return body + format.eol;
+  if (format.trailingNewline) {
+    // The file's own final line ending, which need not be the most common one.
+    const finalEol = source ? source.text.slice(source.bounds[source.bounds.length - 2], source.text.length) : format.eol;
+    // An empty last row after a lone CR would join an LF into a CRLF: write it as "".
+    const joins = format.eol === "\r" && finalEol.charCodeAt(0) === LF && rows.length > 1 && isEmptyRow(rows[rows.length - 1]);
+    return (joins ? body + '""' : body) + finalEol;
+  }
   // A last row holding one empty field, after a line break and with nothing after it, would read
   // as no row at all: write it as "". After a lone CR it reads as an empty row already.
   return format.eol !== "\r" && isEmptyRow(rows[rows.length - 1]) && rows.length > 1 ? body + '""' : body;
