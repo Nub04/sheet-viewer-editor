@@ -13,7 +13,7 @@ const os = require("os");
 const path = require("path");
 const zlib = require("zlib");
 const { execFileSync } = require("child_process");
-const { strToU8 } = require("fflate");
+const { zipSync, strToU8 } = require("fflate");
 const { loadTs } = require("./helpers/bundle.js");
 const { para, run, buildDocx } = require("./docx-fixtures.js");
 const fx = require("./xlsx-fixtures.js");
@@ -181,6 +181,24 @@ test("docx save through the rebuild fallback (junk before the central directory 
   assert.equal((await edit.listParas(out))[0].text, "Edited");
   if (HAVE_PY) assert.equal(pythonCheck(out), 6);
 });
+
+// An entry named like an Object.prototype key must be found as itself, not as the
+// inherited member: replaceEntries once looked the name up on a plain object and
+// tried to deflate Object.prototype.constructor.
+for (const odd of ["constructor", "toString", "hasOwnProperty", "__proto__"]) {
+  // fflate cannot write an entry called __proto__; Python can.
+  const skip = odd === "__proto__" && !HAVE_PY && "python3 not found";
+  test(`docx save keeps an entry named ${odd} and saves the edit`, { skip }, async () => {
+    const entries = Object.assign(Object.create(null), docxEntries(), { [odd]: strToU8("x") });
+    const bytes = odd === "__proto__" ? pythonZip(entries) : zipSync(entries, { level: 6 });
+    assert.ok(verifyZip(bytes).includes(odd));
+    const out = await edit.applyEdits(bytes, { 0: "Edited" });
+    const names = verifyZip(out);
+    assert.deepEqual(names, verifyZip(bytes));
+    assert.equal((await edit.listParas(out))[0].text, "Edited");
+    if (HAVE_PY) assert.equal(pythonCheck(out), names.length);
+  });
+}
 
 // ------------------------------------------------------------ .xlsx patches (ZipPackage.write)
 

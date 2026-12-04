@@ -995,7 +995,7 @@ export async function applyEdits(bytes: Uint8Array, edits: Record<string, unknow
   const next = applyParagraphEdits(xml, edits, restrictionsOf(files).lock);
   if (next === xml) return bytes;
   const documentBytes = new TextEncoder().encode(next);
-  return replaceEntries(bytes, { [DOCUMENT_PATH]: documentBytes }) ?? rebuildPackage(bytes, documentBytes);
+  return replaceEntries(bytes, new Map([[DOCUMENT_PATH, documentBytes]])) ?? rebuildPackage(bytes, documentBytes);
 }
 
 /** The slow path for archives replaceEntries does not handle: inflate everything and zip it again. */

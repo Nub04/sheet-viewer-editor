@@ -66,9 +66,10 @@ export function isCompleteZip(bytes: Uint8Array): boolean {
 /**
  * The archive with each named entry's content replaced, or undefined when the
  * archive is not one this function handles (the caller then rebuilds it).
- * Every replaced name must already exist in the archive.
+ * Every replaced name must already exist in the archive. A Map, since an entry
+ * may be named like an Object.prototype member ("constructor", "__proto__").
  */
-export function replaceEntries(bytes: Uint8Array, replacements: Record<string, Uint8Array>): Uint8Array | undefined {
+export function replaceEntries(bytes: Uint8Array, replacements: ReadonlyMap<string, Uint8Array>): Uint8Array | undefined {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (bytes.length < 22) return undefined;
   const end = findEnd(bytes, view);
@@ -104,7 +105,7 @@ export function replaceEntries(bytes: Uint8Array, replacements: Record<string, U
     at += recordLength;
   }
   if (at !== end) return undefined;
-  for (const name of Object.keys(replacements)) if (!entries.some((e) => e.name === name)) return undefined;
+  for (const name of replacements.keys()) if (!entries.some((e) => e.name === name)) return undefined;
 
   // Each entry's stored bytes run from its local header to the next local
   // header (or the central directory). That span includes any data descriptor.
@@ -121,7 +122,7 @@ export function replaceEntries(bytes: Uint8Array, replacements: Record<string, U
   // New local entries for the replaced names.
   const fresh = new Map<CentralEntry, { header: Uint8Array; data: Uint8Array; crc: number; size: number }>();
   for (const e of entries) {
-    const content = replacements[e.name];
+    const content = replacements.get(e.name);
     if (!content) continue;
     const data = zlib.deflateRawSync(content, { level: 6 });
     const crc = crc32(content);
