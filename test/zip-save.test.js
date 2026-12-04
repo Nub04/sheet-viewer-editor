@@ -304,6 +304,46 @@ test("xlsx patch through fflate does not lose a part named __proto__ without a w
   assert.equal(wb.parseModel(out, "xlsx").sheets[0].cells[1][0], "42");
 });
 
+// Sheet names are keys of SheetJS's own Sheets object. Names like these are legal
+// in Excel and must open, patch, rebuild and convert as themselves.
+for (const names of [["constructor", "toString"], ["hasOwnProperty", "__proto__"], ["__proto__", "valueOf"]]) {
+  test(`xlsx sheets named ${names.join(" and ")} open and save as themselves`, () => {
+    const entries = fx.entriesOf(fx.buildWorkbook());
+    const workbook = "xl/workbook.xml";
+    entries[workbook] = strToU8(
+      Buffer.from(entries[workbook]).toString().replace('name="Sheet1"', `name="${names[0]}"`).replace('name="Notes &amp; Data"', `name="${names[1]}"`),
+    );
+    const bytes = zipSync(entries, { level: 6 });
+    const opened = wb.parseModel(bytes, "xlsx");
+    assert.deepEqual(opened.sheets.map((s) => s.name), names);
+    const cells = opened.sheets.map((s) => s.cells);
+    const check = (out, type, edited) => {
+      const back = wb.parseModel(out, type);
+      assert.deepEqual(back.sheets.map((s) => s.name), names, type);
+      assert.equal(back.sheets[0].cells[1][0], edited, type);
+      assert.deepEqual(back.sheets[1].cells, cells[1], `${type}: the second sheet`);
+    };
+    // Patch.
+    const patched = wb.parseModel(bytes, "xlsx");
+    patched.sheets[0].cells[1][0] = "42";
+    const p = wb.serializeModel(patched);
+    assert.equal(p.warning, undefined);
+    check(p.bytes, "xlsx", "42");
+    // Rebuild after a row insert, and Save As .ods.
+    for (const type of ["xlsx", "ods"]) {
+      const model = wb.parseModel(bytes, "xlsx");
+      model.sheets[0].cells.splice(1, 0, model.sheets[0].cells[0].map(() => ""));
+      model.sheets[0].shifts = 1;
+      model.fileType = type;
+      const { bytes: out, warning } = wb.serializeModel(model);
+      if (type === "xlsx") assert.match(warning, /inserted or deleted/, "the rebuild ran");
+      const back = wb.parseModel(out, type);
+      assert.deepEqual(back.sheets.map((s) => s.name), names, type);
+      assert.deepEqual(back.sheets[1].cells, cells[1], `${type}: the second sheet`);
+    }
+  });
+}
+
 // ------------------------------------------------------------ CRC without zlib.crc32
 
 test("the table CRC used when zlib.crc32 is missing matches the native one and a bitwise one", () => {
