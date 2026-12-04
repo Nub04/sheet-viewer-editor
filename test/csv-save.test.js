@@ -702,7 +702,7 @@ test("the quick check of how a saved file reads back agrees with reading it back
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return (((t ^ (t >>> 14)) >>> 0) % n);
   };
-  const pieces = [() => latin("a"), () => latin("b"), () => Buffer.from("é"), () => Buffer.from("ü"), () => latin("\x93"), () => latin("\xc3"), () => latin("\xa9"), () => latin("\x96"), () => latin("\x93".repeat(rand(2) ? 30 : 70))];
+  const pieces = [() => latin("a"), () => latin("b"), () => Buffer.from("é"), () => Buffer.from("ü"), () => latin("\x93"), () => latin("\xc3"), () => latin("\xa9"), () => latin("\x96"), () => latin("\x93".repeat(rand(2) ? 30 : 70)), () => latin("\xff\xfe"), () => latin("\xfe\xff"), () => latin("\xef\xbb\xbf")];
   const cellText = ["x", "é", "→", "\uDCC3", "\uDCA9", "Ã", "©", "“", ""];
   const wb = h.workbook;
   let checked = 0;

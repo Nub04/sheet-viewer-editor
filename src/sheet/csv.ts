@@ -920,10 +920,12 @@ export function rereadsSame(
   if (!source?.exact || !changes.inOrder) return undefined;
   const { text, bounds } = source;
   const sourceRow = (o: number) => text.slice(bounds[2 * o], bounds[2 * o + 1]);
-  const lead = (k: number) => bytes[k + (format.bom ? 3 : 0)];
-  // A first row written afresh could start with bytes read as a byte order mark.
-  const startsAsBom = (lead(0) === 0xff && lead(1) === 0xfe) || (lead(0) === 0xfe && lead(1) === 0xff) || (lead(0) === 0xef && lead(1) === 0xbb);
-  if (startsAsBom && changes.fresh.some((f) => f.r === 0)) return undefined;
+  // Bytes read as a byte order mark the file did not have: a first row written afresh, or a row
+  // that is first now, or a file that started so and read as something else. decodeText() decides.
+  const [b0, b1, b2] = bytes;
+  // A file that started with a UTF-16 byte order mark and did not decode as UTF-16 was read as Windows-1252 for that alone.
+  if (!format.bom && /^(\u00ff\u00fe|\u00fe\u00ff)/.test(source.text)) return undefined;
+  if (!format.bom && ((b0 === 0xff && b1 === 0xfe) || (b0 === 0xfe && b1 === 0xff) || (b0 === 0xef && b1 === 0xbb && b2 === 0xbf))) return undefined;
   const ascii = (t: string) => !/[^\x00-\x7f]/.test(t);
   const unchanged =
     changes.fresh.every((f) => (f.o >= 0 ? nonAsciiRuns(f.line) === nonAsciiRuns(sourceRow(f.o)) : ascii(f.line))) &&
