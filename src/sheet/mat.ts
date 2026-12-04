@@ -487,28 +487,66 @@ function readNumber(text: string): number | undefined {
  */
 export function matValueProblem(className: string, text: string): string | undefined {
   const s = text.trim();
-  const n = readNumber(s);
-  const range = INT_RANGE[className];
-  if (!range) {
-    const single = className === "single";
-    const kind = single ? "single" : "double";
-    if (n === undefined) return `"${text}" is not a number. Type a number such as 1.5, -2e3, Inf, -Inf or NaN (with a decimal point, not a comma).`;
-    const stored = single ? Math.fround(n) : n;
-    // Inf only when typed as Inf: a decimal too large for the class would turn into it.
-    if (DECIMAL.test(s) && !Number.isFinite(stored)) return `"${text}" is too large for a ${kind}. Type Inf or -Inf if that is what you mean.`;
-    if (stored === 0 && /[1-9]/.test(s.split(/e/i)[0])) return `"${text}" is too small for a ${kind} and would be saved as 0.`;
-    return undefined;
+  if (INT_RANGE[className]) {
+    const v = readInteger(className, s, text);
+    return typeof v === "string" ? v : undefined;
   }
-  const [min, max] = range;
+  const single = className === "single";
+  const kind = single ? "single" : "double";
+  const n = readNumber(s);
+  if (n === undefined) return `"${text}" is not a number. Type a number such as 1.5, -2e3, Inf, -Inf or NaN (with a decimal point, not a comma).`;
+  const stored = single ? Math.fround(n) : n;
+  // Inf only when typed as Inf: a decimal too large for the class would turn into it.
+  if (DECIMAL.test(s) && !Number.isFinite(stored)) return `"${text}" is too large for a ${kind}. Type Inf or -Inf if that is what you mean.`;
+  if (stored === 0 && /[1-9]/.test(s.split(/e/i)[0])) return `"${text}" is too small for a ${kind} and would be saved as 0.`;
+  return undefined;
+}
+
+/** A decimal's parts: sign, digits before and after the point, exponent. */
+const DECIMAL_PARTS = /^([+-]?)(\d*)\.?(\d*)(?:e([+-]?\d+))?$/i;
+
+/**
+ * Decimal text as the whole number it is exactly, worked out from its digits rather than from a
+ * double, which would round 0.99999999999999999 to 1 and 1e-400 to 0. "fraction" when the text is
+ * not whole, "large" when it has more than 20 digits before the point (past every integer class).
+ */
+function exactWhole(s: string): bigint | "fraction" | "large" {
+  const [, sign, whole, frac, e] = DECIMAL_PARTS.exec(s)!;
+  let digits = (whole + frac).replace(/^0+/, "");
+  if (digits === "") return 0n;
+  // The exponent can have any number of digits; a huge one is out of range or a fraction either way.
+  let exp = (e ? Number(e) : 0) - frac.length;
+  const trimmed = digits.replace(/0+$/, "");
+  exp += digits.length - trimmed.length;
+  digits = trimmed;
+  if (exp < 0) return "fraction";
+  if (digits.length + exp > 20) return "large";
+  return BigInt(sign + digits + "0".repeat(exp));
+}
+
+/**
+ * Text `s` (trimmed; `text` as typed, for messages) as a value of integer or logical class
+ * `className`, or why it cannot be one. Whole numbers are read exactly from their digits.
+ */
+function readInteger(className: string, s: string, text: string): bigint | string {
+  const [min, max] = INT_RANGE[className];
   const holds = className === "logical" ? "logical holds only 0 and 1 (or false and true)" : `${className} holds whole numbers from ${min} to ${max}`;
   let v: bigint;
   if (DIGITS.test(s)) v = BigInt(s);
-  else if (n === undefined) return `"${text}" is not a number. ${holds}.`;
-  else if (!Number.isInteger(n)) return `${holds}; "${text}" is not one.`;
-  else if (Math.abs(n) > Number.MAX_SAFE_INTEGER) return `"${text}" is too large to read exactly; type it as digits. ${holds}.`;
-  else v = BigInt(n);
+  else if (DECIMAL.test(s)) {
+    const w = exactWhole(s);
+    if (w === "fraction") return `${holds}; "${text}" is not one.`;
+    if (w === "large") return `${holds}; "${text}" is outside that.`;
+    if (w > BigInt(Number.MAX_SAFE_INTEGER) || w < -BigInt(Number.MAX_SAFE_INTEGER)) return `"${text}" is too large to read exactly; type it as digits. ${holds}.`;
+    v = w;
+  } else {
+    const n = readNumber(s);
+    if (n === undefined) return `"${text}" is not a number. ${holds}.`;
+    if (!Number.isInteger(n)) return `${holds}; "${text}" is not one.`;
+    v = BigInt(n);
+  }
   if (v < min || v > max) return `${holds}; "${text}" is outside that.`;
-  return undefined;
+  return v;
 }
 
 /** Grid text as a double or single value. Throws for text matValueProblem refuses. */
@@ -524,10 +562,9 @@ function toFloat(text: string, className: string): number {
 
 /** Grid text as a value of an integer class. Throws for text matValueProblem refuses. */
 function toInteger(text: string, className: string): bigint {
-  const problem = matValueProblem(className, text);
-  if (problem) throw new Error(problem);
-  const s = text.trim();
-  return DIGITS.test(s) ? BigInt(s) : BigInt(readNumber(s)!);
+  const v = readInteger(className, text.trim(), text);
+  if (typeof v === "string") throw new Error(v);
+  return v;
 }
 
 /** The variable's miMATRIX element as read, inflated when it was compressed. */

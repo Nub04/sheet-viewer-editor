@@ -457,6 +457,33 @@ test(".mat: integer and logical classes refuse fractions, NaN, Inf and values ou
   }
 });
 
+test(".mat: integer and logical classes refuse a decimal that is whole only once read as a double", async () => {
+  // Each of these reads as a whole double (1, 1, 0, ...), but the text itself is not a whole number.
+  const refused = [
+    ["int8", "1.00000000000000001"], ["int32", "0.99999999999999999"], ["logical", "0.99999999999999999"], ["int8", "1e-400"],
+    ["int8", "-1e-400"], ["logical", "1e-400"], ["logical", "-1e-400"], ["int64", "4503599627370497.5"], ["uint64", "9007199254740993.5"],
+  ];
+  for (const [cls, text] of refused) {
+    const { s, warnings } = await typeInto(file(matrix("A", cls, [[1]])), text);
+    assert.equal(warnings.length, 1, `${cls} "${text}": no message`);
+    assert.equal(s.doc.model.sheets[0].cells[0][0], "1", `${cls} "${text}" was taken`);
+    const model = h.workbook.parseModel(file(matrix("A", cls, [[1]])), "mat");
+    model.sheets[0].cells[0][0] = text;
+    assert.throws(() => h.workbook.serializeModel(model), new RegExp(cls), `the writer took ${cls} "${text}"`);
+  }
+  // Text that is exactly whole is still taken, whatever its form.
+  const taken = [
+    ["int8", "1.0e1", 10], ["int8", "1.5e1", 15], ["int8", "100e-2", 1], ["int8", "5.", 5], ["int8", "-0.0", 0], ["int8", "0e-400", 0],
+    ["int8", "-12.000", -12], ["int8", "0.127e3", 127], ["uint8", "+0002.55e2", 255], ["logical", "1.000", 1], ["logical", "10e-1", 1],
+    ["logical", "", 0], ["int64", "4503599627370497", 4503599627370497n], ["int64", "45035996273704970e-1", 4503599627370497n],
+  ];
+  for (const [cls, text, want] of taken) {
+    const { s, warnings } = await typeInto(file(matrix("A", cls, [[1]])), text);
+    assert.deepEqual(warnings, [], `${cls} "${text}" was refused`);
+    assert.equal(readMat(await s.save())[0].values[0], want, `${cls} "${text}"`);
+  }
+});
+
 test(".mat: a paste with a cell its class cannot hold is refused whole, with a message", async () => {
   const bytes = file(matrix("A", "int16", [[1, 2, 3], [4, 5, 6]]));
   const s = await h.open(bytes, "a.mat");
