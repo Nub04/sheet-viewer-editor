@@ -110,13 +110,18 @@ async function open(bytes, name) {
   const edits = [];
   doc.onDidChangeCustomDocument((e) => edits.push(e));
   const onMessage = new EventEmitter();
+  // What the extension posted to the webview, newest last.
+  const posts = [];
   const panel = {
     webview: {
       options: {},
       html: "",
       cspSource: "vscode-resource:",
       asWebviewUri: (u) => u,
-      postMessage: () => Promise.resolve(true),
+      postMessage: (m) => {
+        posts.push(m);
+        return Promise.resolve(true);
+      },
       onDidReceiveMessage: onMessage.event,
     },
     active: true,
@@ -130,6 +135,7 @@ async function open(bytes, name) {
     file,
     doc,
     provider,
+    posts,
     async send(msg) {
       onMessage.fire(msg);
       await new Promise((r) => setImmediate(r));

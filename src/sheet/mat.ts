@@ -415,35 +415,86 @@ function element(le: boolean, type: number, payload: Uint8Array): Uint8Array {
   return out;
 }
 
-/** Parse grid text as a double the way a MATLAB user would type it. */
-function parseDouble(text: string): number {
+/** A decimal number as typed: optional sign, digits with an optional point, optional exponent. */
+const DECIMAL = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
+const DIGITS = /^[+-]?\d+$/;
+
+/**
+ * Grid text as a number, or undefined when it is not one. Takes decimal and
+ * exponent forms, Inf, -Inf, Infinity and NaN in any case, and true/false.
+ * Empty text is 0, the fill of rows and columns added to a variable.
+ */
+function readNumber(text: string): number | undefined {
   const s = text.trim();
+  if (DECIMAL.test(s)) return Number(s);
   if (s === "") return 0;
-  const lower = s.toLowerCase();
-  if (lower === "nan") return NaN;
-  if (lower === "inf" || lower === "+inf" || lower === "infinity" || lower === "+infinity") return Infinity;
-  if (lower === "-inf" || lower === "-infinity") return -Infinity;
-  if (lower === "true") return 1;
-  if (lower === "false") return 0;
-  const n = Number(s);
-  return Number.isNaN(n) ? parseFloat(s) : n;
+  switch (s.toLowerCase()) {
+    case "nan":
+      return NaN;
+    case "inf":
+    case "+inf":
+    case "infinity":
+    case "+infinity":
+      return Infinity;
+    case "-inf":
+    case "-infinity":
+      return -Infinity;
+    case "true":
+      return 1;
+    case "false":
+      return 0;
+  }
+  return undefined;
 }
 
-/** Cast grid text to an integer class: round half away from zero and saturate, like MATLAB. */
-function toInteger(text: string, className: string): bigint {
-  const [min, max] = INT_RANGE[className];
+/**
+ * Why `text` cannot be stored in a variable of `className` as typed, or
+ * undefined when it can. Nothing is rounded, clamped or guessed: a decimal
+ * comma, a fraction in an integer class or a value out of range is refused.
+ * A double or single keeps the nearest value its precision holds.
+ */
+export function matValueProblem(className: string, text: string): string | undefined {
   const s = text.trim();
-  let v: bigint;
-  if (/^[+-]?\d+$/.test(s)) {
-    v = BigInt(s);
-  } else {
-    const d = parseDouble(s);
-    if (Number.isNaN(d)) return 0n;
-    if (d === Infinity) return max;
-    if (d === -Infinity) return min;
-    v = BigInt(Math.sign(d) * Math.round(Math.abs(d)));
+  const n = readNumber(s);
+  const range = INT_RANGE[className];
+  if (!range) {
+    const single = className === "single";
+    const kind = single ? "single" : "double";
+    if (n === undefined) return `"${text}" is not a number. Type a number such as 1.5, -2e3, Inf, -Inf or NaN (with a decimal point, not a comma).`;
+    const stored = single ? Math.fround(n) : n;
+    // Inf only when typed as Inf: a decimal too large for the class would turn into it.
+    if (DECIMAL.test(s) && !Number.isFinite(stored)) return `"${text}" is too large for a ${kind}. Type Inf or -Inf if that is what you mean.`;
+    if (stored === 0 && /[1-9]/.test(s.split(/e/i)[0])) return `"${text}" is too small for a ${kind} and would be saved as 0.`;
+    return undefined;
   }
-  return v < min ? min : v > max ? max : v;
+  const [min, max] = range;
+  const holds = className === "logical" ? "logical holds only 0 and 1 (or false and true)" : `${className} holds whole numbers from ${min} to ${max}`;
+  let v: bigint;
+  if (DIGITS.test(s)) v = BigInt(s);
+  else if (n === undefined) return `"${text}" is not a number. ${holds}.`;
+  else if (!Number.isInteger(n)) return `${holds}; "${text}" is not one.`;
+  else if (Math.abs(n) > Number.MAX_SAFE_INTEGER) return `"${text}" is too large to read exactly; type it as digits. ${holds}.`;
+  else v = BigInt(n);
+  if (v < min || v > max) return `${holds}; "${text}" is outside that.`;
+  return undefined;
+}
+
+/** Grid text as a double or single value. Throws for text matValueProblem refuses. */
+function toFloat(text: string, className: string): number {
+  const n = readNumber(text);
+  // Most values need no more checks: only Inf, NaN, 0 and values a single cannot hold might be refused.
+  if (n !== undefined && n !== 0 && Number.isFinite(className === "single" ? Math.fround(n) : n)) return n;
+  const problem = matValueProblem(className, text);
+  if (problem) throw new Error(problem);
+  return n!;
+}
+
+/** Grid text as a value of an integer class. Throws for text matValueProblem refuses. */
+function toInteger(text: string, className: string): bigint {
+  const problem = matValueProblem(className, text);
+  if (problem) throw new Error(problem);
+  const s = text.trim();
+  return DIGITS.test(s) ? BigInt(s) : BigInt(readNumber(s)!);
 }
 
 /** Serialise one edited variable as an uncompressed miMATRIX element. */
@@ -485,10 +536,10 @@ function writeMatrix(le: boolean, v: MatVariable): Uint8Array {
         const p = i * fmt.size;
         switch (fmt.mi) {
           case miDOUBLE:
-            view.setFloat64(p, parseDouble(text), le);
+            view.setFloat64(p, toFloat(text, v.className), le);
             break;
           case miSINGLE:
-            view.setFloat32(p, parseDouble(text), le);
+            view.setFloat32(p, toFloat(text, v.className), le);
             break;
           case miINT8:
             view.setInt8(p, Number(toInteger(text, v.className)));

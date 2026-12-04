@@ -340,3 +340,100 @@ test(".mat: every flag bit survives a row insert, on a global logical and a glob
   assert.equal(after[0].flags, before[0].flags, `logical: flags ${before[0].flags.toString(16)} became ${after[0].flags.toString(16)}`);
   assert.equal(after[1].flags, before[1].flags, `char: flags ${before[1].flags.toString(16)} became ${after[1].flags.toString(16)}`);
 });
+
+// ------------------------------------------------------------ typed text a class cannot hold
+
+/** Open `bytes`, type `text` into sheet 0 (row, col), and return the session, the warnings and the posts it caused. */
+async function typeInto(bytes, text, row = 0, col = 0) {
+  const s = await h.open(bytes, "a.mat");
+  const warned = h.fake.warnings.length;
+  const posted = s.posts.length;
+  await s.edit(0, row, col, text);
+  return { s, warnings: h.fake.warnings.slice(warned).map((w) => w.message), posts: s.posts.slice(posted) };
+}
+
+test(".mat: a value typed with a decimal comma is refused with a message, and the grid shows the old value again", async () => {
+  const bytes = file(matrix("A", "double", [[7]]));
+  const { s, warnings, posts } = await typeInto(bytes, "1,5");
+  assert.equal(warnings.length, 1, "one message");
+  assert.match(warnings[0], /1,5/);
+  assert.match(warnings[0], /A\(1,1\)/);
+  assert.equal(s.doc.model.sheets[0].cells[0][0], "7", "the model keeps the old value");
+  assert.deepEqual(posts.at(-1), { type: "cells", sheet: 0, updates: [[0, 0, "7"]] }, "the grid is told to show 7 again");
+  assert.ok(same(await s.save(), bytes));
+});
+
+test(".mat: text that is not a number is refused in every numeric class", async () => {
+  for (const cls of Object.keys(CLASSES)) {
+    for (const text of ["abc", "1,5", "1.2.3", "12abc", "0x1G", "--1", "1e", "e5", "NaNa", "١٢"]) {
+      const { s, warnings } = await typeInto(file(matrix("A", cls, [[1]])), text);
+      assert.equal(warnings.length, 1, `${cls} "${text}": no message`);
+      assert.equal(s.doc.model.sheets[0].cells[0][0], "1", `${cls} "${text}" was taken`);
+    }
+  }
+});
+
+test(".mat: the usual ways of typing a number are taken as typed", async () => {
+  const cases = [
+    ["1.5", 1.5], ["-2", -2], ["+3", 3], [".5", 0.5], ["5.", 5], ["1e3", 1000], ["-1.5E-3", -0.0015], [" 42 ", 42],
+    ["Inf", Infinity], ["inf", Infinity], ["+Inf", Infinity], ["-Inf", -Infinity], ["-infinity", -Infinity], ["NaN", NaN], ["nan", NaN],
+    ["true", 1], ["false", 0], ["", 0], ["5e-324", 5e-324], ["1.7976931348623157e308", 1.7976931348623157e308],
+  ];
+  for (const [text, want] of cases) {
+    const { s, warnings } = await typeInto(file(matrix("A", "double", [[7]])), text);
+    assert.deepEqual(warnings, [], `"${text}" was refused`);
+    const got = readMat(await s.save())[0].values[0];
+    assert.ok(Object.is(got, want), `"${text}" saved as ${got}, not ${want}`);
+  }
+});
+
+test(".mat: a double or single too large or too small for its class is refused, not saved as Inf or 0", async () => {
+  for (const [cls, text] of [["double", "1e400"], ["double", "-1e309"], ["double", "1e-400"], ["single", "1e39"], ["single", "-3.5e38"], ["single", "1e-50"]]) {
+    const { s, warnings } = await typeInto(file(matrix("A", cls, [[1]])), text);
+    assert.equal(warnings.length, 1, `${cls} "${text}": no message`);
+    assert.equal(s.doc.model.sheets[0].cells[0][0], "1");
+  }
+  const { s, warnings } = await typeInto(file(matrix("A", "single", [[1]])), "0.1");
+  assert.deepEqual(warnings, [], "a single takes 0.1 at single precision");
+  assert.equal(readMat(await s.save())[0].values[0], Math.fround(0.1));
+});
+
+test(".mat: integer and logical classes refuse fractions, NaN, Inf and values out of range instead of rounding or clamping", async () => {
+  const refused = [
+    ["int8", "1.5"], ["int8", "128"], ["int8", "-129"], ["int8", "NaN"], ["int8", "Inf"], ["uint8", "-1"], ["uint8", "256"],
+    ["int16", "40000"], ["uint16", "0.5"], ["int32", "3e9"], ["uint32", "-0.5"], ["int64", "9223372036854775808"],
+    ["uint64", "18446744073709551616"], ["uint64", "1e19"], ["logical", "2"], ["logical", "-1"], ["logical", "0.5"], ["logical", "NaN"],
+  ];
+  for (const [cls, text] of refused) {
+    const { s, warnings } = await typeInto(file(matrix("A", cls, [[1]])), text);
+    assert.equal(warnings.length, 1, `${cls} "${text}": no message`);
+    assert.match(warnings[0], new RegExp(cls));
+    assert.equal(s.doc.model.sheets[0].cells[0][0], "1");
+  }
+  const taken = [
+    ["int8", "-128", -128], ["int8", "1e2", 100], ["uint8", "255", 255], ["int16", "-0", 0], ["int32", "+7", 7], ["logical", "true", 1], ["logical", "0", 0],
+    ["int64", "-9223372036854775808", -9223372036854775808n], ["uint64", "18446744073709551615", 18446744073709551615n], ["uint64", "1e3", 1000n],
+  ];
+  for (const [cls, text, want] of taken) {
+    const { s, warnings } = await typeInto(file(matrix("A", cls, [[1]])), text);
+    assert.deepEqual(warnings, [], `${cls} "${text}" was refused`);
+    assert.equal(readMat(await s.save())[0].values[0], want, `${cls} "${text}"`);
+  }
+});
+
+test(".mat: a paste with a cell its class cannot hold is refused whole, with a message", async () => {
+  const bytes = file(matrix("A", "int16", [[1, 2, 3], [4, 5, 6]]));
+  const s = await h.open(bytes, "a.mat");
+  const warned = h.fake.warnings.length;
+  const posted = s.posts.length;
+  await s.send({ type: "paste", sheet: 0, row: 0, col: 0, values: [["7", "8"], ["9", "x"]] });
+  const warnings = h.fake.warnings.slice(warned).map((w) => w.message);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /B2/);
+  assert.deepEqual(s.doc.model.sheets[0].cells, [["1", "2", "3"], ["4", "5", "6"]], "nothing pasted");
+  assert.equal(s.posts.at(-1)?.type, "init", "the grid gets the model again");
+  assert.ok(posted < s.posts.length);
+  // Cells the paste clips away are not checked: they are not pasted.
+  await s.send({ type: "paste", sheet: 0, row: 1, col: 2, values: [["60", "x"], ["y"]] });
+  assert.deepEqual(s.doc.model.sheets[0].cells, [["1", "2", "3"], ["4", "5", "60"]]);
+});

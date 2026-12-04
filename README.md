@@ -180,9 +180,13 @@ code --install-extension sheet-viewer-editor-0.5.2.vsix
   zeros, long IDs, `1.50`, and dates are never converted. A file saved without
   edits is byte-for-byte the same, including its BOM, line endings, and quoting.
 - **MATLAB `.mat`:** editable for real 2-D numeric, logical, and char arrays.
-  Each variable keeps its class on save (an `int32` stays `int32`, values are
-  rounded and saturated the way MATLAB casts them), and variables you did not edit
-  are written back byte-for-byte. Cells, structs, complex, sparse, and N-D arrays
+  Each variable keeps its class on save (an `int32` stays `int32`), and variables
+  you did not edit are written back byte-for-byte. A cell takes only what its
+  class holds as typed: `1.5`, `-2e3`, `Inf`, `-Inf` and `NaN` in a `double`, whole
+  numbers in range in an integer class, 0 and 1 (or `true` and `false`) in a
+  logical. Anything else, such as `1,5` with a decimal comma, a fraction in an
+  `int8` or `300` in a `uint8`, is refused with a message instead of being
+  rounded, clamped or saved as 0. An empty cell is saved as 0. Cells, structs, complex, sparse, and N-D arrays
   are shown read-only but are preserved untouched when you save. `.mat` files saved
   from MATLAB with `-v7.3` (HDF5) are not supported; re-save with `-v7` in MATLAB
   to use them here.

@@ -87,6 +87,11 @@ export class SheetDocument implements vscode.CustomDocument {
     this._onModelChanged.fire(undefined);
   }
 
+  /** Show `diff` in the webview without an edit: puts back cells it changed before an edit was refused. */
+  showCells(diff: CellsDiff): void {
+    this._onModelChanged.fire(diff);
+  }
+
   /** True when saving this document in place patches its original .xlsx/.xlsm package. */
   get keepsPackage(): boolean {
     return !!this.model.xlsx && this.model.xlsx.fileType === this.model.fileType;
@@ -280,6 +285,14 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     if (!sheet || !sheet.editable) return;
     const before = sheet.cells[row]?.[col] ?? "";
     if (before === value) return;
+    // A .mat cell takes only what its class can hold as typed; the grid shows the old value again.
+    const problem = workbook().matCellProblem(doc.model, si, row, col, value);
+    if (problem) {
+      void vscode.window.showWarningMessage(problem);
+      if (row < sheet.cells.length && col < sheet.cells[row].length) doc.showCells({ sheet: si, updates: [[row, col, before]] });
+      else doc.notifyModelChanged();
+      return;
+    }
     // Workbooks stay rectangular; CSV rows keep their own length.
     const rectangular = doc.model.fileType !== "csv" && doc.model.fileType !== "tsv";
     // The step finds its sheet when it runs: after File: Revert, doc.model is a new model.
@@ -331,6 +344,12 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       block.push(line);
     }
     if (block.length === 0) return;
+    const problem = workbook().matPasteProblem(doc.model, si, row, col, block);
+    if (problem) {
+      void vscode.window.showWarningMessage(problem);
+      doc.notifyModelChanged();
+      return;
+    }
 
     // A .mat variable keeps its size: paste is clipped to it.
     // The undo step keeps only the overwritten block, not copies of the sheet.

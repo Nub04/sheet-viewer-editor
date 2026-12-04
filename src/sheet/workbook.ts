@@ -4,7 +4,7 @@
 // SheetJS.
 import * as XLSX from "xlsx";
 import { parseDelimited, serializeDelimited, encodeText, representable, countStrayBytes, DelimitedFormat, DelimitedSource, TextEncodingName } from "./csv";
-import { MatFile, MatVariable, parseMat, writeMat } from "./mat";
+import { MatFile, MatVariable, matValueProblem, parseMat, writeMat } from "./mat";
 import { SheetMove, movedFormula } from "./formulaText";
 import {
   CellContent,
@@ -1100,6 +1100,40 @@ function parseMatModel(bytes: Uint8Array): Model {
   // kept as they are: a save replaces v.data, it never changes it in place.
   const original = vars.map((v) => v.data);
   return { fileType: "mat", sheets, mat: { file, sheetVars: vars, original } };
+}
+
+/**
+ * Why `text` typed at (row, col) of sheet `si` of a .mat file cannot be
+ * stored there, or undefined when it can (or the file is not a .mat).
+ */
+export function matCellProblem(model: Model, si: number, row: number, col: number, text: string): string | undefined {
+  const v = model.fileType === "mat" ? model.mat?.sheetVars[si] : undefined;
+  if (!v || !v.editable || v.className === "char") return undefined;
+  const problem = matValueProblem(v.className, text);
+  return problem && `Sheet Editor did not change ${v.name}(${row + 1},${col + 1}): ${problem}`;
+}
+
+/**
+ * Why a paste of `block` at (row, col) of sheet `si` of a .mat file cannot
+ * be taken, or undefined. Only the cells the paste keeps are checked: it is
+ * clipped to the variable (see pasteStep).
+ */
+export function matPasteProblem(model: Model, si: number, row: number, col: number, block: string[][]): string | undefined {
+  const v = model.fileType === "mat" ? model.mat?.sheetVars[si] : undefined;
+  const cells = model.sheets[si]?.cells;
+  if (!v || !v.editable || v.className === "char" || !cells) return undefined;
+  const refs: string[] = [];
+  let first: string | undefined;
+  for (let i = 0; i < block.length && row + i < cells.length; i++) {
+    const width = cells[row + i].length;
+    for (let j = 0; j < block[i].length && col + j < width; j++) {
+      const problem = matValueProblem(v.className, block[i][j]);
+      if (!problem) continue;
+      first ??= problem;
+      refs.push(XLSX.utils.encode_cell({ r: row + i, c: col + j }));
+    }
+  }
+  return first && `Sheet Editor did not paste into ${v.name}: ${refs.length === 1 ? "cell" : "cells"} ${cellList(refs)} would not hold what was pasted there. ${first}`;
 }
 
 /** True when two grids have the same rows, each of the same length and text. */
