@@ -278,7 +278,7 @@ function escapeText(text: string): string {
  */
 function escapeStringValue(text: string): string {
   const marked = text
-    .replace(/_(?=x[0-9A-Fa-f]{4}_)/g, "_x005F_")
+    .replace(/_(?=[xX][0-9A-Fa-f]{4}_)/g, "_x005F_")
     .replace(ESCAPABLE_CONTROL, (ch) => `_x${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}_`);
   return escapeText(marked);
 }
@@ -296,7 +296,7 @@ function decodeEntities(text: string): string {
 
 /** Decode Excel's _xHHHH_ escapes, as SheetJS does for sheet names. */
 function decodeExcelEscapes(text: string): string {
-  return text.replace(/_x([0-9A-Fa-f]{4})_/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+  return text.replace(/_x([0-9A-Fa-f]{4})_/gi, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)));
 }
 
 function columnNumber(letters: string): number {
@@ -565,30 +565,57 @@ export function readParts(bytes: Uint8Array, names: (string | null | undefined)[
   }
 }
 
-// ------------------------------------------------------- carriage returns
+// ------------------------------------------------------- text SheetJS misreads
 
 /** A carriage return written as Excel's escape or as a character reference. */
 const CR_ESCAPE = /_x000[dD]_|&#0*13;|&#[xX]0*[dD];/;
+/** Any of Excel's _xHHHH_ escapes (the readers take either case), or a carriage return reference. */
+const ANY_ESCAPE = /_[xX][0-9A-Fa-f]{4}_|&#0*13;|&#[xX]0*[dD];/;
+
+/**
+ * XML with its comments taken out and each CDATA section replaced by a
+ * placeholder (U+0000, its number, U+0000), so the structure can be read
+ * with regular expressions; `text()` decodes character data, the sections'
+ * text as it is and the rest with its entities and _xHHHH_ escapes.
+ */
+function withoutCdata(xml: string): { xml: string; text: (raw: string) => string } {
+  if (!xml.includes("<![CDATA[") && !xml.includes("<!--")) return { xml, text: (raw) => decodeExcelEscapes(decodeEntities(raw)) };
+  const sections: string[] = [];
+  const out = xml.replace(/<!\[CDATA\[([\s\S]*?)\]\]>|<!--[\s\S]*?-->/g, (m, cdata: string | undefined) => {
+    if (cdata === undefined) return "";
+    sections.push(cdata);
+    return `\u0000${sections.length - 1}\u0000`;
+  });
+  return {
+    xml: out,
+    text: (raw) =>
+      raw
+        .split(/\u0000(\d+)\u0000/)
+        .map((part, i) => (i % 2 ? sections[Number(part)] : decodeExcelEscapes(decodeEntities(part))))
+        .join(""),
+  };
+}
 
 /** The text of a shared string item or inline string: its <t> runs, without phonetic runs, decoded. */
-function stringItemText(xml: string): string {
+function stringItemText(xml: string, text: (raw: string) => string): string {
   const body = xml.replace(/<(\w+:)?rPh\b[\s\S]*?<\/\1rPh>/g, "");
-  let text = "";
+  let out = "";
   const T_RE = /<(\w+:)?t\b[^>]*?(?:\/>|>([\s\S]*?)<\/\1t>)/g;
-  for (let m = T_RE.exec(body); m; m = T_RE.exec(body)) text += m[2] ?? "";
-  return decodeExcelEscapes(decodeEntities(text));
+  for (let m = T_RE.exec(body); m; m = T_RE.exec(body)) out += text(m[2] ?? "");
+  return out;
 }
 
 /**
- * The text of each string cell that holds a carriage return, as Excel reads
- * it. SheetJS's reader turns a CR LF in cell text into LF, so these are the
- * cells it reads wrongly. `byText`: for shared strings, the text SheetJS
- * read (with LF) to the text with its CRs, for each string cell that reads
- * so; used when `strings`, the shared strings as SheetJS read them, shows
- * that no other shared string reads the same. Otherwise, and for inline
- * strings and string results, `texts`: per sheet, "row:col" (zero-based) to
- * text, from the sheet XML. `unreadable` is set when a part has a carriage
- * return this scan cannot place (comments or CDATA, a cell without a reference).
+ * The text of each string cell SheetJS reads wrongly, as Excel reads it:
+ * SheetJS turns a CR LF in cell text into LF, and decodes the _xHHHH_
+ * escapes of a string value (t="str") twice, so "_x005F_x0041_" reads as
+ * "A". `byText`: for shared strings with a CR, the text SheetJS read (with
+ * LF) to the text with its CRs; used when `strings`, the shared strings as
+ * SheetJS read them, shows that no other shared string reads the same.
+ * Otherwise, and for inline strings and string values, `texts`: per sheet,
+ * "row:col" (zero-based) to text, from the sheet XML, with cells and rows
+ * without a reference placed after the one before. `unreadable` is set when
+ * such a cell cannot be placed or a part cannot be read.
  */
 export function carriageReturnTexts(
   files: Map<string, Uint8Array>,
@@ -598,37 +625,34 @@ export function carriageReturnTexts(
   let unreadable = false;
   const texts = layout.sheetParts.map(() => new Map<string, string>());
   const byText = new Map<string, string>();
-  const has = (data: Uint8Array) => hasAscii(data, "_x000") || hasAscii(data, "&#");
+  const has = (data: Uint8Array) => hasAscii(data, "_x") || hasAscii(data, "_X") || hasAscii(data, "&#");
   // Shared strings with a carriage return, by index: only the items around each escaped CR are read.
   const shared = new Map<number, string>();
   const sstData = layout.sharedStringsPart ? files.get(layout.sharedStringsPart) : undefined;
   try {
-    if (sstData && has(sstData)) {
-      const xml = decodeXml(sstData, layout.sharedStringsPart!);
+    if (sstData && (hasAscii(sstData, "_x000") || hasAscii(sstData, "&#"))) {
+      const { xml, text } = withoutCdata(decodeXml(sstData, layout.sharedStringsPart!));
       if (CR_ESCAPE.test(xml)) {
-        if (xml.includes("<![CDATA[") || xml.includes("<!--")) unreadable = true;
-        else {
-          const SI_START = /<(?:\w+:)?si[\s>/]/g;
-          const CR_ALL = new RegExp(CR_ESCAPE.source, "g");
-          let index = -1;
-          let itemStart = -1;
-          for (let m = CR_ALL.exec(xml); m; m = CR_ALL.exec(xml)) {
-            // Count items up to the one this CR is in.
-            for (let s = SI_START.exec(xml); s; s = SI_START.exec(xml)) {
-              if (s.index > m.index) {
-                SI_START.lastIndex = s.index;
-                break;
-              }
-              index++;
-              itemStart = s.index;
+        const SI_START = /<(?:\w+:)?si[\s>/]/g;
+        const CR_ALL = new RegExp(CR_ESCAPE.source, "g");
+        let index = -1;
+        let itemStart = -1;
+        for (let m = CR_ALL.exec(xml); m; m = CR_ALL.exec(xml)) {
+          // Count items up to the one this CR is in.
+          for (let st = SI_START.exec(xml); st; st = SI_START.exec(xml)) {
+            if (st.index > m.index) {
+              SI_START.lastIndex = st.index;
+              break;
             }
-            if (itemStart < 0 || shared.has(index)) continue;
-            const close = /<\/(?:\w+:)?si>/g;
-            close.lastIndex = itemStart;
-            const end = close.exec(xml);
-            if (!end) continue;
-            shared.set(index, stringItemText(xml.slice(itemStart, end.index).replace(/^<[^>]*>/, "")));
+            index++;
+            itemStart = st.index;
           }
+          if (itemStart < 0 || shared.has(index)) continue;
+          const close = /<\/(?:\w+:)?si>/g;
+          close.lastIndex = itemStart;
+          const end = close.exec(xml);
+          if (!end) continue;
+          shared.set(index, stringItemText(xml.slice(itemStart, end.index).replace(/^<[^>]*>/, ""), text));
         }
       }
     }
@@ -639,7 +663,7 @@ export function carriageReturnTexts(
   let sharedInXml = shared.size > 0;
   if (sharedInXml && strings) {
     const lf = new Map<string, string>();
-    for (const text of shared.values()) if (text.includes("\r")) lf.set(text.replace(/\r\n/g, "\n"), text);
+    for (const t of shared.values()) if (t.includes("\r")) lf.set(t.replace(/\r\n/g, "\n"), t);
     const crItems = new Set([...shared.keys()]);
     const clash = strings.some((t, i) => !crItems.has(i) && lf.has(t));
     if (!clash) {
@@ -653,36 +677,47 @@ export function carriageReturnTexts(
     const local = has(data);
     if (!sharedInXml && !local) return;
     try {
-      const xml = decodeXml(data, part!);
-      // Inline strings and string results ("str") hold their own text.
-      if (!sharedInXml && !CR_ESCAPE.test(xml)) return;
-      if (xml.includes("<![CDATA[") || xml.includes("<!--")) {
-        unreadable = true;
-        return;
-      }
+      const { xml, text } = withoutCdata(decodeXml(data, part!));
+      // Inline strings and string values hold their own text.
+      if (!sharedInXml && !ANY_ESCAPE.test(xml)) return;
+      const ROW_RE = /<(\w+:)?row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1row>)/g;
       const C_RE = /<(\w+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1c>)/g;
-      for (let m = C_RE.exec(xml); m; m = C_RE.exec(xml)) {
-        if (!sharedInXml && !CR_ESCAPE.test(m[3] ?? "")) continue;
-        const attrs = parseAttributes(m[2]);
-        const type = attrIn(attrs, "t");
-        if (type !== "s" && type !== "inlineStr" && type !== "str") continue;
-        const body = m[3] ?? "";
-        let text: string | undefined;
-        if (type === "s") {
-          const v = /<(?:\w+:)?v>\s*(\d+)\s*</.exec(body);
-          text = v ? shared.get(Number(v[1])) : undefined;
-        } else if (CR_ESCAPE.test(body)) {
-          // A string result keeps its formula, which is read from the formula itself, so only the value is fixed.
-          const is = type === "inlineStr" ? /<(\w+:)?is\b[^>]*>([\s\S]*?)<\/\1is>/.exec(body) : /<(\w+:)?v\b[^>]*>([\s\S]*?)<\/\1v>/.exec(body);
-          text = is ? (type === "inlineStr" ? stringItemText(is[2]) : decodeExcelEscapes(decodeEntities(is[2]))) : undefined;
+      let row = 0;
+      for (let rm = ROW_RE.exec(xml); rm; rm = ROW_RE.exec(xml)) {
+        const rowAttr = attrIn(parseAttributes(rm[2]), "r");
+        const rowNumber = rowAttr === undefined ? row + 1 : /^\d+$/.test(rowAttr) ? Number(rowAttr) : -1;
+        row = rowNumber;
+        let col = 0;
+        const cellsXml = rm[3] ?? "";
+        C_RE.lastIndex = 0;
+        for (let m = C_RE.exec(cellsXml); m; m = C_RE.exec(cellsXml)) {
+          const attrs = parseAttributes(m[2]);
+          const refAttr = attrIn(attrs, "r");
+          const ref = refAttr === undefined ? (row > 0 ? { row, col: col + 1 } : null) : parseCellRef(refAttr);
+          col = ref ? ref.col : -1;
+          const body = m[3] ?? "";
+          const type = attrIn(attrs, "t");
+          let found: string | undefined;
+          if (type === "s" && sharedInXml) {
+            const v = /<(?:\w+:)?v>\s*(\d+)\s*</.exec(body);
+            found = v ? shared.get(Number(v[1])) : undefined;
+            if (found !== undefined && !found.includes("\r")) found = undefined;
+          } else if (type === "inlineStr" && CR_ESCAPE.test(body)) {
+            const is = /<(\w+:)?is\b[^>]*>([\s\S]*?)<\/\1is>/.exec(body);
+            found = is ? stringItemText(is[2], text) : undefined;
+            if (found !== undefined && !found.includes("\r")) found = undefined;
+          } else if (type === "str" && ANY_ESCAPE.test(body)) {
+            // A string value: decoded once. One with a formula shows the formula, read from the formula itself.
+            const v = /<(\w+:)?v\b[^>]*>([\s\S]*?)<\/\1v>/.exec(body);
+            found = v ? text(v[2]) : undefined;
+          }
+          if (found === undefined) continue;
+          if (!ref || row < 1) {
+            unreadable = true;
+            continue;
+          }
+          texts[si].set(`${ref.row - 1}:${ref.col - 1}`, found);
         }
-        if (text === undefined || !text.includes("\r")) continue;
-        const ref = parseCellRef(attrIn(attrs, "r"));
-        if (!ref) {
-          unreadable = true;
-          continue;
-        }
-        texts[si].set(`${ref.row - 1}:${ref.col - 1}`, text);
       }
     } catch {
       unreadable = true;

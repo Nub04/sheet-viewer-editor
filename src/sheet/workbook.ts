@@ -796,9 +796,11 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
       setFormula(r, c, text, data[r]?.[c]);
     }
     formulas.push(rawFormulas);
+    // A plain string cell SheetJS read wrongly (see carriageReturnTexts): its text from the XML.
     for (const [key, text] of lineBreaks?.texts[si] ?? []) {
       const [r, c] = key.split(":").map(Number);
-      if (cells[r]?.[c] === text.replace(/\r\n/g, "\n")) cells[r][c] = text;
+      const cell = data[r]?.[c];
+      if (cell?.t === "s" && cell.f == null && cells[r]?.[c] === cell.v) cells[r][c] = text;
     }
     if (lineBreaks?.byText.size) {
       const byText = lineBreaks.byText;
@@ -1923,7 +1925,7 @@ function formulaResult(v: unknown): FormulaResult {
  * (and CR LF) into a line feed.
  */
 function escapeEncodedUnderscores(text: string): string {
-  const escaped = text.replace(/_(?=x[0-9A-Fa-f]{4}_)/g, "_x005F_");
+  const escaped = text.replace(/_(?=[xX][0-9A-Fa-f]{4}_)/g, "_x005F_");
   return escaped.includes("\r") ? escaped.replace(/\r/g, "_x000D_") : escaped;
 }
 

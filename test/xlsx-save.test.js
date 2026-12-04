@@ -1024,7 +1024,7 @@ test("Save As .ods asks before a cell's CR or control character is lost, and nam
 });
 
 test("a rebuild says so when an .xlsx cell's carriage return could not be read", async () => {
-  const sheet = `${DECL}<worksheet xmlns="${MAIN}"><sheetData><!-- note --><row r="1"><c r="A1" t="inlineStr"><is><t>a_x000D_\nb</t></is></c></row></sheetData></worksheet>`;
+  const sheet = `${DECL}<worksheet xmlns="${MAIN}"><sheetData><row r="1"><c r="1A" t="inlineStr"><is><t>a_x000D_\nb</t></is></c></row></sheetData></worksheet>`;
   const s = await h.open(book({ sheet }), "a.xlsx");
   h.fake.warnings.length = 0;
   await s.saveAs("b.xlsb");
@@ -1101,6 +1101,23 @@ test("text like _x0041_, in any case and run together, reads back as written fro
   escapeFuzz(["ods"], ["ods", "csv"], 777);
 });
 
+test("text like _x0041_, in any case and run together, reads back as written from an .xlsx", () => {
+  escapeFuzz(["xlsx", "xlsb", "xls", "ods"], ["xlsx"], 778);
+  // An .ods an earlier version wrote a CR into holds the text _x000d_, which stays that text in an .xlsx.
+  const wb = h.workbook;
+  const ods = wb.parseModel(wb.serializeModel(wb.retarget(wb.parseModel(new TextEncoder().encode('"a\rb"\n'), "csv"), "ods")).bytes, "ods");
+  assert.equal(ods.sheets[0].cells[0][0], "a_x000d_b");
+  assert.equal(wb.parseModel(wb.serializeModel(wb.retarget(ods, "xlsx")).bytes, "xlsx").sheets[0].cells[0][0], "a_x000d_b");
+});
 
+test("text like _x0041_ typed into an .xlsx and saved in place reads back as typed", async () => {
+  const values = escapeLikeStrings(60, 4242);
+  const src = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(src, XLSX.utils.aoa_to_sheet([[1]]), "S");
+  const s = await h.open(new Uint8Array(XLSX.write(src, { type: "array", bookType: "xlsx" })), "a.xlsx");
+  for (let i = 0; i < values.length; i++) await s.edit(0, i, 0, values[i]);
+  const back = h.workbook.parseModel(await s.save(), "xlsx");
+  values.forEach((v, i) => assert.equal(back.sheets[0].cells[i][0], v, JSON.stringify(v)));
+});
 
 
