@@ -1619,8 +1619,29 @@ function truncatedNote(refs: string[]): string | undefined {
   return `Sheet Editor cut ${refs.length} cell(s) to Excel's limit of 32,767 characters: ${shown}${more}.`;
 }
 
-/** Warning text for cells whose unpaired surrogates the format cannot store. */
-function brokenNote(refs: string[], fileType: FileType): string | undefined {
+/** Characters an .ods cell cannot keep: a carriage return, and the control characters XML cannot hold. */
+const ODS_LOST_CHAR = /[\x00-\x08\x0b-\x0d\x0e-\x1f\ufffe\uffff]/;
+
+/**
+ * Warning text for cells whose unpaired surrogates the format cannot store;
+ * keys ending in NUL "control" are .ods cells with a carriage return or a control character.
+ */
+function brokenNote(keys: string[], fileType: FileType): string | undefined {
+  const controls = keys.filter((k) => k.endsWith("\u0000control")).map(refOf);
+  const refs = keys.filter((k) => !k.endsWith("\u0000control"));
+  const parts: string[] = [];
+  if (controls.length) {
+    parts.push(
+      `Cell(s) ${cellList(controls)} hold a carriage return or another control character, which an .ods file cannot hold: ` +
+        'saving writes each as text such as "_x000d_", and other programs read a carriage return there as a space.',
+    );
+  }
+  const strays = strayNote(refs, fileType);
+  if (strays) parts.push(strays);
+  return parts.length ? parts.join(" ") : undefined;
+}
+
+function strayNote(refs: string[], fileType: FileType): string | undefined {
   if (refs.length === 0) return undefined;
   const what = `Cell(s) ${cellList(refs)} hold bytes that are not valid UTF-8, or a broken character, shown as \ufffd. `;
   if (fileType === "xls" || fileType === "xlsb") {
@@ -1803,6 +1824,8 @@ function rewriteWorkbook(
       if (raw === "") return null;
       // XML text cannot hold an unpaired surrogate, and SheetJS writes U+FFFD for it; .xls and .xlsb store it as it is.
       if (!representable(raw, "utf-8")) broken.push(`${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`);
+      // An .ods holds no carriage return (ODF reads it as a space) or other control character, and SheetJS writes each as text such as "_x000d_".
+      if (model.fileType === "ods" && ODS_LOST_CHAR.test(raw)) broken.push(`${sheet.name}!${XLSX.utils.encode_cell({ r, c })}\u0000control`);
       const v = typedValue(clampText(raw, () => `${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`, truncated));
       // Text from a CSV stored as a number or TRUE/FALSE that does not read back as that text ("007", " 9", "1e3", "true").
       if (fromText && typeof v !== "string" && (typeof v === "number" ? String(v) : v ? "TRUE" : "FALSE") !== raw) {

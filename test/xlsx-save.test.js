@@ -969,3 +969,25 @@ test("Save As .csv says the true/false cells are written as TRUE and FALSE", asy
   assert.match(notes[0].message, /A1/);
   assert.doesNotMatch(notes[0].message, /B1/);
 });
+
+// ---- text the SheetJS readers and writers change: CR in .xlsx, _xHHHH_, U+FEFF and controls in .ods
+
+const xmlOf = (bytes, re) =>
+  Object.entries(unzipSync(bytes))
+    .filter(([k]) => re.test(k))
+    .map(([, v]) => Buffer.from(v).toString("utf8"))
+    .join("");
+
+
+
+test("Save As .ods asks before a cell's CR or control character is lost, and names the cell", async () => {
+  const s = await h.open(new TextEncoder().encode('"a\rb",ok,"c\u0001d"\n'), "a.csv");
+  const out = path.join(h.tmp, `${Math.random().toString(36).slice(2)}-b.ods`);
+  h.fake.warnings.length = 0;
+  h.fake.answers.push(undefined);
+  await assert.rejects(s.provider.saveCustomDocumentAs(s.doc, s.doc.uri.constructor.file(out)), /cancel/i);
+  assert.equal(fs.existsSync(out), false, "nothing written on No");
+  const asked = h.fake.warnings.filter((w) => w.modal);
+  assert.equal(asked.length, 1);
+  assert.match(asked[0].message, /A1, (CSV!)?C1/);
+});
