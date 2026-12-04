@@ -1,0 +1,232 @@
+"use strict";
+// Zip writes: Word saves (src/docx/zip.ts replaceEntries, and the rebuild
+// fallback) and .xlsx patches (src/sheet/zipPackage.ts). Every saved archive is checked entry by entry
+// (local header against central record, CRC and size against the inflated
+// data) by the reader below, and then opened with Python's zipfile.
+// The CRC fallback for hosts without zlib.crc32 (Node before 20.15 / 22.2;
+// package.json allows VS Code ^1.75, whose Node is older) is compared
+// against the native one.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const zlib = require("zlib");
+const { execFileSync } = require("child_process");
+const { strToU8 } = require("fflate");
+const { loadTs } = require("./helpers/bundle.js");
+const { para, run, buildDocx } = require("./docx-fixtures.js");
+const fx = require("./xlsx-fixtures.js");
+
+const edit = require("../dist/docxedit.js");
+const wb = require("../dist/workbook.js");
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sve-holes-zip-"));
+test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+// ------------------------------------------------------------ independent checks
+
+/** Bitwise CRC-32, as slow and obvious as possible. */
+function slowCrc(data) {
+  let c = 0xffffffff;
+  for (const b of data) {
+    c ^= b;
+    for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1;
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/** Walk the central directory; check each local header, CRC and sizes. Returns entry names. */
+function verifyZip(bytes) {
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let end = -1;
+  for (let i = bytes.length - 22; i >= 0; i--) if (v.getUint32(i, true) === 0x06054b50) { end = i; break; }
+  assert.ok(end >= 0, "no end of central directory");
+  const count = v.getUint16(end + 10, true);
+  const cdSize = v.getUint32(end + 12, true);
+  const cdOffset = v.getUint32(end + 16, true);
+  assert.equal(cdOffset + cdSize, end, "central directory size/offset");
+  const names = [];
+  let p = cdOffset;
+  for (let i = 0; i < count; i++) {
+    assert.equal(v.getUint32(p, true), 0x02014b50, "central signature");
+    const flags = v.getUint16(p + 8, true);
+    const method = v.getUint16(p + 10, true);
+    const crc = v.getUint32(p + 16, true);
+    const csize = v.getUint32(p + 20, true);
+    const size = v.getUint32(p + 24, true);
+    const nlen = v.getUint16(p + 28, true);
+    const elen = v.getUint16(p + 30, true);
+    const clen = v.getUint16(p + 32, true);
+    const off = v.getUint32(p + 42, true);
+    const name = Buffer.from(bytes.subarray(p + 46, p + 46 + nlen)).toString("utf8");
+    names.push(name);
+    assert.equal(v.getUint32(off, true), 0x04034b50, `${name}: local signature`);
+    const lflags = v.getUint16(off + 6, true);
+    assert.equal(v.getUint16(off + 8, true), method, `${name}: local method`);
+    assert.equal(Buffer.from(bytes.subarray(off + 30, off + 30 + v.getUint16(off + 26, true))).toString("utf8"), name, `${name}: local name`);
+    if (!(lflags & 8)) {
+      assert.equal(v.getUint32(off + 14, true), crc, `${name}: local crc`);
+      assert.equal(v.getUint32(off + 18, true), csize, `${name}: local compressed size`);
+      assert.equal(v.getUint32(off + 22, true), size, `${name}: local size`);
+    }
+    const data = bytes.subarray(off + 30 + v.getUint16(off + 26, true) + v.getUint16(off + 28, true));
+    const raw = data.subarray(0, csize);
+    const plain = method === 0 ? raw : zlib.inflateRawSync(raw);
+    assert.equal(plain.length, size, `${name}: size`);
+    assert.equal(slowCrc(plain), crc, `${name}: crc`);
+    p += 46 + nlen + elen + clen;
+  }
+  assert.equal(p, end);
+  return names;
+}
+
+function python() {
+  try {
+    execFileSync("python3", ["-I", "-c", "import zipfile"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+const HAVE_PY = python();
+
+/** Open with Python's zipfile: testzip() reads every member and checks its CRC. */
+function pythonCheck(bytes) {
+  const file = path.join(tmp, `${Math.random().toString(36).slice(2)}.zip`);
+  fs.writeFileSync(file, bytes);
+  const code = [
+    "import sys, zipfile",
+    "z = zipfile.ZipFile(sys.argv[1])",
+    "bad = z.testzip()",
+    "assert bad is None, 'bad member: %r' % bad",
+    "print(len(z.infolist()))",
+  ].join("\n");
+  return Number(execFileSync("nice", ["-n", "19", "python3", "-I", "-c", code, file], { encoding: "utf8" }).trim());
+}
+
+/** Rebuild a zip with Python in a given style: data descriptors, stored members, comment, extra fields. */
+function pythonZip(entries, { stream = false, stored = [], comment = "" } = {}) {
+  const dir = fs.mkdtempSync(path.join(tmp, "src-"));
+  const listing = [];
+  for (const name of Object.getOwnPropertyNames(entries)) {
+    const data = entries[name];
+    const f = path.join(dir, String(listing.length));
+    fs.writeFileSync(f, data);
+    listing.push([name, f]);
+  }
+  const out = path.join(tmp, `${Math.random().toString(36).slice(2)}.zip`);
+  const code = `
+import sys, json, zipfile, io
+listing, out, stream, stored, comment = json.loads(sys.argv[1])
+class NoSeek(io.RawIOBase):
+    def __init__(self, f): self.f = f
+    def writable(self): return True
+    def write(self, b): return self.f.write(b)
+with open(out, "wb") as raw:
+    target = NoSeek(raw) if stream else raw
+    with zipfile.ZipFile(target, "w") as z:
+        z.comment = comment.encode()
+        for name, f in listing:
+            info = zipfile.ZipInfo(name, (2024, 1, 2, 3, 4, 6))
+            info.compress_type = zipfile.ZIP_STORED if name in stored else zipfile.ZIP_DEFLATED
+            info.extra = b"\\x75\\x78\\x0b\\x00\\x01\\x04\\xe8\\x03\\x00\\x00\\x04\\xe8\\x03\\x00\\x00"
+            z.writestr(info, open(f, "rb").read())
+`;
+  execFileSync("nice", ["-n", "19", "python3", "-I", "-c", code, JSON.stringify([listing, out, stream, stored, comment])]);
+  return new Uint8Array(fs.readFileSync(out));
+}
+
+const BODY = para(run("First paragraph")) + para(run("Second paragraph"));
+const PICTURE = new Uint8Array(200_000).map((_, i) => (i * 7919) & 0xff);
+const docxEntries = () => {
+  const { unzipSync } = require("fflate");
+  return unzipSync(buildDocx(BODY, { "word/media/image1.png": PICTURE }));
+};
+
+// ------------------------------------------------------------ Word saves
+
+test("docx save (fast path) produces an archive whose every entry checks out, in node and in Python", async () => {
+  const bytes = buildDocx(BODY, { "word/media/image1.png": PICTURE });
+  const out = await edit.applyEdits(bytes, { 0: "First paragraph, edited" });
+  const names = verifyZip(out);
+  assert.deepEqual(names, verifyZip(bytes));
+  assert.equal((await edit.listParas(out))[0].text, "First paragraph, edited");
+  if (HAVE_PY) assert.equal(pythonCheck(out), names.length);
+});
+
+test("docx save of an archive with data descriptors, stored members, extra fields and a comment", { skip: !HAVE_PY && "python3 not found" }, async () => {
+  for (const stream of [false, true]) {
+    const bytes = pythonZip(docxEntries(), { stream, stored: ["word/media/image1.png", "word/document.xml"], comment: "kept?" });
+    verifyZip(bytes);
+    const out = await edit.applyEdits(bytes, { 1: "Second paragraph, edited" });
+    const names = verifyZip(out);
+    assert.equal(pythonCheck(out), names.length);
+    assert.equal((await edit.listParas(out))[1].text, "Second paragraph, edited");
+    assert.ok(Buffer.from(out).includes(Buffer.from("kept?")), "archive comment kept");
+  }
+});
+
+test("docx save through the rebuild fallback (junk before the central directory end) checks out", async () => {
+  const good = buildDocx(BODY, { "word/media/image1.png": PICTURE });
+  const v = new DataView(good.buffer, good.byteOffset, good.byteLength);
+  let eocd = good.length - 22;
+  while (v.getUint32(eocd, true) !== 0x06054b50) eocd--;
+  // Eight junk bytes between the central directory and its end record: replaceEntries
+  // sees cdOffset + cdSize !== end and returns undefined, so rebuildPackage runs.
+  const bytes = new Uint8Array(Buffer.concat([Buffer.from(good.subarray(0, eocd)), Buffer.from("JUNKJUNK"), Buffer.from(good.subarray(eocd))]));
+  const out = await edit.applyEdits(bytes, { 0: "Edited" });
+  const names = verifyZip(out);
+  assert.equal(names.length, 6);
+  assert.equal((await edit.listParas(out))[0].text, "Edited");
+  if (HAVE_PY) assert.equal(pythonCheck(out), 6);
+});
+
+// ------------------------------------------------------------ .xlsx patches (ZipPackage.write)
+
+test("xlsx patch save produces an archive whose every entry checks out, in node and in Python", async () => {
+  // SheetJS itself cannot open a stored member that has a data descriptor, so the streamed variant deflates everything.
+  const variants = [fx.buildWorkbook({ macro: true, table: true })];
+  if (HAVE_PY) {
+    variants.push(pythonZip(fx.entriesOf(fx.buildWorkbook()), { stream: true }));
+    variants.push(pythonZip(fx.entriesOf(fx.buildWorkbook()), { stored: ["xl/styles.xml", "xl/worksheets/sheet1.xml"], comment: "c" }));
+  }
+  for (const bytes of variants) {
+    if (!bytes) continue;
+    const model = wb.parseModel(bytes, "xlsx");
+    model.sheets[0].cells[1][0] = "42";
+    const out = wb.serializeModel(model).bytes;
+    assert.ok(!Buffer.from(out).equals(Buffer.from(bytes)));
+    const names = verifyZip(out);
+    if (HAVE_PY) assert.equal(pythonCheck(out), names.length);
+    assert.equal(wb.parseModel(out, "xlsx").sheets[0].cells[1][0], "42");
+  }
+});
+
+// ------------------------------------------------------------ CRC without zlib.crc32
+
+test("the table CRC used when zlib.crc32 is missing matches the native one and a bitwise one", () => {
+  const native = zlib.crc32;
+  const samples = [new Uint8Array(0), strToU8("123456789"), new Uint8Array(70_000).map((_, i) => (i * 31 + 7) & 0xff), new Uint8Array([0xff, 0xff, 0xff, 0xff])];
+  delete zlib.crc32;
+  let docxZip, sheetZip;
+  try {
+    docxZip = loadTs("src/docx/zip.ts");
+    sheetZip = loadTs("src/sheet/zipPackage.ts");
+  } finally {
+    if (native) zlib.crc32 = native;
+  }
+  // Count native calls from here on: the modules loaded above must not make any.
+  let nativeCalls = 0;
+  if (native) zlib.crc32 = (...a) => (nativeCalls++, native(...a));
+  for (const s of samples) {
+    const want = slowCrc(s);
+    if (s.length === 9) assert.equal(want, 0xcbf43926); // the standard check value of "123456789"
+    if (native) assert.equal(native(s) >>> 0, want);
+    // Loaded without zlib.crc32, so these run the table code.
+    assert.equal(docxZip.crc32(s), want);
+    assert.equal(sheetZip.crc32(s), want);
+  }
+  assert.equal(nativeCalls, 0, "the table code ran, not zlib.crc32");
+  if (native) zlib.crc32 = native;
+});
