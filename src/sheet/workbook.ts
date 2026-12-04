@@ -702,43 +702,47 @@ function odsForSheetJS(bytes: Uint8Array): Uint8Array {
   const view = Buffer.from(content.buffer, content.byteOffset, content.byteLength);
   const leads = [[0x5f, 0x78], [0x5f, 0x58], [0x26, 0x23], [0xc2, 0xa0], [0xe1, 0x9a], [0xe2, 0x80], [0xe2, 0x81], [0xe3, 0x80], [0xef, 0xbb]];
   if (!leads.some((l) => view.indexOf(Buffer.from(l)) >= 0)) return bytes;
-  const xml = new TextDecoder().decode(content);
+  // Read byte for byte (Latin-1), so offsets are byte offsets and the parts not changed are copied as bytes.
+  const xml = view.toString("latin1");
   // Only the text of paragraphs (cell text and comments) and formulas, not names or formats.
-  const parts: string[] = [];
+  const parts: Uint8Array[] = [];
   let from = 0;
   // An underscore (or a reference to one) that starts "_xHHHH_" in either case, each one even where they overlap or
   // run together: written as Excel's escape for "_", which the reader decodes in one pass, left to right, back to "_".
-  const FIND = /(?:_|&#95;|&#[xX]0*5[fF];)(?=[xX][0-9A-Fa-f]{4}_)|[\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/g;
+  // And the characters trim() drops (no-break spaces, U+FEFF and the like), here in their UTF-8 bytes.
+  const FIND =
+    /(?:_|&#95;|&#[xX]0*5[fF];)(?=[xX][0-9A-Fa-f]{4}_)|\xc2\xa0|\xe1\x9a\x80|\xe2\x80[\x80-\x8a\xa8\xa9\xaf]|\xe2\x81\x9f|\xe3\x80\x80|\xef\xbb\xbf/g;
   for (let m = FIND.exec(xml); m; m = FIND.exec(xml)) {
     const i = m.index;
     // A byte order mark at the very start is the file's own.
     if (i === 0) continue;
+    const underscore = m[0] === "_" || m[0][0] === "&";
     const lt = xml.lastIndexOf("<", i);
     const inTag = lt > xml.lastIndexOf(">", i);
     let to: string | undefined;
     if (!inTag) {
       // Character data: of a paragraph when the tag before it is one of text: (p, span, s, a, ...).
       if (xml.startsWith("<text:", lt) || xml.startsWith("</text:", lt)) {
-        to = m[0].length > 1 || m[0] === "_" ? "_x005F_" : `&#x${m[0].charCodeAt(0).toString(16)};`;
+        to = underscore ? "_x005F_" : `&#x${Buffer.from(m[0], "latin1").toString("utf8").charCodeAt(0).toString(16)};`;
       }
-    } else if (m[0].length > 1 || m[0] === "_") {
+    } else if (underscore) {
       // In a formula attribute: decoded, but not trimmed.
       const attr = xml.lastIndexOf(' table:formula="', i);
       if (attr > lt && xml.indexOf('"', attr + 16) >= i) to = "_x005F_";
     }
     if (to === undefined) continue;
-    parts.push(xml.slice(from, i), to);
+    parts.push(content.subarray(from, i), Buffer.from(to, "latin1"));
     from = i + m[0].length;
   }
   if (parts.length === 0) return bytes;
-  parts.push(xml.slice(from));
+  parts.push(content.subarray(from));
   let files: Zippable;
   try {
     files = unzipSync(bytes);
   } catch {
     return bytes;
   }
-  files["content.xml"] = new TextEncoder().encode(parts.join(""));
+  files["content.xml"] = Buffer.concat(parts);
   // Stored, not deflated: the package is read once, right away.
   return zipSync(files, { level: 0 });
 }
