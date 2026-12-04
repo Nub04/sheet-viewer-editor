@@ -392,9 +392,13 @@ export function parseDelimited(
 }
 
 function quoteField(value: string, delimiter: string): string {
-  return value.includes('"') || value.includes(delimiter) || value.includes("\n") || value.includes("\r")
-    ? '"' + value.replace(/"/g, '""') + '"'
-    : value;
+  // One look at each character: four includes() calls cost more on the short values most cells hold.
+  const delim = delimiter.charCodeAt(0);
+  for (let i = 0; i < value.length; i++) {
+    const ch = value.charCodeAt(i);
+    if (ch === QUOTE || ch === delim || ch === LF || ch === CR) return '"' + value.replace(/"/g, '""') + '"';
+  }
+  return value;
 }
 
 /**
@@ -500,10 +504,10 @@ function fieldIs(text: string, i: number, fieldEnd: number, value: string): bool
 }
 
 /**
- * Source row `o` written for `row`: its original text when every field reads
- * the same, or else each unchanged field's original text and each other
- * field quoted afresh. `last`: nothing comes after this row in the file, the
- * one place where a field that never closes its quote can be kept.
+ * Source row `o` written for `row`: null when every field reads the same,
+ * or else each unchanged field's original text and each other field quoted
+ * afresh. `last`: nothing comes after this row in the file, the one place
+ * where a field that never closes its quote can be kept.
  */
 function sourceLine(source: DelimitedSource, o: number, row: string[], last: boolean): string | null {
   const { text, bounds } = source;
@@ -512,37 +516,30 @@ function sourceLine(source: DelimitedSource, o: number, row: string[], last: boo
   const start = bounds[2 * o];
   const end = bounds[2 * o + 1];
   const width = row.length || 1;
-  // First pass: is the row unchanged?
+  // One pass. Nothing is built until a field differs; the fields before it are kept as one slice.
+  let parts: string[] | undefined;
   let i = start;
   let c = 0;
-  let same = true;
   for (;;) {
-    const fieldEnd = readField(text, i, end, delim);
-    if (c >= width || !fieldIs(text, i, fieldEnd, row[c] ?? "") || (unclosed && !last)) {
-      same = false;
-      break;
+    if (c >= width) {
+      // The source row has more fields than the row: drop the rest.
+      return parts ? parts.join(delimiter) : text.slice(start, i - 1);
     }
-    c++;
-    if (fieldEnd >= end) break;
-    i = fieldEnd + 1;
-  }
-  if (same && c === width) return null;
-  // Second pass: keep what reads the same, quote the rest.
-  const out: string[] = [];
-  i = start;
-  c = 0;
-  for (;;) {
-    if (c >= width) break;
     const fieldEnd = readField(text, i, end, delim);
     const value = row[c] ?? "";
     const keep = fieldIs(text, i, fieldEnd, value) && (!unclosed || (last && c === width - 1));
-    out.push(keep ? text.slice(i, fieldEnd) : quoteField(value, delimiter));
+    if (!keep && !parts) parts = c > 0 ? [text.slice(start, i - 1)] : [];
+    if (parts) parts.push(keep ? text.slice(i, fieldEnd) : quoteField(value, delimiter));
     c++;
     if (fieldEnd >= end) break;
     i = fieldEnd + 1;
   }
-  for (; c < width; c++) out.push(quoteField(row[c] ?? "", delimiter));
-  return out.join(delimiter);
+  if (!parts) {
+    if (c === width) return null;
+    parts = [text.slice(start, end)];
+  }
+  for (; c < width; c++) parts.push(quoteField(row[c] ?? "", delimiter));
+  return parts.join(delimiter);
 }
 
 function serializeFromSource(rows: string[][], format: DelimitedFormat, source: DelimitedSource): string {
