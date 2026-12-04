@@ -1722,7 +1722,12 @@ function rewriteWorkbook(
       const v = typedValue(clampText(raw, () => `${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`, truncated));
       // Text from a CSV stored as a number or TRUE/FALSE that does not read back as that text ("007", " 9", "1e3", "true").
       if (fromText && typeof v !== "string" && (typeof v === "number" ? String(v) : v ? "TRUE" : "FALSE") !== raw) {
-        retypedText.push(`${XLSX.utils.encode_cell({ r, c })} ("${raw.length > 20 ? raw.slice(0, 20) + "\u2026" : raw}" as ${typeof v === "number" ? v : v ? "TRUE" : "FALSE"})`);
+        // Only the first five are named (cellList); the rest are counted, not formatted.
+        retypedText.push(
+          retypedText.length >= 5
+            ? ""
+            : `${XLSX.utils.encode_cell({ r, c })} ("${raw.length > 20 ? raw.slice(0, 20) + "\u2026" : raw}" as ${typeof v === "number" ? v : v ? "TRUE" : "FALSE"})`,
+        );
       }
       return packaged && typeof v === "string" ? escapeEncodedUnderscores(v) : v;
     };
