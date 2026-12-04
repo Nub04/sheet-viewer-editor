@@ -1028,9 +1028,9 @@ test("a rebuild says so when an .xlsx cell's carriage return could not be read",
   const s = await h.open(book({ sheet }), "a.xlsx");
   h.fake.warnings.length = 0;
   await s.saveAs("b.xlsb");
-  const asked = h.fake.warnings.filter((w) => w.modal);
-  assert.equal(asked.length, 1);
-  assert.match(asked[0].message, /carriage return/);
+  // The rebuild question, then one about the line breaks.
+  const asked = h.fake.warnings.filter((w) => w.modal && /carriage return/.test(w.message));
+  assert.equal(asked.length, 1, h.fake.warnings.map((w) => w.message).join(" | "));
 });
 
 test("the .ods text fix-up leaves sheet names and formats alone, and keeps _xHHHH_ in a formula's text", async () => {
@@ -1120,4 +1120,33 @@ test("text like _x0041_ typed into an .xlsx and saved in place reads back as typ
   values.forEach((v, i) => assert.equal(back.sheets[0].cells[i][0], v, JSON.stringify(v)));
 });
 
+test("a CR in an .xlsx string inside CDATA or in a cell without a reference reads with its CR", async () => {
+  const n = SST.length;
+  SST.push(`<si><t xml:space="preserve"><![CDATA[g]]>_x000D_\nh</t></si>`, `<si><t><![CDATA[<c r="Z9">]]></t></si>`);
+  try {
+    const sheet = `${DECL}<worksheet xmlns="${MAIN}"><sheetData><!-- a note --><row r="1"><c r="A1" t="s"><v>${n}</v></c><c t="inlineStr"><is><t xml:space="preserve">i_x000D_\nj</t></is></c></row><row><c t="s"><v>${n + 1}</v></c><c t="s"><v>${n}</v></c></row></sheetData></worksheet>`;
+    const s = await h.open(book({ sheet }), "a.xlsx");
+    assert.deepEqual(s.doc.model.sheets[0].cells.slice(0, 2), [["g\r\nh", "i\r\nj"], ['<c r="Z9">', "g\r\nh"]]);
+    await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+    h.fake.warnings.length = 0;
+    const back = h.workbook.parseModel(await s.save(), "xlsx");
+    assert.deepEqual(back.sheets[0].cells.slice(1, 3), [["g\r\nh", "i\r\nj"], ['<c r="Z9">', "g\r\nh"]]);
+  } finally {
+    SST.length = n;
+  }
+});
 
+test("a save that would drop a CR the reader could not place asks first, and No writes nothing", async () => {
+  // A cell reference no reader understands: the cell's CR LF cannot be placed.
+  const sheet = `${DECL}<worksheet xmlns="${MAIN}"><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="1B" t="inlineStr"><is><t xml:space="preserve">k_x000D_\nl</t></is></c></row></sheetData></worksheet>`;
+  const s = await h.open(book({ sheet }), "a.xlsx");
+  const before = fs.readFileSync(s.file);
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  h.fake.warnings.length = 0;
+  h.fake.answers.push(undefined);
+  await assert.rejects(s.provider.saveCustomDocument(s.doc), /cancel/i);
+  assert.deepEqual(fs.readFileSync(s.file), before, "nothing written on No");
+  const asked = h.fake.warnings.filter((w) => w.modal);
+  assert.equal(asked.length, 1, h.fake.warnings.map((w) => w.message).join(" | "));
+  assert.match(asked[0].message, /carriage return/);
+});

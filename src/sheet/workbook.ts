@@ -1663,21 +1663,23 @@ export function serializeModel(model: Model): SerializeResult {
     };
   };
   // A restored backup that lost track of moved cells: their original types are not known (see KeptCells).
-  const lost =
-    (model.keptLost
-      ? " Cells that rows and columns moved before this window was restored are saved from their text, so text that looks like a number or a date may be saved as one."
-      : "") +
-    (model.lineBreaksLost
-      ? " Some cells have a line break written as a carriage return and line feed that Sheet Editor could not read, so it saves them with a line feed only."
-      : "");
+  const lost = model.keptLost
+    ? " Cells that rows and columns moved before this window was restored are saved from their text, so text that looks like a number or a date may be saved as one."
+    : "";
+  // Cells whose CR LF the open could not read (see carriageReturnTexts) hold LF only: a save that writes them
+  // from their text (a rebuild, or rows or columns moved) asks first, through the same question as other characters.
+  const lineBreaksLost = () => void (model.lineBreaksLost && broken.push("\u0000linebreaks"));
   const source = model.xlsx;
   if (source && source.fileType === model.fileType) {
     try {
-      return { bytes: patchPackage(model, source, invalid, truncated), ...notes() };
+      const bytes = patchPackage(model, source, invalid, truncated);
+      if (model.sheets.some((sh) => sh.moves?.length)) lineBreaksLost();
+      return { bytes, ...notes() };
     } catch (err) {
       if (!(err instanceof XlsxPatchError)) throw err;
       invalid.length = 0;
       truncated.length = 0;
+      lineBreaksLost();
       const warning =
         `Sheet Editor cannot keep the original formatting of this workbook (${err.message}), ` +
         `so saving rebuilds it from its cell values. ${rewriteNote(model.fileType)}` +
@@ -1686,6 +1688,7 @@ export function serializeModel(model: Model): SerializeResult {
     }
   }
   const bytes = rewriteWorkbook(model, invalid, truncated, broken, textErrors, errorFormulas, retypedText);
+  lineBreaksLost();
   // A workbook always loses its formatting here; a file made from a CSV or .mat has none to lose.
   const warning = model.convertedFrom
     ? `Saving the .${model.convertedFrom} workbook as .${model.fileType} rebuilds it from its cell values. ${rewriteNote(model.fileType)}` + lost
@@ -1762,8 +1765,14 @@ const ODS_LOST_CHAR = /[\x00-\x08\x0b-\x0d\x0e-\x1f\ufffe\uffff]/;
  */
 function brokenNote(keys: string[], fileType: FileType): string | undefined {
   const controls = keys.filter((k) => k.endsWith("\u0000control")).map(refOf);
-  const refs = keys.filter((k) => !k.endsWith("\u0000control"));
+  const refs = keys.filter((k) => !k.endsWith("\u0000control") && k !== "\u0000linebreaks");
   const parts: string[] = [];
+  if (keys.includes("\u0000linebreaks")) {
+    parts.push(
+      "Some cells have a line break written as a carriage return and line feed that Sheet Editor could not read, " +
+        "so this save writes them with a line feed only and the carriage return is lost.",
+    );
+  }
   if (controls.length) {
     parts.push(
       `Cell(s) ${cellList(controls)} hold a carriage return or another control character, which an .ods file cannot hold: ` +
