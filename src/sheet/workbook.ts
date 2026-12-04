@@ -700,13 +700,15 @@ function odsForSheetJS(bytes: Uint8Array): Uint8Array {
   if (!content) return bytes;
   // Most files hold none of these: "_x", or the UTF-8 lead bytes of the characters trim() drops.
   const view = Buffer.from(content.buffer, content.byteOffset, content.byteLength);
-  const leads = [[0x5f, 0x78], [0xc2, 0xa0], [0xe1, 0x9a], [0xe2, 0x80], [0xe2, 0x81], [0xe3, 0x80], [0xef, 0xbb]];
+  const leads = [[0x5f, 0x78], [0x5f, 0x58], [0x26, 0x23], [0xc2, 0xa0], [0xe1, 0x9a], [0xe2, 0x80], [0xe2, 0x81], [0xe3, 0x80], [0xef, 0xbb]];
   if (!leads.some((l) => view.indexOf(Buffer.from(l)) >= 0)) return bytes;
   const xml = new TextDecoder().decode(content);
   // Only the text of paragraphs (cell text and comments) and formulas, not names or formats.
   const parts: string[] = [];
   let from = 0;
-  const FIND = /_x[0-9A-Fa-f]{4}_|[\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/g;
+  // An underscore (or a reference to one) that starts "_xHHHH_" in either case, each one even where they overlap or
+  // run together: written as Excel's escape for "_", which the reader decodes in one pass, left to right, back to "_".
+  const FIND = /(?:_|&#95;|&#[xX]0*5[fF];)(?=[xX][0-9A-Fa-f]{4}_)|[\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/g;
   for (let m = FIND.exec(xml); m; m = FIND.exec(xml)) {
     const i = m.index;
     // A byte order mark at the very start is the file's own.
@@ -717,12 +719,12 @@ function odsForSheetJS(bytes: Uint8Array): Uint8Array {
     if (!inTag) {
       // Character data: of a paragraph when the tag before it is one of text: (p, span, s, a, ...).
       if (xml.startsWith("<text:", lt) || xml.startsWith("</text:", lt)) {
-        to = m[0][0] === "_" ? "_x005F" + m[0] : `&#x${m[0].charCodeAt(0).toString(16)};`;
+        to = m[0].length > 1 || m[0] === "_" ? "_x005F_" : `&#x${m[0].charCodeAt(0).toString(16)};`;
       }
-    } else if (m[0][0] === "_") {
+    } else if (m[0].length > 1 || m[0] === "_") {
       // In a formula attribute: decoded, but not trimmed.
       const attr = xml.lastIndexOf(' table:formula="', i);
-      if (attr > lt && xml.indexOf('"', attr + 16) >= i) to = "_x005F" + m[0];
+      if (attr > lt && xml.indexOf('"', attr + 16) >= i) to = "_x005F_";
     }
     if (to === undefined) continue;
     parts.push(xml.slice(from, i), to);

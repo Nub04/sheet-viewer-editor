@@ -1055,3 +1055,52 @@ test("two shared strings that differ only in a CR each read as they are", async 
     SST.length = n;
   }
 });
+
+// ---- text that reads like Excel's _xHHHH_ escapes, through .ods and .xlsx
+
+function escapeLikeStrings(count, seed0) {
+  let seed = seed0;
+  const rand = (n) => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) % n;
+  };
+  const bits = ["_", "x", "X", "0", "4", "1", "5", "F", "f", "A", "b", "d", "_x", "_X", "_x005F_", "_x005f_", "_x0041_", "_x000d_", "_X0041_", "00"];
+  const out = ["_X0041_", "_x005F_x0041_", "_x005f_x0041_", "_x0041_x0042_", "__x0041__", "_x000d_", "_x005F_x005F_x0041_"];
+  while (out.length < count) {
+    let s = "";
+    for (let i = 0, n = 1 + rand(8); i < n; i++) s += bits[rand(bits.length)];
+    // Text that saves as a number ("01", "0x41") is a question of its own.
+    if (!Number.isNaN(Number(s))) continue;
+    out.push(s);
+  }
+  return out;
+}
+
+function escapeFuzz(targets, then, seed) {
+  const wb = h.workbook;
+  const values = escapeLikeStrings(600, seed);
+  const rows = [];
+  for (let i = 0; i < values.length; i += 6) rows.push(values.slice(i, i + 6));
+  const csv = rows.map((r) => r.map((v) => `"${v}"`).join(",")).join("\n") + "\n";
+  const model = wb.parseModel(new TextEncoder().encode(csv), "csv");
+  assert.deepEqual(model.sheets[0].cells, rows);
+  for (const target of targets) {
+    const back = wb.parseModel(wb.serializeModel(wb.retarget(model, target)).bytes, target);
+    back.sheets[0].cells.forEach((row, r) => row.forEach((v, c) => assert.equal(v, rows[r][c], `${target} ${JSON.stringify(rows[r][c])}`)));
+    // And on from there.
+    for (const next of then) {
+      const again = wb.parseModel(wb.serializeModel(wb.retarget(back, next)).bytes, next);
+      again.sheets[0].cells.forEach((row, r) => row.forEach((v, c) => assert.equal(v, rows[r][c], `${target} -> ${next} ${JSON.stringify(rows[r][c])}`)));
+    }
+  }
+}
+
+test("text like _x0041_, in any case and run together, reads back as written from an .ods", () => {
+  escapeFuzz(["ods"], ["ods", "csv"], 777);
+});
+
+
+
+
