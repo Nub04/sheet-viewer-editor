@@ -998,9 +998,23 @@ export async function applyEdits(bytes: Uint8Array, edits: Record<string, unknow
   return replaceEntries(bytes, new Map([[DOCUMENT_PATH, documentBytes]])) ?? rebuildPackage(bytes, documentBytes);
 }
 
-/** The slow path for archives replaceEntries does not handle: inflate everything and zip it again. */
+/**
+ * The slow path for archives replaceEntries does not handle: inflate everything and zip it again.
+ * fflate holds the entries in a plain object keyed by name, where an entry named __proto__ would
+ * become the object's prototype: it would be dropped and junk written in its place. Such an
+ * archive is refused instead.
+ */
 function rebuildPackage(bytes: Uint8Array, documentBytes: Uint8Array): Uint8Array {
-  const files: Record<string, Uint8Array> = unzipSync(bytes);
+  const files: Record<string, Uint8Array> = unzipSync(bytes, {
+    filter: (f) => {
+      if (f.name === "__proto__") {
+        throw new Error(
+          'This file has a part named "__proto__" in a zip layout that has to be rebuilt to save, and the rebuild would lose that part. It was not saved.',
+        );
+      }
+      return true;
+    },
+  });
   files[DOCUMENT_PATH] = documentBytes;
   return zipSync(files, { level: 6 });
 }

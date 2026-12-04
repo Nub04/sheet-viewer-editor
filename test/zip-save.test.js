@@ -200,6 +200,43 @@ for (const odd of ["constructor", "toString", "hasOwnProperty", "__proto__"]) {
   });
 }
 
+/** The same archive with eight junk bytes before its end record, which replaceEntries refuses, so the rebuild runs. */
+function withJunkBeforeEnd(good) {
+  const v = new DataView(good.buffer, good.byteOffset, good.byteLength);
+  let eocd = good.length - 22;
+  while (v.getUint32(eocd, true) !== 0x06054b50) eocd--;
+  return new Uint8Array(Buffer.concat([Buffer.from(good.subarray(0, eocd)), Buffer.from("JUNKJUNK"), Buffer.from(good.subarray(eocd))]));
+}
+
+for (const odd of ["constructor", "toString"]) {
+  test(`docx save through the rebuild fallback keeps an entry named ${odd}`, async () => {
+    const entries = Object.assign(Object.create(null), docxEntries(), { [odd]: strToU8("odd entry") });
+    const good = zipSync(entries, { level: 6 });
+    const out = await edit.applyEdits(withJunkBeforeEnd(good), { 0: "Edited" });
+    const names = verifyZip(out);
+    assert.deepEqual([...names].sort(), [...verifyZip(good)].sort());
+    const { unzipSync } = require("fflate");
+    assert.equal(Buffer.from(unzipSync(out, { filter: (f) => f.name === odd })[odd]).toString(), "odd entry");
+    assert.equal((await edit.listParas(out))[0].text, "Edited");
+    if (HAVE_PY) assert.equal(pythonCheck(out), names.length);
+  });
+}
+
+// The rebuild reads and writes through fflate, which keys entries by name on a
+// plain object: an entry named __proto__ became the object's prototype, so it was
+// dropped and its bytes were written as junk folders "0/", "1/", ... Such a save
+// is refused with a message instead.
+test("docx save through the rebuild fallback refuses an entry named __proto__ rather than lose it", { skip: !HAVE_PY && "python3 not found" }, async () => {
+  const entries = Object.assign(Object.create(null), docxEntries(), { ["__proto__"]: strToU8("odd entry") });
+  const good = pythonZip(entries);
+  assert.ok(verifyZip(good).includes("__proto__"));
+  const bytes = withJunkBeforeEnd(good);
+  await assert.rejects(edit.applyEdits(bytes, { 0: "Edited" }), /__proto__.*not saved/s);
+  // The fast path still saves it.
+  const out = await edit.applyEdits(good, { 0: "Edited" });
+  assert.ok(verifyZip(out).includes("__proto__"));
+});
+
 // ------------------------------------------------------------ .xlsx patches (ZipPackage.write)
 
 test("xlsx patch save produces an archive whose every entry checks out, in node and in Python", async () => {
