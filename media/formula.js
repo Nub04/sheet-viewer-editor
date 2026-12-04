@@ -230,7 +230,8 @@
     // opts.kept(si): the cells of sheet si whose text is not what they hold (a workbook's dates and
     // error values), as { kv, texts }: kv is flat [row, col, value] triples in row-major order and
     // texts[i] the text triple i was listed with. A date reads as its serial number, an error value
-    // (text starting with #) as that error. A cell whose text changed since is read as text.
+    // (text starting with #) as that error, and a value of null (or NaN) marks text that is text, though
+    // it reads like a number or TRUE ("007", "TRUE"). A cell whose text changed since is read as typed.
     // opts.date1904: serial numbers count days from 1904-01-01, as the workbook's do.
     const shift = opts.date1904 ? 1462 : 0;
     const keptBySheet = [];
@@ -244,7 +245,11 @@
         const mid = (lo + hi) >> 1, mr = kv[mid * 3], mc = kv[mid * 3 + 1];
         if (mr < r || (mr === r && mc < c)) lo = mid + 1;
         else if (mr > r || mc > c) hi = mid - 1;
-        else return k.texts[mid] !== rw ? undefined : rw[0] === '#' ? E(rw) : kv[mid * 3 + 2];
+        else {
+          if (k.texts[mid] !== rw) return undefined;
+          const v = kv[mid * 3 + 2];
+          return v === null || v !== v ? rw : rw[0] === '#' ? E(rw) : v;
+        }
       }
       return undefined;
     }
@@ -559,5 +564,7 @@
   // Excel error codes, for writing cached values to .xlsx
   const ERRCODES = { '#NULL!': 0, '#DIV/0!': 7, '#VALUE!': 15, '#REF!': 23, '#NAME?': 29, '#NUM!': 36, '#N/A': 42 };
 
-  return { createEngine, display, XlErr, ERRCODES, isFormula: (s) => typeof s === 'string' && s.length > 1 && s[0] === '=', numToCol, colToNum };
+  // True when a cell's text reads as a number or TRUE/FALSE, not as text (see coerceRaw).
+  const readsAsValue = (s) => typeof s === 'string' && (NUMLIT.test(s.trim()) || /^\s*(true|false)\s*$/i.test(s));
+  return { createEngine, display, XlErr, ERRCODES, isFormula: (s) => typeof s === 'string' && s.length > 1 && s[0] === '=', readsAsValue, numToCol, colToNum };
 });

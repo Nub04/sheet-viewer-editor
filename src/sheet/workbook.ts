@@ -42,6 +42,7 @@ interface FormulaModule {
   createEngine(sheets: Sheet[], opts: { fallback: Fallback; kept?: (sheet: number) => KeptValues | null; date1904?: boolean }): FormulaEngine;
   display(v: unknown): string;
   isFormula(s: unknown): s is string;
+  readsAsValue(s: unknown): boolean;
   XlErr: new (code: string) => { code: string };
   ERRCODES: Record<string, number>;
 }
@@ -568,14 +569,23 @@ export function keptFormulaKinds(sheet: Sheet | undefined): number[] | null {
  * for none. Built per engine; the grid gets `kv` with each model it is sent.
  */
 export function keptValues(sheet: Sheet | undefined): KeptValues | null {
-  if (!sheet?.kept || sheet.kept.valueAt.length === 0) return null;
+  if (!sheet?.kept || (sheet.kept.valueAt.length === 0 && sheet.kept.textAt.length === 0)) return null;
+  const cells: { r: number; c: number; value: number; text: string }[] = [];
+  // Text that reads like a number or TRUE/FALSE is text to formulas too: NaN, which JSON sends as null.
+  eachKept(
+    sheet,
+    (r, c, text) => void (Formula.readsAsValue(text) && cells.push({ r, c, value: NaN, text })),
+    (r, c, value, _format, text) => void cells.push({ r, c, value, text }),
+  );
+  if (cells.length === 0) return null;
+  cells.sort((a, b) => a.r - b.r || a.c - b.c);
   const kv: number[] = [];
   const texts: string[] = [];
-  eachKept(sheet, null, (r, c, value, _format, text) => {
+  for (const { r, c, value, text } of cells) {
     kv.push(r, c, value);
     texts.push(text);
-  });
-  return kv.length ? { kv, texts } : null;
+  }
+  return { kv, texts };
 }
 
 /** A formula engine over the model's cells, with Excel's stored results for functions it does not know. */
