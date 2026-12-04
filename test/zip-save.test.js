@@ -304,6 +304,18 @@ test("xlsx patch through fflate does not lose a part named __proto__ without a w
   assert.equal(wb.parseModel(out, "xlsx").sheets[0].cells[1][0], "42");
 });
 
+test("xlsx patch through the fast zip reader keeps a part named __proto__", { skip: !HAVE_PY && "python3 not found" }, () => {
+  const entries = Object.assign(Object.create(null), fx.entriesOf(fx.buildWorkbook()), { ["__proto__"]: strToU8("odd part") });
+  const good = pythonZip(entries);
+  const model = wb.parseModel(good, "xlsx");
+  model.sheets[0].cells[1][0] = "42";
+  const { bytes: out, warning } = wb.serializeModel(model);
+  assert.equal(warning, undefined);
+  assert.deepEqual(verifyZip(out), verifyZip(good));
+  assert.equal(pythonCheck(out), verifyZip(good).length);
+  assert.equal(wb.parseModel(out, "xlsx").sheets[0].cells[1][0], "42");
+});
+
 // Sheet names are keys of SheetJS's own Sheets object. Names like these are legal
 // in Excel and must open, patch, rebuild and convert as themselves.
 for (const names of [["constructor", "toString"], ["hasOwnProperty", "__proto__"], ["__proto__", "valueOf"]]) {
