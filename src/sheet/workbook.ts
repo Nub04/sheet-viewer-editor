@@ -4,7 +4,7 @@
 // SheetJS.
 import * as XLSX from "xlsx";
 import { unzipSync, zipSync, Zippable } from "fflate";
-import { parseDelimited, serializeDelimited, encodeText, decodeText, readsAsCp1252, representable, countStrayBytes, DelimitedFormat, DelimitedSource, TextEncodingName } from "./csv";
+import { parseDelimited, serializeDelimited, encodeText, decodeText, readsAsCp1252, rereadsSame, SourceChanges, cp1252HoldsUtf8, representable, countStrayBytes, DelimitedFormat, DelimitedSource, TextEncodingName } from "./csv";
 import { MatEdit, MatFile, MatVariable, matValueProblem, parseMat, writeMat } from "./mat";
 import { SheetMove, movedFormula } from "./formulaText";
 import {
@@ -1405,11 +1405,11 @@ export function strayByteCount(model: Model): number {
   return delimited?.format.strayBytes && delimited.source ? countStrayBytes(delimited.source.text) : 0;
 }
 
-function delimitedText(model: Model): { text: string; format: DelimitedFormat; cells: string[][] } {
+function delimitedText(model: Model, changes?: SourceChanges): { text: string; format: DelimitedFormat; cells: string[][] } {
   const delimiter = model.fileType === "tsv" ? "\t" : ",";
   const format: DelimitedFormat = model.delimited?.format ?? { bom: false, eol: "\n", trailingNewline: true, encoding: "utf-8" };
   const cells = model.sheets[0]?.cells ?? [[""]];
-  return { text: serializeDelimited(cells, delimiter, format, model.delimited?.source), format, cells };
+  return { text: serializeDelimited(cells, delimiter, format, model.delimited?.source, changes), format, cells };
 }
 
 /**
@@ -1418,7 +1418,8 @@ function delimitedText(model: Model): { text: string; format: DelimitedFormat; c
  * so; text no encoding can write (an unpaired surrogate) is refused.
  */
 function serializeDelimitedModel(model: Model): SerializeResult {
-  const { text, format, cells } = delimitedText(model);
+  const changes: SourceChanges = { fresh: [], dropped: [], inOrder: true };
+  const { text, format, cells } = delimitedText(model, changes);
   const encoding = format.encoding;
   const one = model.oneOf;
   const sheetWarning = one
@@ -1438,12 +1439,23 @@ function serializeDelimitedModel(model: Model): SerializeResult {
     model.booleans ?? [],
     (keys) => `Cell(s) ${cellList(keys)} hold true/false values, which the .${model.fileType} file holds as TRUE and FALSE, as Excel writes them.`,
   );
-  const bytes = encodeText(text, encoding, format.bom, format.strayBytes, format.mixedUtf8);
+  let mixed = !!format.mixedUtf8;
+  let bytes = encodeText(text, encoding, format.bom, format.strayBytes, mixed);
+  // The open stops looking for UTF-8 characters early; when an edit needs one, look in the whole file.
+  if (!bytes && encoding === "windows-1252" && !mixed && cp1252HoldsUtf8(text)) {
+    mixed = true;
+    bytes = encodeText(text, encoding, format.bom, false, true);
+  }
   // Only a file whose encoding was a guess can read back otherwise; UTF-8 and UTF-16 files always read the same.
   if (bytes) {
     // A Windows-1252 file that gets no UTF-8 character reads back the same whenever it is read as Windows-1252 again.
-    const sure = encoding === "windows-1252" && !format.mixedUtf8 && readsAsCp1252(bytes, format.bom);
-    const reread = !sure && (encoding === "windows-1252" || format.strayBytes) ? rereadNote(bytes, text, format.bom, model) : undefined;
+    const sure = encoding === "windows-1252" && !mixed && readsAsCp1252(bytes, format.bom);
+    let reread: CellNote | undefined;
+    if (!sure && (encoding === "windows-1252" || format.strayBytes)) {
+      // Most saves are known to read back the same from the rows written afresh alone.
+      const quick = rereadsSame(bytes, { ...format, mixedUtf8: mixed }, model.delimited?.source, changes);
+      if (quick !== true) reread = rereadNote(bytes, text, format.bom, model, quick);
+    }
     return {
       bytes,
       sheetWarning,
@@ -1485,17 +1497,33 @@ function shown(text: string): string {
  * when that is not as `text` (with `bom`): the guess would come out another
  * way, or stray bytes would join into a character. Undefined when it reads back the same.
  */
-function rereadNote(bytes: Uint8Array, text: string, bom: boolean, model: Model): CellNote | undefined {
-  const back = decodeText(bytes);
-  if (back.text === text && back.bom === bom) return undefined;
+function rereadNote(bytes: Uint8Array, text: string, bom: boolean, model: Model, differ?: Map<number, string>): CellNote | undefined {
   const delimiter = model.fileType === "tsv" ? "\t" : ",";
-  const rows = parseDelimited(bytes, delimiter).rows;
   const cells = model.sheets[0]?.cells ?? [];
+  let back: { bom: boolean; strayBytes?: boolean; mixedUtf8?: boolean; encoding: TextEncodingName };
+  // Row by row: the file reads the same way, and only these rows (as text) read otherwise.
+  let readRow: (r: number) => string[];
+  let nRows: number;
+  if (differ) {
+    const f = model.delimited!.format;
+    back = { bom, strayBytes: f.strayBytes, encoding: f.encoding, mixedUtf8: f.mixedUtf8 };
+    const read = new Map([...differ].map(([r, line]) => [r, parseDelimited(Buffer.from(line, "utf16le"), delimiter, "utf-16le").rows[0] ?? [""]]));
+    readRow = (r) => read.get(r) ?? cells[r] ?? [];
+    nRows = cells.length;
+  } else {
+    const decoded = decodeText(bytes);
+    back = decoded;
+    if (decoded.text === text && decoded.bom === bom) return undefined;
+    const rows = parseDelimited(bytes, delimiter).rows;
+    readRow = (r) => rows[r] ?? [];
+    nRows = Math.max(rows.length, cells.length);
+  }
   // Key: the cell, then what it holds now and what it will read as.
   const keys: string[] = [];
-  for (let r = 0; r < Math.max(rows.length, cells.length); r++) {
+  for (let r = 0; r < nRows; r++) {
+    if (differ && !differ.has(r)) continue;
     const a = cells[r] ?? [];
-    const b = rows[r] ?? [];
+    const b = readRow(r);
     for (let c = 0; c < Math.max(a.length, b.length); c++) {
       if ((a[c] ?? "") === (b[c] ?? "")) continue;
       keys.push(`${XLSX.utils.encode_cell({ r, c })}\u0000${a[c] ?? ""}\u0000${b[c] ?? ""}`);

@@ -678,3 +678,71 @@ test("the stray-byte question for a workbook Save As comes again for a new cell"
   assert.match(asked[0].message, /A1/);
   assert.doesNotMatch(asked[0].message, /B3/);
 });
+
+test("a file whose first UTF-8 letter comes after many Windows-1252 bytes keeps its bytes when an edit needs UTF-8", async () => {
+  // 70 bytes that are not UTF-8 before José: the open stops looking for UTF-8 letters early.
+  const bytes = new Uint8Array(Buffer.concat([latin("a," + "\x93".repeat(70) + "\n"), Buffer.from("b,José\n")]));
+  const s = await h.open(bytes, "f.csv");
+  assert.equal(s.doc.model.delimited.format.encoding, "windows-1252");
+  await s.edit(0, 2, 0, "→");
+  const want = Buffer.concat([latin("a," + "\x93".repeat(70) + "\n"), Buffer.from("b,José\n→\n")]);
+  const direct = Buffer.from(h.workbook.serializeModel(s.doc.model).bytes);
+  assert.equal(direct.toString("hex"), want.toString("hex"), "José stays C3 A9 and the arrow is UTF-8");
+  const restored = h.workbook.parseModel(h.workbook.backupBytes(s.doc.model), "csv");
+  assert.equal(Buffer.from(h.workbook.serializeModel(restored).bytes).toString("hex"), want.toString("hex"), "a restored backup writes the same");
+});
+
+test("the quick check of how a saved file reads back agrees with reading it back", () => {
+  // A small random generator, seeded so a failure can be repeated.
+  let seed = 12345;
+  const rand = (n) => {
+    // mulberry32
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return (((t ^ (t >>> 14)) >>> 0) % n);
+  };
+  const pieces = [() => latin("a"), () => latin("b"), () => Buffer.from("é"), () => Buffer.from("ü"), () => latin("\x93"), () => latin("\xc3"), () => latin("\xa9"), () => latin("\x96"), () => latin("\x93".repeat(rand(2) ? 30 : 70))];
+  const cellText = ["x", "é", "→", "\uDCC3", "\uDCA9", "Ã", "©", "“", ""];
+  const wb = h.workbook;
+  let checked = 0;
+  for (let trial = 0; trial < 400; trial++) {
+    const lines = [];
+    for (let r = 0, n = 1 + rand(4); r < n; r++) {
+      const fields = [];
+      for (let c = 0, m = 1 + rand(3); c < m; c++) fields.push(Buffer.concat(Array.from({ length: rand(4) }, () => pieces[rand(pieces.length)]())));
+      lines.push(Buffer.concat(fields.flatMap((f, i) => (i ? [latin(","), f] : [f]))));
+    }
+    const bytes = new Uint8Array(Buffer.concat(lines.flatMap((l) => [l, latin("\n")])));
+    const model = wb.parseModel(bytes, "csv");
+    const cells = model.sheets[0].cells;
+    for (let e = 0, k = 1 + rand(3); e < k; e++) {
+      const op = rand(4);
+      // A row insert or delete moves the row arrays, as the editor does.
+      if (op === 0 && cells.length > 1) wb.structuralStep(cells, "delRow", rand(cells.length))?.redo(cells);
+      else if (op === 1) wb.structuralStep(cells, "addRow", rand(cells.length + 1))?.redo(cells);
+      else {
+        const r = rand(cells.length);
+        const row = cells[r];
+        const c = rand(Math.max(1, row.length));
+        let v = "";
+        for (let i = 0, n = rand(3); i < n; i++) v += cellText[rand(cellText.length)];
+        row[c] = v;
+      }
+    }
+    let result;
+    try {
+      result = wb.serializeModel(model);
+    } catch {
+      continue;
+    }
+    if (result.encoding) continue;
+    const f = model.delimited.format;
+    if (f.encoding !== "windows-1252" && !f.strayBytes) continue;
+    const back = wb.parseModel(result.bytes, "csv");
+    const same = JSON.stringify(back.sheets[0].cells) === JSON.stringify(model.sheets[0].cells) && back.delimited.format.bom === f.bom;
+    assert.equal(result.rereadWarning === undefined, same, `trial ${trial}: ${Buffer.from(bytes).toString("hex")} -> ${Buffer.from(result.bytes).toString("hex")}`);
+    checked++;
+  }
+  assert.ok(checked > 150, `${checked} saves checked`);
+});

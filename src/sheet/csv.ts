@@ -73,9 +73,14 @@ function utf8Length(bytes: Uint8Array, i: number): number {
  * another encoding: fewer valid multi-byte characters than stray bytes.
  * `utf8Chars`: the bytes hold at least one valid multi-byte UTF-8 character.
  */
-function decodeStrayUtf8(bytes: Uint8Array): { text: string | null; utf8Chars: boolean } {
-  const { stray, utf8Chars } = utf8Verdict(bytes);
-  if (!stray) return { text: null, utf8Chars };
+function decodeStrayUtf8(bytes: Uint8Array): { text: string | null; utf8Chars: boolean; counts: Utf8Counts } {
+  const { stray, utf8Chars, counts } = utf8Verdict(bytes);
+  if (!stray) return { text: null, utf8Chars, counts };
+  return { text: decodeStrayBytes(bytes), utf8Chars, counts };
+}
+
+/** Bytes read as UTF-8, each byte that does not fit as U+DC00 + byte. */
+function decodeStrayBytes(bytes: Uint8Array): string {
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   const parts: string[] = [];
   let from = 0;
@@ -94,37 +99,55 @@ function decodeStrayUtf8(bytes: Uint8Array): { text: string | null; utf8Chars: b
     from = ++i;
   }
   if (bytes.length > from) parts.push(decoder.decode(bytes.subarray(from)));
-  return { text: parts.join(""), utf8Chars };
+  return parts.join("");
 }
 
 /**
  * For bytes that are not valid UTF-8: `stray`, whether to read them as UTF-8
  * with stray bytes (at least as many valid multi-byte characters as bytes
- * that do not fit), and `utf8Chars`, whether they hold a valid multi-byte
- * character at all; unless `wantChars` is false, when that may be left false.
+ * that do not fit), and `utf8Chars`, whether a valid multi-byte character
+ * came before the scan stopped. It stops once the bytes are plainly another
+ * encoding, so a Windows-1252 file is not read to its end: `utf8Chars` is
+ * then false even if a UTF-8 character comes later (see cp1252HoldsUtf8()).
  */
-function utf8Verdict(bytes: Uint8Array, wantChars = true): { stray: boolean; utf8Chars: boolean } {
+function utf8Verdict(bytes: Uint8Array): { stray: boolean; utf8Chars: boolean; counts: Utf8Counts } {
+  const counts = utf8Counts(bytes, true);
+  const { good, stray, stoppedAt } = counts;
+  return { stray: stoppedAt < 0 && good > 0 && good >= stray, utf8Chars: good > 0, counts };
+}
+
+/**
+ * What decides how bytes that are not valid UTF-8 are read (see utf8Verdict()):
+ * the valid multi-byte characters and the stray bytes; `peak`, the most
+ * stray - 4 * good came to at any point; `stoppedAt`, with `stop`, the offset
+ * of the stray byte at which it passed 64, the point the verdict stops, or -1.
+ */
+export interface Utf8Counts {
+  good: number;
+  stray: number;
+  peak: number;
+  stoppedAt: number;
+}
+
+function utf8Counts(bytes: Uint8Array, stop: boolean): Utf8Counts {
   let good = 0;
   let stray = 0;
-  let tooMany = false;
+  let peak = 0;
   for (let i = 0; i < bytes.length; ) {
     if (bytes[i] < 0x80) {
       i++;
       continue;
     }
     const len = utf8Length(bytes, i);
-    if (len) {
-      good++;
-      // Already known not to be UTF-8; what is left to learn is that it holds a UTF-8 character.
-      if (tooMany) break;
-    } else if (!tooMany && ++stray > 64 + 4 * good) {
+    if (len) good++;
+    else if (++stray - 4 * good > peak) {
+      peak = stray - 4 * good;
       // Far more stray bytes than characters so far: another encoding, without counting on.
-      tooMany = true;
-      if (good > 0 || !wantChars) break;
+      if (stop && peak > 64) return { good, stray, peak, stoppedAt: i };
     }
     i += len || 1;
   }
-  return { stray: !tooMany && good > 0 && good >= stray, utf8Chars: good > 0 };
+  return { good, stray, peak, stoppedAt: -1 };
 }
 
 /**
@@ -145,7 +168,7 @@ export function readsAsCp1252(bytes: Uint8Array, bom: boolean): boolean {
     new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body);
     return false;
   } catch {
-    return !utf8Verdict(body, false).stray;
+    return !utf8Verdict(body).stray;
   }
 }
 
@@ -160,6 +183,8 @@ export function decodeText(bytes: Uint8Array): {
   encoding: TextEncodingName;
   strayBytes?: boolean;
   mixedUtf8?: boolean;
+  /** For bytes that are not valid UTF-8: what the guess was made from. */
+  counts?: Utf8Counts;
 } {
   const b0 = bytes[0];
   const b1 = bytes[1];
@@ -177,9 +202,9 @@ export function decodeText(bytes: Uint8Array): {
   try {
     return { text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body), bom, encoding: "utf-8" };
   } catch {
-    const { text, utf8Chars } = decodeStrayUtf8(body);
-    if (text !== null) return { text, bom, encoding: "utf-8", strayBytes: true };
-    return { text: decodeCp1252(body), bom, encoding: "windows-1252", ...(utf8Chars && { mixedUtf8: true }) };
+    const { text, utf8Chars, counts } = decodeStrayUtf8(body);
+    if (text !== null) return { text, bom, encoding: "utf-8", strayBytes: true, counts };
+    return { text: decodeCp1252(body), bom, encoding: "windows-1252", ...(utf8Chars && { mixedUtf8: true }), counts };
   }
 }
 
@@ -289,31 +314,63 @@ export function encodeText(
   return out;
 }
 
+/** `text` in Windows-1252, each character it cannot store as `?`. */
+function cp1252Lossy(text: string): Buffer {
+  const out = Buffer.allocUnsafe(text.length);
+  out.write(text, 0, "latin1");
+  const outside = /[^\x00-\x7f\xa0-\xff]/g;
+  for (let m = outside.exec(text); m; m = outside.exec(text)) {
+    const b = cp1252Byte(text.charCodeAt(m.index));
+    out[m.index] = b < 0 ? 0x3f : b;
+  }
+  return out;
+}
+
+/**
+ * True when the Windows-1252 bytes of `text` hold a valid multi-byte UTF-8
+ * character: the file mixes the two (see DelimitedFormat.mixedUtf8), though
+ * the open, which stops early, may not have seen it.
+ */
+export function cp1252HoldsUtf8(text: string): boolean {
+  // A lead byte (C2-F4, read as Â-ô) then a continuation byte (80-BF: U+00A0-U+00BF or a Windows-1252 extra); then look closer.
+  const pair = new RegExp(`[\u00c2-\u00f4][\u00a0-\u00bf${CP1252_HIGH}]`, "g");
+  for (let m = pair.exec(text); m; m = pair.exec(text)) {
+    if (utf8Length(cp1252Lossy(text.slice(m.index, m.index + 4)), 0)) return true;
+    pair.lastIndex = m.index + 1;
+  }
+  return false;
+}
+
 /**
  * `text` with each character Windows-1252 can store as its byte, and each
  * other character in UTF-8 (see DelimitedFormat.mixedUtf8); null when it has
- * an unpaired surrogate.
+ * an unpaired surrogate. The runs between such characters are written as a
+ * whole, not character by character.
  */
 function encodeCp1252OrUtf8(text: string, bom: boolean): Uint8Array | null {
   if (hasLoneSurrogate(text)) return null;
-  const out: number[] = bom ? [0xef, 0xbb, 0xbf] : [];
-  const parts: Uint8Array[] = [];
+  // Latin-1 first, then one pass puts right the Windows-1252 extras and cuts out the characters it has no byte for.
+  const latin = Buffer.allocUnsafe(text.length);
+  latin.write(text, 0, "latin1");
+  const parts: Uint8Array[] = bom ? [new Uint8Array([0xef, 0xbb, 0xbf])] : [];
   const encoder = new TextEncoder();
-  const flush = () => {
-    if (out.length) parts.push(Uint8Array.from(out));
-    out.length = 0;
-  };
-  for (const ch of text) {
-    const b = ch.length === 1 ? cp1252Byte(ch.charCodeAt(0)) : -1;
+  let from = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x80 || (c >= 0xa0 && c <= 0xff)) continue;
+    const b = cp1252Byte(c);
     if (b >= 0) {
-      out.push(b);
-      if (out.length >= 65536) flush();
-    } else {
-      flush();
-      parts.push(encoder.encode(ch));
+      latin[i] = b;
+      continue;
     }
+    // A surrogate pair (no lone one is left) is one character.
+    const end = c >= 0xd800 && c <= 0xdbff ? i + 2 : i + 1;
+    if (i > from) parts.push(latin.subarray(from, i));
+    parts.push(encoder.encode(text.slice(i, end)));
+    from = end;
+    i = end - 1;
   }
-  flush();
+  if (from < text.length) parts.push(latin.subarray(from));
   return Buffer.concat(parts);
 }
 
@@ -347,6 +404,23 @@ export interface DelimitedSource {
    * its line ending starts; bounds[2 * rows.length] is the text's length.
    */
   bounds: Uint32Array;
+  /**
+   * Set when `text` was decoded from the file's own bytes (not a backup), so
+   * written back in the same encoding it gives those bytes again.
+   */
+  exact?: boolean;
+  /** For a file that is not valid UTF-8, read from its own bytes: how its encoding was guessed. */
+  counts?: Utf8Counts;
+}
+
+/** What serializeDelimited() wrote afresh, for rereadsSame(). */
+export interface SourceChanges {
+  /** Rows written afresh: their index, the source row they came from (or -1), and their text without line ending. */
+  fresh: { r: number; o: number; line: string }[];
+  /** Source rows the text no longer has. */
+  dropped: number[];
+  /** False when kept rows changed order, or the text was not written from the source. */
+  inOrder: boolean;
 }
 
 /**
@@ -364,6 +438,7 @@ export function parseDelimited(
   let encoding: TextEncodingName;
   let strayBytes: boolean | undefined;
   let mixedUtf8: boolean | undefined;
+  let counts: Utf8Counts | undefined;
   if (backup) {
     // Node's UTF-16LE decoder keeps unpaired surrogates; TextDecoder would make them U+FFFD.
     text =
@@ -374,7 +449,7 @@ export function parseDelimited(
     if (bom) text = text.slice(1);
     encoding = "utf-8";
   } else {
-    ({ text, bom, encoding, strayBytes, mixedUtf8 } = decodeText(bytes));
+    ({ text, bom, encoding, strayBytes, mixedUtf8, counts } = decodeText(bytes));
   }
   // Line endings are counted where rows end, so a line break inside a quoted field is not one.
   let crlf = 0;
@@ -484,7 +559,7 @@ export function parseDelimited(
   bounds[nb++] = n;
   // The most common line ending, for rows that have none of their own. A tie keeps CRLF, then LF.
   const eol = crlf === 0 && lf === 0 && cr === 0 ? "\n" : crlf >= lf && crlf >= cr ? "\r\n" : lf >= cr ? "\n" : "\r";
-  const source: DelimitedSource = { text, delimiter, rows: rows.slice(), bounds: bounds.slice(0, nb) };
+  const source: DelimitedSource = { text, delimiter, rows: rows.slice(), bounds: bounds.slice(0, nb), ...(!backup && { exact: true }), ...(counts && { counts }) };
   return { rows, bom, eol, trailingNewline, encoding, ...(strayBytes && { strayBytes }), ...(mixedUtf8 && { mixedUtf8 }), source };
 }
 
@@ -510,8 +585,12 @@ export function serializeDelimited(
   delimiter: string,
   format: DelimitedFormat,
   source?: DelimitedSource,
+  changes?: SourceChanges,
 ): string {
-  return quoteLeadingBom(serializeRows(rows, delimiter, format, source), delimiter, format);
+  const text = serializeRows(rows, delimiter, format, source, changes);
+  const quoted = quoteLeadingBom(text, delimiter, format);
+  if (changes && quoted !== text) changes.inOrder = false;
+  return quoted;
 }
 
 /**
@@ -534,8 +613,9 @@ function quoteLeadingBom(text: string, delimiter: string, format: DelimitedForma
   return '"' + text.slice(0, end).replace(/"/g, '""') + '"' + text.slice(end);
 }
 
-function serializeRows(rows: string[][], delimiter: string, format: DelimitedFormat, source?: DelimitedSource): string {
-  if (source && source.delimiter === delimiter && rows.length > 0) return serializeFromSource(rows, format, source);
+function serializeRows(rows: string[][], delimiter: string, format: DelimitedFormat, source?: DelimitedSource, changes?: SourceChanges): string {
+  if (source && source.delimiter === delimiter && rows.length > 0) return serializeFromSource(rows, format, source, changes);
+  if (changes) changes.inOrder = false;
   const body = rows.map((r) => r.map((v) => quoteField(v ?? "", delimiter)).join(delimiter)).join(format.eol);
   if (format.trailingNewline) {
     // The file's own final line ending, which need not be the most common one.
@@ -663,7 +743,7 @@ function sourceLine(source: DelimitedSource, o: number, row: string[], last: boo
   return parts.join(delimiter);
 }
 
-function serializeFromSource(rows: string[][], format: DelimitedFormat, source: DelimitedSource): string {
+function serializeFromSource(rows: string[][], format: DelimitedFormat, source: DelimitedSource, changes?: SourceChanges): string {
   const { text, bounds } = source;
   const delimiter = source.delimiter;
   const srcRows = source.rows;
@@ -678,6 +758,8 @@ function serializeFromSource(rows: string[][], format: DelimitedFormat, source: 
   let next = 0;
   let afterLoneCr = false;
   const n = rows.length;
+  const used = changes ? new Uint8Array(nSrc) : undefined;
+  let lastO = -1;
   for (let r = 0; r < n; r++) {
     const row = rows[r];
     const last = r === n - 1;
@@ -702,6 +784,14 @@ function serializeFromSource(rows: string[][], format: DelimitedFormat, source: 
     // before it, or it is the only row), and an LF right after a lone CR joins it into a
     // CRLF. "" is an empty row either way.
     if (empty && ((eol === "" && r > 0 && !afterLoneCr) || (afterLoneCr && eol.charCodeAt(0) === LF))) line = '""';
+    if (changes && used) {
+      if (o >= 0) {
+        if (o < lastO || used[o]) changes.inOrder = false;
+        used[o] = 1;
+        lastO = o;
+      }
+      if (line !== null) changes.fresh.push({ r, o, line });
+    }
     afterLoneCr = eol === "\r";
     if (line === null) {
       // Unchanged: the original text, up to the end of its line ending when that is the one it gets.
@@ -723,5 +813,132 @@ function serializeFromSource(rows: string[][], format: DelimitedFormat, source: 
     parts.push(line, eol);
   }
   if (runStart >= 0) parts.push(text.slice(runStart, runEnd));
+  if (changes && used) for (let k = 0; k < nSrc; k++) if (!used[k]) changes.dropped.push(k);
   return parts.join("");
+}
+
+/** The text's characters outside ASCII, in order, each run of ASCII between them as one NUL. */
+function nonAsciiRuns(text: string): string {
+  return /[^\x00-\x7f]/.test(text) ? text.replace(/[\x00-\x7f]+/g, "\u0000") : "";
+}
+
+/**
+ * How decodeText() reads the saved bytes, from the counts the open made and
+ * the rows that changed, without reading the rest; undefined when that does
+ * not settle it. Rows are cut at ASCII bytes, which count for nothing, so the
+ * counts of the file are those of its rows added up.
+ */
+function sameMode(
+  format: DelimitedFormat,
+  source: DelimitedSource,
+  changes: SourceChanges,
+): { encoding: TextEncodingName; bom: boolean; strayBytes: boolean } | undefined {
+  const counts = source.counts;
+  if (!counts || (format.encoding !== "windows-1252" && !format.strayBytes)) return undefined;
+  const { text, bounds } = source;
+  const bytesOf = (line: string) => encodeText(line, format.encoding, false, format.strayBytes, format.mixedUtf8);
+  const same = { encoding: format.encoding, bom: format.bom, strayBytes: !!format.strayBytes };
+  if (counts.stoppedAt >= 0) {
+    // Read as Windows-1252 at a stray byte in the file's start (one byte per character): settled when no row up to it changed.
+    if (format.encoding !== "windows-1252") return undefined;
+    let row = 0;
+    while (row < source.rows.length && bounds[2 * row + 2] <= counts.stoppedAt) row++;
+    return changes.fresh.every((f) => f.r > row) && changes.dropped.every((o) => o > row) ? same : undefined;
+  }
+  let good = counts.good;
+  let stray = counts.stray;
+  // Each change can raise the running stray - 4 * good by its own rise at most, and a new row inside itself by its peak.
+  let rise = 0;
+  let inner = 0;
+  const add = (line: string, sign: 1 | -1): boolean => {
+    if (!/[^\x00-\x7f]/.test(line)) return true;
+    const b = bytesOf(line);
+    if (!b) return false;
+    const c = utf8Counts(b, false);
+    good += sign * c.good;
+    stray += sign * c.stray;
+    if (sign > 0) inner = Math.max(inner, c.peak);
+    return true;
+  };
+  const sourceRow = (o: number) => text.slice(bounds[2 * o], bounds[2 * o + 1]);
+  for (const f of changes.fresh) {
+    const g0 = good;
+    const s0 = stray;
+    if (!add(f.line, 1) || (f.o >= 0 && !add(sourceRow(f.o), -1))) return undefined;
+    rise += Math.max(0, stray - s0 - 4 * (good - g0));
+  }
+  for (const o of changes.dropped) {
+    const g0 = good;
+    const s0 = stray;
+    if (!add(sourceRow(o), -1)) return undefined;
+    rise += Math.max(0, stray - s0 - 4 * (good - g0));
+  }
+  if (counts.peak + rise + inner > 64) return undefined;
+  // No stray byte left: the file may now be valid UTF-8.
+  if (stray === 0) return undefined;
+  const strayRead = good > 0 && good >= stray;
+  return strayRead ? { encoding: "utf-8", bom: format.bom, strayBytes: true } : { encoding: "windows-1252", bom: format.bom, strayBytes: false };
+}
+
+/** How decodeText() reads `bytes`, without building the text. */
+function decodeMode(bytes: Uint8Array): { encoding: TextEncodingName; bom: boolean; strayBytes: boolean } {
+  const b0 = bytes[0];
+  const b1 = bytes[1];
+  if ((b0 === 0xff && b1 === 0xfe) || (b0 === 0xfe && b1 === 0xff)) return { encoding: "utf-16le", bom: true, strayBytes: false };
+  const bom = b0 === 0xef && b1 === 0xbb && bytes[2] === 0xbf;
+  const body = bom ? bytes.subarray(3) : bytes;
+  try {
+    new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body);
+    return { encoding: "utf-8", bom, strayBytes: false };
+  } catch {
+    return utf8Verdict(body).stray ? { encoding: "utf-8", bom, strayBytes: true } : { encoding: "windows-1252", bom, strayBytes: false };
+  }
+}
+
+/**
+ * Whether `bytes`, written by encodeText() from the text serializeDelimited()
+ * made with `changes`, read back as that text, found without decoding the
+ * whole file. `true`: they do. A map: they are read the same way (the same
+ * encoding), and the rows written afresh that read otherwise are these, with
+ * the text each reads as. `undefined`: not known this way (read in another
+ * encoding, or the source was not decoded from bytes), so decode them all.
+ *
+ * Why it holds: a row kept from the source is its original bytes, and ASCII
+ * bytes (line endings are ASCII) never join with others into a character, so
+ * when the file is read the same way each fresh row reads as it would alone.
+ * And when every fresh row has the same characters outside ASCII as its
+ * source row, in the same order, and no other row changed place or went
+ * away unless it was all ASCII, the bytes outside ASCII are those of the
+ * original file, so the way it is read (which only they decide) is the same.
+ */
+export function rereadsSame(
+  bytes: Uint8Array,
+  format: DelimitedFormat,
+  source: DelimitedSource | undefined,
+  changes: SourceChanges,
+): true | Map<number, string> | undefined {
+  if (!source?.exact || !changes.inOrder) return undefined;
+  const { text, bounds } = source;
+  const sourceRow = (o: number) => text.slice(bounds[2 * o], bounds[2 * o + 1]);
+  const lead = (k: number) => bytes[k + (format.bom ? 3 : 0)];
+  // A first row written afresh could start with bytes read as a byte order mark.
+  const startsAsBom = (lead(0) === 0xff && lead(1) === 0xfe) || (lead(0) === 0xfe && lead(1) === 0xff) || (lead(0) === 0xef && lead(1) === 0xbb);
+  if (startsAsBom && changes.fresh.some((f) => f.r === 0)) return undefined;
+  const ascii = (t: string) => !/[^\x00-\x7f]/.test(t);
+  const unchanged =
+    changes.fresh.every((f) => (f.o >= 0 ? nonAsciiRuns(f.line) === nonAsciiRuns(sourceRow(f.o)) : ascii(f.line))) &&
+    changes.dropped.every((o) => ascii(sourceRow(o)));
+  if (unchanged) return true;
+  // Otherwise: read the way the file was read, each fresh row then reads as it does alone.
+  const mode = sameMode(format, source, changes) ?? decodeMode(bytes);
+  if (mode.bom !== format.bom || mode.encoding !== format.encoding || mode.strayBytes !== !!format.strayBytes) return undefined;
+  const differ = new Map<number, string>();
+  for (const f of changes.fresh) {
+    if (ascii(f.line)) continue;
+    const own = encodeText(f.line, format.encoding, false, format.strayBytes, format.mixedUtf8);
+    if (!own) return undefined;
+    const back = mode.encoding === "windows-1252" ? decodeCp1252(own) : mode.strayBytes ? decodeStrayBytes(own) : new TextDecoder().decode(own);
+    if (back !== f.line) differ.set(f.r, back);
+  }
+  return differ.size ? differ : true;
 }
