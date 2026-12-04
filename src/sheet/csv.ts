@@ -238,5 +238,12 @@ function quoteField(value: string, delimiter: string): string {
 /** The file's text, without its BOM. encodeText() turns it into bytes. */
 export function serializeDelimited(rows: string[][], delimiter: string, format: DelimitedFormat): string {
   const body = rows.map((r) => r.map((v) => quoteField(v ?? "", delimiter)).join(delimiter)).join(format.eol);
-  return body + (format.trailingNewline ? format.eol : "");
+  if (format.trailingNewline) return body + format.eol;
+  // A last row holding one empty field, after a line break and with nothing after it, would read
+  // as no row at all: write it as "". After a lone CR it reads as an empty row already.
+  return format.eol !== "\r" && isEmptyRow(rows[rows.length - 1]) && rows.length > 1 ? body + '""' : body;
+}
+
+function isEmptyRow(row: string[] | undefined): boolean {
+  return !row || row.length === 0 || (row.length === 1 && !row[0]);
 }

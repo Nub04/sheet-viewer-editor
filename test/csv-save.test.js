@@ -53,6 +53,7 @@ const FILES = [
   ["UTF-8 BOM followed by bytes that are not UTF-8", new Uint8Array([0xef, 0xbb, 0xbf, ...Buffer.from("k,"), 0xe9, 0x0a]), "csv"],
   ["LF file with a CRLF inside one quoted field", utf8('k,h2\n"x\r\ny",z\nq,r\n'), "csv"],
   ["classic Mac CR-only line endings", utf8("k,b\rc,d\r"), "csv"],
+  ["last row is an empty quoted field, no trailing newline", utf8('k,b\n""'), "csv"],
 ];
 
 for (const [name, bytes, type] of FILES) {
@@ -84,6 +85,35 @@ test("a CSV ending in a lone CR keeps its row count across a save", async () => 
   await s.edit(0, 0, 0, "K");
   const after = h.workbook.parseModel(await s.save(), "csv").sheets[0].cells;
   assert.equal(after.length, before.length, `${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+});
+
+// ---- the end of the file
+
+test('a CSV whose last line is "" (no newline) keeps that row across a save', async () => {
+  const bytes = utf8('k,b\n""');
+  const before = h.workbook.parseModel(bytes, "csv").sheets[0].cells;
+  const s = await h.open(bytes, "f.csv");
+  await s.edit(0, 0, 0, "K");
+  const after = h.workbook.parseModel(await s.save(), "csv").sheets[0].cells;
+  assert.equal(after.length, before.length, `${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+});
+
+test("a last row emptied by an edit is still there after a save", async () => {
+  for (const text of ["k\nb", "k\r\nb", "k\rb"]) {
+    const s = await h.open(utf8(text), "f.csv");
+    await s.edit(0, 1, 0, "");
+    const out = await s.save();
+    assert.deepEqual(h.workbook.parseModel(out, "csv").sheets[0].cells, [["k"], [""]], JSON.stringify(text));
+  }
+});
+
+test("an empty file and a lone line break stay as they are", async () => {
+  for (const text of ["", "\n", "\r\n"]) {
+    const s = await h.open(utf8(text), "f.csv");
+    await s.edit(0, 0, 0, "x");
+    await s.edit(0, 0, 0, "");
+    assert.equal(Buffer.from(await s.save()).toString(), text, JSON.stringify(text));
+  }
 });
 
 // ---- encodings
