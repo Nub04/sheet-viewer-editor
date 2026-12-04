@@ -316,3 +316,27 @@ test(".mat: bytes after the last element survive an edit of that element", async
   assert.ok(same(out.subarray(out.length - 3), tail));
   assert.equal(readMat(out.subarray(0, out.length - 3))[0].values[0], 2);
 });
+
+test(".mat: the global flag survives an edit of a global variable", async () => {
+  const bytes = file(matrix("G", "double", [[1, 2]], { flagsExtra: 0x400 }));
+  const s = await h.open(bytes, "a.mat");
+  await s.edit(0, 0, 0, "5");
+  const v = readMat(await s.save())[0];
+  assert.equal(v.flags & 0x400, 0x400, `flags ${v.flags.toString(16)}: the variable is no longer global`);
+});
+
+test(".mat: every flag bit survives a row insert, on a global logical and a global char", async () => {
+  const bytes = file(
+    matrix("L", "logical", [[1, 0]], { flagsExtra: 0x400 }),
+    charMatrix("S", ["ab"], { flagsExtra: 0x400 }),
+  );
+  const before = readMat(bytes);
+  const s = await h.open(bytes, "a.mat");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  await s.send({ type: "structural", sheet: 1, op: "addRow", index: 1 });
+  await s.edit(1, 1, 0, "cd");
+  const after = readMat(await s.save());
+  assert.deepEqual(after.map((v) => v.dims), [[2, 2], [2, 2]]);
+  assert.equal(after[0].flags, before[0].flags, `logical: flags ${before[0].flags.toString(16)} became ${after[0].flags.toString(16)}`);
+  assert.equal(after[1].flags, before[1].flags, `char: flags ${before[1].flags.toString(16)} became ${after[1].flags.toString(16)}`);
+});

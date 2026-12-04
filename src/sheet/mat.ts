@@ -89,6 +89,9 @@ export interface MatVariable {
   raw: Uint8Array;
   /** False for elements that are not variables (e.g. subsystem data). */
   visible: boolean;
+  /** The array flags word (class byte, logical, global and other bits) and the word after it, written back as read. */
+  flags?: number;
+  nzmax?: number;
 }
 
 export interface MatFile {
@@ -207,6 +210,7 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
   let off = start;
   const flagsTag = readTag(view, off, le);
   const flags = view.getUint32(flagsTag.dataOffset, le);
+  const nzmax = flagsTag.nbytes >= 8 ? view.getUint32(flagsTag.dataOffset + 4, le) : 0;
   const cls = flags & 0xff;
   const isLogical = (flags & FLAG_LOGICAL) !== 0;
   const isComplex = (flags & FLAG_COMPLEX) !== 0;
@@ -224,7 +228,7 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
   const className = isLogical ? "logical" : CLASS_NAMES[cls] || `class${cls}`;
   const rows = dims[0] || 0;
   const cols = dims[1] || 0;
-  const v: MatVariable = { name, className, dims, data: [], editable: false, raw, visible: true };
+  const v: MatVariable = { name, className, dims, data: [], editable: false, raw, visible: true, flags, nzmax };
 
   if (dims.length !== 2) {
     v.note = `${dims.join("×")} ${className} array (N-D), shown read-only`;
@@ -449,7 +453,6 @@ function writeMatrix(le: boolean, v: MatVariable): Uint8Array {
   let cls: number;
   let dataType: number;
   let data: Uint8Array;
-  let flagBits = 0;
 
   if (v.className === "char") {
     const lines = v.data.map((r) => String(r[0] ?? ""));
@@ -473,7 +476,6 @@ function writeMatrix(le: boolean, v: MatVariable): Uint8Array {
     cols = rows > 0 ? v.data[0].length : 0;
     cls = fmt.cls;
     dataType = fmt.mi;
-    if (v.className === "logical") flagBits |= FLAG_LOGICAL;
     data = new Uint8Array(rows * cols * fmt.size);
     const view = new DataView(data.buffer);
     let i = 0;
@@ -518,9 +520,11 @@ function writeMatrix(le: boolean, v: MatVariable): Uint8Array {
     }
   }
 
+  // The class never changes, so the flags word read from the file is written back whole: global and
+  // the other bits stay. A variable without one (not read from a file) gets the class and logical bit.
   const flags = new ByteWriter(le);
-  flags.u32(flagBits | cls);
-  flags.u32(0);
+  flags.u32(v.flags ?? ((v.className === "logical" ? FLAG_LOGICAL : 0) | cls));
+  flags.u32(v.nzmax ?? 0);
   const dims = new ByteWriter(le);
   dims.i32(rows);
   dims.i32(cols);
