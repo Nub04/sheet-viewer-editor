@@ -426,10 +426,37 @@ test("an .ods saved after an edit keeps its other cells' types", async () => {
   assert.deepEqual([ws.D1.t, ws.D1.v], ["n", 2]);
 });
 
-test("Save As .csv writes text that starts with = as its text, not as a formula result", async () => {
+test("Save As .csv writes text that starts with = as its text, not as a formula result, and says other programs may run it", async () => {
+  h.fake.warnings.length = 0;
   const s = await h.open(book(), "a.xlsx");
   const csv = Buffer.from(await s.saveAs("a.csv")).toString("utf8");
   assert.equal(csv.split("\n")[1], "007,12345678901234567890,=not a formula,2023-03-15,=A1 note");
+  const notes = h.fake.warnings.filter((w) => !w.modal && /formula/.test(w.message));
+  assert.equal(notes.length, 1, "one note after the save");
+  assert.match(notes[0].message, /C2, E2/);
+  assert.match(notes[0].message, /may (read|run) them as formulas/);
+  // Retyped as a value, a cell is not named; a CSV saved as CSV is not either.
+  h.fake.warnings.length = 0;
+  const t = await h.open(book(), "b.xlsx");
+  await t.edit(0, 1, 2, "plain");
+  await t.edit(0, 1, 4, "plain");
+  await t.saveAs("b.csv");
+  const c = await h.open(new TextEncoder().encode("=1+1,a\n"), "c.csv");
+  await c.edit(0, 0, 1, "b");
+  await c.saveAs("d.csv");
+  assert.equal(h.fake.warnings.filter((w) => /formula/.test(w.message)).length, 0);
+});
+
+test("the note about text that starts with = is not hidden by an earlier note, and comes for each .csv written", async () => {
+  h.fake.warnings.length = 0;
+  const s = await h.open(book(), "a.xlsx");
+  // Save As .ods first: its note says the error value D4 was saved as text.
+  await s.saveAs("b.ods");
+  await s.saveAs("c.csv");
+  await s.saveAs("d.csv");
+  const notes = h.fake.warnings.filter((w) => !w.modal).map((w) => w.message);
+  assert.equal(notes.filter((m) => /D4/.test(m) && /error/.test(m)).length, 1, "the .ods note");
+  assert.equal(notes.filter((m) => /starts with "="/.test(m)).length, 2, "one = note per .csv file");
 });
 
 test("a backup that does not say where rows moved is restored, and its rewrite says text may be saved as numbers", async () => {

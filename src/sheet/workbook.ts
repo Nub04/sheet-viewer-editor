@@ -167,6 +167,8 @@ export interface SerializeResult {
   textWarning?: string;
   /** Set when cells were saved as text because the format cannot hold their value. */
   valueWarning?: string;
+  /** Set when a .csv/.tsv holds workbook text that starts with "=", which other programs may run as a formula. Shown for each file. */
+  formulaTextWarning?: string;
   /** Set when a .csv/.tsv holds one sheet of several (see Model.oneOf). The save must ask first. */
   sheetWarning?: string;
   /**
@@ -1295,8 +1297,15 @@ function serializeDelimitedModel(model: Model): SerializeResult {
     ? `A .${model.fileType} file holds one ${one.noun}, so this writes only "${one.name}", the ${one.noun} on screen. ` +
       `The other ${one.others.length === 1 ? one.noun : `${one.others.length} ${one.noun}s`} (${nameList(one.others)}) will not be in it.`
     : undefined;
+  // Workbook text that reads like a formula ("=x") is written as that text, which another program may run.
+  const formulaText = textNotFormulas(model.sheets[0]);
+  const formulaTextWarning = formulaText?.size
+    ? `Cell(s) ${cellList([...formulaText].map((key) => XLSX.utils.encode_cell({ r: +key.split(":")[0], c: +key.split(":")[1] })))} ` +
+      `hold text that starts with "=", and the .${model.fileType} file holds that text as it is. ` +
+      "Excel and other spreadsheet programs that open it may run them as formulas."
+    : undefined;
   const bytes = encodeText(text, encoding, format.bom, format.strayBytes);
-  if (bytes) return { bytes, sheetWarning };
+  if (bytes) return { bytes, sheetWarning, formulaTextWarning };
   const utf8 = encodeText(text, "utf-8", format.bom);
   if (!utf8) {
     const refs = unrepresentableCells(cells, "utf-8", format.strayBytes);
@@ -1309,6 +1318,7 @@ function serializeDelimitedModel(model: Model): SerializeResult {
   return {
     bytes: utf8,
     sheetWarning,
+    formulaTextWarning,
     encoding: "utf-8",
     encodingWarning:
       `This file was read as ${ENCODING_NAMES[encoding]}, which cannot store the characters in cell(s) ${cellList(refs)}. ` +
