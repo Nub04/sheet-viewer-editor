@@ -163,8 +163,36 @@ export interface Model {
   runnable?: string[];
 }
 
+/**
+ * A question or note about cells. Each key is one cell and what the save
+ * makes of it, "A1" then NUL and more; `text` says it for the keys it is
+ * given, which may be only those not asked or told about before, so a cell
+ * is never passed over because an earlier answer covered others.
+ */
+export interface CellNote {
+  keys: string[];
+  text: (keys: string[]) => string;
+}
+
+export type CellNoteName = "formula" | "text" | "value" | "type" | "formulaText" | "char" | "reread";
+
+/** The cell reference a CellNote key starts with. */
+function refOf(key: string): string {
+  const nul = key.indexOf("\u0000");
+  return nul < 0 ? key : key.slice(0, nul);
+}
+
+function cellNote(keys: string[], text: (keys: string[]) => string | undefined): CellNote | undefined {
+  return keys.length ? { keys, text: (k) => text(k) ?? "" } : undefined;
+}
+
 /** The bytes to write, plus warnings for formatting that was dropped and formulas saved as text. */
 export interface SerializeResult {
+  /**
+   * The cell-by-cell form of the warnings below that name cells; the
+   * provider asks or tells again when a later save adds a cell.
+   */
+  cellNotes?: { [name in CellNoteName]?: CellNote };
   bytes: Uint8Array;
   /** Set when the workbook was rewritten because its formatting could not be kept. */
   warning?: string;
@@ -1337,17 +1365,26 @@ function serializeDelimitedModel(model: Model): SerializeResult {
       `The other ${one.others.length === 1 ? one.noun : `${one.others.length} ${one.noun}s`} (${nameList(one.others)}) will not be in it.`
     : undefined;
   // Workbook text that reads like a formula ("=x", "+A1", "@SUM(..)") is written as that text, which another program may run.
-  const formulaTextWarning = model.runnable?.length
-    ? `Cell(s) ${cellList(model.runnable)} hold text that starts with "=", "+", "-" or "@", and the .${model.fileType} file holds that text as it is. ` +
-      "Excel and other spreadsheet programs that open it may run them as formulas."
-    : undefined;
+  const formulaText = cellNote(
+    model.runnable ?? [],
+    (keys) =>
+      `Cell(s) ${cellList(keys)} hold text that starts with "=", "+", "-" or "@", and the .${model.fileType} file holds that text as it is. ` +
+      "Excel and other spreadsheet programs that open it may run them as formulas.",
+  );
+  const formulaTextWarning = formulaText?.text(formulaText.keys);
   const bytes = encodeText(text, encoding, format.bom, format.strayBytes, format.mixedUtf8);
   // Only a file whose encoding was a guess can read back otherwise; UTF-8 and UTF-16 files always read the same.
   if (bytes) {
     // A Windows-1252 file that gets no UTF-8 character reads back the same whenever it is read as Windows-1252 again.
     const sure = encoding === "windows-1252" && !format.mixedUtf8 && readsAsCp1252(bytes, format.bom);
-    const rereadWarning = !sure && (encoding === "windows-1252" || format.strayBytes) ? rereadNote(bytes, text, format.bom, model) : undefined;
-    return { bytes, sheetWarning, formulaTextWarning, rereadWarning };
+    const reread = !sure && (encoding === "windows-1252" || format.strayBytes) ? rereadNote(bytes, text, format.bom, model) : undefined;
+    return {
+      bytes,
+      sheetWarning,
+      formulaTextWarning,
+      rereadWarning: reread?.text(reread.keys),
+      cellNotes: { formulaText, reread },
+    };
   }
   const utf8 = encodeText(text, "utf-8", format.bom);
   if (!utf8) {
@@ -1362,6 +1399,7 @@ function serializeDelimitedModel(model: Model): SerializeResult {
     bytes: utf8,
     sheetWarning,
     formulaTextWarning,
+    cellNotes: { formulaText },
     encoding: "utf-8",
     encodingWarning:
       `This file was read as ${ENCODING_NAMES[encoding]}, which cannot store the characters in cell(s) ${cellList(refs)}. ` +
@@ -1381,22 +1419,20 @@ function shown(text: string): string {
  * when that is not as `text` (with `bom`): the guess would come out another
  * way, or stray bytes would join into a character. Undefined when it reads back the same.
  */
-function rereadNote(bytes: Uint8Array, text: string, bom: boolean, model: Model): string | undefined {
+function rereadNote(bytes: Uint8Array, text: string, bom: boolean, model: Model): CellNote | undefined {
   const back = decodeText(bytes);
   if (back.text === text && back.bom === bom) return undefined;
   const delimiter = model.fileType === "tsv" ? "\t" : ",";
   const rows = parseDelimited(bytes, delimiter).rows;
   const cells = model.sheets[0]?.cells ?? [];
-  const refs: string[] = [];
-  let example = "";
+  // Key: the cell, then what it holds now and what it will read as.
+  const keys: string[] = [];
   for (let r = 0; r < Math.max(rows.length, cells.length); r++) {
     const a = cells[r] ?? [];
     const b = rows[r] ?? [];
     for (let c = 0; c < Math.max(a.length, b.length); c++) {
       if ((a[c] ?? "") === (b[c] ?? "")) continue;
-      const ref = XLSX.utils.encode_cell({ r, c });
-      if (!example) example = `, so ${ref} will show "${shown(b[c] ?? "")}" instead of "${shown(a[c] ?? "")}"`;
-      refs.push(ref);
+      keys.push(`${XLSX.utils.encode_cell({ r, c })}\u0000${a[c] ?? ""}\u0000${b[c] ?? ""}`);
     }
   }
   const how = back.strayBytes
@@ -1405,8 +1441,18 @@ function rereadNote(bytes: Uint8Array, text: string, bom: boolean, model: Model)
       ? "Windows-1252 (it holds UTF-8 characters too)"
       : ENCODING_NAMES[back.encoding];
   const mark = back.bom && !bom ? ", and its first character will be taken for a byte order mark and dropped" : "";
-  const where = refs.length ? ` Cell(s) ${cellList(refs)} will read differently${example}.` : "";
-  return `When this file is opened again, it will not read as it does now: it will be read as ${how}${mark}.${where}`;
+  const head = `When this file is opened again, it will not read as it does now: it will be read as ${how}${mark}.`;
+  // A change no cell shows (the byte order mark alone) is one key of its own.
+  if (keys.length === 0) keys.push(`\u0000${how}${mark}`);
+  return {
+    keys,
+    text: (some) => {
+      const named = some.filter((k) => refOf(k) !== "");
+      if (named.length === 0) return head;
+      const [ref, now, then] = named[0].split("\u0000");
+      return `${head} Cell(s) ${cellList(named.map(refOf))} will read differently, so ${ref} will show "${shown(then)}" instead of "${shown(now)}".`;
+    },
+  };
 }
 
 export function serializeModel(model: Model): SerializeResult {
@@ -1440,16 +1486,43 @@ export function serializeModel(model: Model): SerializeResult {
   const textErrors: string[] = [];
   const errorFormulas: string[] = [];
   const retypedText: string[] = [];
-  const notes = () => ({
-    typeWarning: retypedText.length
-      ? `Sheet Editor saved ${retypedText.length} cell(s) of the .${model.delimited?.delimiter === "\t" ? "tsv" : "csv"} text as numbers or TRUE/FALSE, ` +
-        `which do not read back as the text they had: ${cellList(retypedText)}.`
-      : undefined,
-    formulaWarning: invalidFormulaNote(invalid),
-    textWarning: truncatedNote(truncated),
-    charWarning: brokenNote(broken, model.fileType),
-    valueWarning: errorTextNote(model.fileType, textErrors, errorFormulas),
-  });
+  const notes = () => {
+    const from = model.delimited?.delimiter === "\t" ? "tsv" : "csv";
+    const cellNotes = {
+      // Key: the cell, the text and what it was saved as; only the named ones are spelled out.
+      type: cellNote(retypedText, (keys) => {
+        const named = keys.slice(0, 5).map((k) => {
+          const [ref, raw, as] = k.split("\u0000");
+          return `${ref} ("${raw}" as ${as})`;
+        });
+        return (
+          `Sheet Editor saved ${keys.length} cell(s) of the .${from} text as numbers or TRUE/FALSE, ` +
+          `which do not read back as the text they had: ${named.join(", ")}${keys.length > 5 ? ` and ${keys.length - 5} more` : ""}.`
+        );
+      }),
+      formula: cellNote(invalid, invalidFormulaNote),
+      text: cellNote(truncated, truncatedNote),
+      char: cellNote(broken, (keys) => brokenNote(keys, model.fileType)),
+      value: cellNote(
+        [...textErrors.map((r) => `${r}\u0000value`), ...errorFormulas.map((r) => `${r}\u0000formula`)],
+        (keys) =>
+          errorTextNote(
+            model.fileType,
+            keys.filter((k) => k.endsWith("\u0000value")).map(refOf),
+            keys.filter((k) => k.endsWith("\u0000formula")).map(refOf),
+          ),
+      ),
+    };
+    const all = (n?: CellNote) => n?.text(n.keys);
+    return {
+      cellNotes,
+      typeWarning: all(cellNotes.type),
+      formulaWarning: all(cellNotes.formula),
+      textWarning: all(cellNotes.text),
+      charWarning: all(cellNotes.char),
+      valueWarning: all(cellNotes.value),
+    };
+  };
   // A restored backup that lost track of moved cells: their original types are not known (see KeptCells).
   const lost = model.keptLost
     ? " Cells that rows and columns moved before this window was restored are saved from their text, so text that looks like a number or a date may be saved as one."
@@ -1724,11 +1797,9 @@ function rewriteWorkbook(
       const v = typedValue(clampText(raw, () => `${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`, truncated));
       // Text from a CSV stored as a number or TRUE/FALSE that does not read back as that text ("007", " 9", "1e3", "true").
       if (fromText && typeof v !== "string" && (typeof v === "number" ? String(v) : v ? "TRUE" : "FALSE") !== raw) {
-        // Only the first five are named (cellList); the rest are counted, not formatted.
+        // A compact key for every cell: the note spells out only the five it names.
         retypedText.push(
-          retypedText.length >= 5
-            ? ""
-            : `${XLSX.utils.encode_cell({ r, c })} ("${raw.length > 20 ? raw.slice(0, 20) + "\u2026" : raw}" as ${typeof v === "number" ? v : v ? "TRUE" : "FALSE"})`,
+          `${XLSX.utils.encode_cell({ r, c })}\u0000${raw.length > 20 ? raw.slice(0, 20) + "\u2026" : raw}\u0000${typeof v === "number" ? v : v ? "TRUE" : "FALSE"}`,
         );
       }
       return packaged && typeof v === "string" ? escapeEncodedUnderscores(v) : v;

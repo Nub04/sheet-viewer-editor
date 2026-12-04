@@ -4,7 +4,7 @@
 import * as vscode from "vscode";
 import * as path from "path";
 import type * as WorkbookModule from "./workbook";
-import type { Model } from "./workbook";
+import type { CellNote, Model } from "./workbook";
 import { loadInMatlab, setActiveMat } from "../matlab";
 import { isIndex, isObject, nonce } from "../util";
 
@@ -40,8 +40,8 @@ export class SheetDocument implements vscode.CustomDocument {
    */
   readonly onModelChanged = this._onModelChanged.event;
 
-  /** Each kind of warning is shown at most once per document, so one cannot hide the other. */
-  private readonly shownWarnings = new Set<string>();
+  /** For each question or note and file: the cell keys (see CellNote) already asked or told about. */
+  private readonly seenCells = new Map<string, Set<string>>();
   /**
    * Losses the user agreed to, so each is asked about once per document:
    * "rewrite" (this file rebuilt from its cell values, after a row or column
@@ -131,31 +131,55 @@ export class SheetDocument implements vscode.CustomDocument {
     if (result.sheetWarning && !(await this.confirmRewrite(sheetKind, `${result.sheetWarning} Save anyway?`, "Save anyway"))) {
       throw new Error("Save cancelled: the file was left unchanged.");
     }
-    if (result.charWarning && !(await this.confirmRewrite(`chars:${target.toString()}`, `${result.charWarning} Save anyway?`, "Save anyway"))) {
+    const notes = result.cellNotes ?? {};
+    if (notes.char && !(await this.confirmCells(`chars:${target.toString()}`, notes.char))) {
       throw new Error("Save cancelled: the file was left unchanged.");
     }
     if (result.encodingWarning && !(await this.confirmRewrite(encodingKind, `${result.encodingWarning} Save as UTF-8?`, "Save as UTF-8"))) {
       throw new Error("Save cancelled: the file was left unchanged.");
     }
-    // Asked again whenever it says something else: an answer for one change is not one for another.
-    if (result.rereadWarning && !(await this.confirmRewrite(`reread:${target.toString()}:${result.rereadWarning}`, `${result.rereadWarning} Save anyway?`, "Save anyway"))) {
+    // Asked again for any cell the answer did not cover: an answer for one change is not one for another.
+    if (notes.reread && !(await this.confirmCells(`reread:${target.toString()}`, notes.reread))) {
       throw new Error("Save cancelled: the file was left unchanged.");
     }
     await vscode.workspace.fs.writeFile(target, result.bytes);
     // The file is now in that encoding, so later saves write it the same way.
     if (inPlace && result.encoding && this.model.delimited) this.model.delimited.format.encoding = result.encoding;
-    if (result.formulaWarning) this.warnOnce("formula", result.formulaWarning);
-    if (result.textWarning) this.warnOnce("text", result.textWarning);
-    if (result.valueWarning) this.warnOnce("value", result.valueWarning);
-    if (result.typeWarning) this.warnOnce(`type:${target.toString()}`, result.typeWarning);
-    if (result.formulaTextWarning) this.warnOnce(`formula-text:${target.toString()}`, result.formulaTextWarning);
+    // Each note names the cells it has not named before for this file.
+    for (const name of ["formula", "text", "value", "type", "formulaText"] as const) {
+      const note = notes[name];
+      if (note) this.noteCells(`${name}:${target.toString()}`, note);
+    }
   }
 
-  private warnOnce(kind: string, message: string): void {
-    if (this.shownWarnings.has(kind)) return;
-    this.shownWarnings.add(kind);
-    // Not awaited: the save should not wait for the user to dismiss the message.
-    void vscode.window.showWarningMessage(message);
+  /** The keys of `note` not asked or told about before under `kind`. */
+  private unseen(kind: string, note: CellNote): string[] {
+    const seen = this.seenCells.get(kind);
+    return seen ? note.keys.filter((k) => !seen.has(k)) : note.keys;
+  }
+
+  private remember(kind: string, keys: string[]): void {
+    let seen = this.seenCells.get(kind);
+    if (!seen) this.seenCells.set(kind, (seen = new Set()));
+    for (const k of keys) seen.add(k);
+  }
+
+  /** Ask about the cells of `note` not asked about before; true when there were none or the user agreed. */
+  private async confirmCells(kind: string, note: CellNote): Promise<boolean> {
+    const keys = this.unseen(kind, note);
+    if (keys.length === 0) return true;
+    const choice = await vscode.window.showWarningMessage(`${note.text(keys)} Save anyway?`, { modal: true }, "Save anyway");
+    if (choice !== "Save anyway") return false;
+    this.remember(kind, keys);
+    return true;
+  }
+
+  /** Tell about the cells of `note` not told about before. Not awaited: the save does not wait for the message. */
+  private noteCells(kind: string, note: CellNote): void {
+    const keys = this.unseen(kind, note);
+    if (keys.length === 0) return;
+    this.remember(kind, keys);
+    void vscode.window.showWarningMessage(note.text(keys));
   }
 
   async revert(): Promise<void> {

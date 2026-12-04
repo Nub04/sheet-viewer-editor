@@ -888,3 +888,34 @@ test("a date format with conditions shows each value by the section its conditio
   assert.deepEqual(s.doc.model.sheets[0].cells[0], ["06:00", "2023-03-15"]);
   assert.equal(Buffer.from(await s.saveAs("a.csv")).toString(), "06:00,2023-03-15\n");
 });
+
+test("the .ods error note names a new error cell on a later save", async () => {
+  const src = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(src, XLSX.utils.aoa_to_sheet([[1, 2]]), "S");
+  const s = await h.open(new Uint8Array(XLSX.write(src, { type: "array", bookType: "ods" })), "a.ods");
+  await s.edit(0, 1, 0, "=1/0");
+  h.fake.warnings.length = 0;
+  await s.save();
+  assert.ok(h.fake.warnings.some((w) => !w.modal && /A2/.test(w.message)), "A2 named");
+  await s.edit(0, 2, 1, "=NA()");
+  h.fake.warnings.length = 0;
+  await s.save();
+  const notes = h.fake.warnings.filter((w) => !w.modal && /error/.test(w.message));
+  assert.equal(notes.length, 1, "a note for B3");
+  assert.match(notes[0].message, /B3/);
+  assert.doesNotMatch(notes[0].message, /A2/);
+});
+
+test("the note about CSV text saved as numbers names a new cell on a later save to the same file", async () => {
+  const s = await h.open(new TextEncoder().encode("007,x\n"), "a.csv");
+  const target = s.doc.uri.constructor.file(path.join(h.tmp, `${Math.random().toString(36).slice(2)}-b.xlsx`));
+  h.fake.warnings.length = 0;
+  await s.provider.saveCustomDocumentAs(s.doc, target);
+  assert.ok(h.fake.warnings.some((w) => /A1/.test(w.message) && /007/.test(w.message)));
+  await s.edit(0, 0, 1, "1.50");
+  h.fake.warnings.length = 0;
+  await s.provider.saveCustomDocumentAs(s.doc, target);
+  const notes = h.fake.warnings.filter((w) => /1\.50/.test(w.message));
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].message, /B1/);
+});

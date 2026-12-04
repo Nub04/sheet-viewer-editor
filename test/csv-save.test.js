@@ -641,3 +641,40 @@ test("a row that starts with U+FEFF and becomes the first row is quoted, so it d
   assert.equal(back.delimited.format.bom, false);
   assert.deepEqual(back.sheets[0].cells, [["﻿x", "y"]]);
 });
+
+// ---- a question or note answered once still names cells it has not named
+
+test("the reread question comes again for a cell it did not name before", async () => {
+  const bytes = new Uint8Array(Buffer.concat([Buffer.from("id,name\n1,Renée Zürich\n2,"), Buffer.from([0x93, 0x94, 0x96, 0x97, 0x91, 0x92, 0x85, 0x86, 0x87, 0x88, 0x0a])]));
+  const s = await h.open(bytes, "f.csv");
+  assert.equal(s.doc.model.delimited.format.encoding, "windows-1252");
+  for (let c = 0; c < 7; c++) await s.edit(0, 3, c, `→${c}`);
+  h.fake.warnings.length = 0;
+  await s.save();
+  assert.equal(h.fake.warnings.filter((w) => w.modal).length, 1, "asked the first time");
+  await s.edit(0, 3, 6, "plain");
+  await s.edit(0, 3, 7, "→new");
+  h.fake.warnings.length = 0;
+  h.fake.answers.push(undefined);
+  await assert.rejects(s.provider.saveCustomDocument(s.doc), /cancel/i);
+  const asked = h.fake.warnings.filter((w) => w.modal);
+  assert.equal(asked.length, 1, "asked again for H4");
+  assert.match(asked[0].message, /H4/);
+});
+
+test("the stray-byte question for a workbook Save As comes again for a new cell", async () => {
+  const s = await h.open(strayFile(), "f.csv");
+  const out = require("path").join(h.tmp, `${Math.random().toString(36).slice(2)}-same.xlsx`);
+  const target = s.doc.uri.constructor.file(out);
+  h.fake.warnings.length = 0;
+  await s.provider.saveCustomDocumentAs(s.doc, target);
+  assert.equal(h.fake.warnings.filter((w) => w.modal).length, 1);
+  await s.edit(0, 0, 0, "n\uDC97");
+  h.fake.warnings.length = 0;
+  h.fake.answers.push(undefined);
+  await assert.rejects(s.provider.saveCustomDocumentAs(s.doc, target), /cancel/i);
+  const asked = h.fake.warnings.filter((w) => w.modal);
+  assert.equal(asked.length, 1);
+  assert.match(asked[0].message, /A1/);
+  assert.doesNotMatch(asked[0].message, /B3/);
+});
