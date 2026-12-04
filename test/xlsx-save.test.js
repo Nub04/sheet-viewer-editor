@@ -804,3 +804,27 @@ test("an .ods saved in place after an unrelated edit keeps its formulas that giv
   assert.equal(ws.C1?.f, "VLOOKUP(9,A1:A1,1,FALSE)");
   assert.equal(ws.D1.v, 6);
 });
+
+test("Save As .csv names cells whose text other programs may run: formula results and text starting with +, - or @", async () => {
+  h.fake.warnings.length = 0;
+  const ws = XLSX.utils.aoa_to_sheet([
+    [
+      { t: "s", v: "+A1" },
+      { t: "s", v: "@SUM(1)" },
+      { t: "s", v: "-A1" },
+      { t: "n", v: -5 },
+      { t: "s", v: "=1+1", f: '"=1+1"' },
+      { t: "s", v: "-" },
+      { t: "s", v: "+1.5e3" },
+    ],
+  ]);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "S");
+  const s = await h.open(new Uint8Array(XLSX.write(wb, { type: "array", bookType: "xlsx" })), "a.xlsx");
+  const csv = Buffer.from(await s.saveAs("a.csv")).toString("utf8");
+  assert.equal(csv.split("\n")[0], "+A1,@SUM(1),-A1,-5,=1+1,-,+1.5e3");
+  const notes = h.fake.warnings.filter((w) => !w.modal && /formula/.test(w.message));
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].message, /A1, B1, C1, E1\b/);
+  assert.doesNotMatch(notes[0].message, /D1|F1|G1/);
+});

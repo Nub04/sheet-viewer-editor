@@ -155,6 +155,12 @@ export interface Model {
    * file cannot hold.
    */
   oneOf?: { index: number; name: string; others: string[]; noun: "sheet" | "variable" };
+  /**
+   * Set by retarget() when a .csv/.tsv is made from a workbook: the cells
+   * whose written text starts with "=", "+", "-" or "@" and is not a number,
+   * which spreadsheet programs that open the file may run as formulas.
+   */
+  runnable?: string[];
 }
 
 /** The bytes to write, plus warnings for formatting that was dropped and formulas saved as text. */
@@ -1301,11 +1307,9 @@ function serializeDelimitedModel(model: Model): SerializeResult {
     ? `A .${model.fileType} file holds one ${one.noun}, so this writes only "${one.name}", the ${one.noun} on screen. ` +
       `The other ${one.others.length === 1 ? one.noun : `${one.others.length} ${one.noun}s`} (${nameList(one.others)}) will not be in it.`
     : undefined;
-  // Workbook text that reads like a formula ("=x") is written as that text, which another program may run.
-  const formulaText = textNotFormulas(model.sheets[0]);
-  const formulaTextWarning = formulaText?.size
-    ? `Cell(s) ${cellList([...formulaText].map((key) => XLSX.utils.encode_cell({ r: +key.split(":")[0], c: +key.split(":")[1] })))} ` +
-      `hold text that starts with "=", and the .${model.fileType} file holds that text as it is. ` +
+  // Workbook text that reads like a formula ("=x", "+A1", "@SUM(..)") is written as that text, which another program may run.
+  const formulaTextWarning = model.runnable?.length
+    ? `Cell(s) ${cellList(model.runnable)} hold text that starts with "=", "+", "-" or "@", and the .${model.fileType} file holds that text as it is. ` +
       "Excel and other spreadsheet programs that open it may run them as formulas."
     : undefined;
   const bytes = encodeText(text, encoding, format.bom, format.strayBytes, format.mixedUtf8);
@@ -1751,6 +1755,14 @@ const odsFormats = new Map<string, string>();
  * Convert a model for "Save As" to another format. A .csv or .tsv holds one
  * sheet: `sheet` (the one on screen) of a workbook or .mat file.
  */
+/** True for text that spreadsheet programs run as a formula when they read it from a CSV: "=x", "+A1", "-A1", "@SUM(..)", not a number. */
+function runsAsFormula(text: string): boolean {
+  const first = text.charCodeAt(0);
+  // = + - @
+  if (text.length < 2 || (first !== 61 && first !== 43 && first !== 45 && first !== 64)) return false;
+  return first === 61 || first === 64 || !/^[+-](\d+\.?\d*|\.\d+)([eE][+-]?\d+)?%?$/.test(text);
+}
+
 export function retarget(model: Model, target: string, sheet = 0): Model {
   if (target === model.fileType || !FILE_TYPES.has(target)) return model;
   if (target === "mat") {
@@ -1784,6 +1796,14 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
       row.map((raw, ci) => (formulas && Formula.isFormula(raw) && !asText?.has(`${ri}:${ci}`) ? shown(engine().value(si, ri, ci), ri, ci) : raw)),
     );
     const others = model.sheets.filter((_, i) => i !== si).map((s) => s.name);
+    const runnable: string[] = [];
+    if (model.fileType !== "mat") {
+      cells.forEach((row, r) =>
+        row.forEach((v, c) => {
+          if (runsAsFormula(v)) runnable.push(XLSX.utils.encode_cell({ r, c }));
+        }),
+      );
+    }
     return {
       ...model,
       fileType: target,
@@ -1792,6 +1812,7 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
       delimited: undefined,
       sheets: [{ ...chosen, cells }],
       oneOf: others.length > 0 ? { index: si, name: chosen.name, others, noun } : undefined,
+      runnable,
     };
   }
   // Another format never patches the original package; the save warns that the rewrite drops formatting.
