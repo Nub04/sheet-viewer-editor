@@ -235,3 +235,24 @@ test("unterminated comments, CDATA and quotes end the scan instead of backtracki
   assert.ok(Date.now() - started < 2000);
   assert.equal(s.title, "Kept");
 });
+
+test("a slide target named like an Object.prototype member reads as a missing slide", async () => {
+  const bytes = pack({
+    "ppt/presentation.xml": presentation(["rId1", "rId2", "rId3"]),
+    "ppt/_rels/presentation.xml.rels": rels([
+      ["rId1", REL_SLIDE, "/constructor"],
+      ["rId2", REL_SLIDE, "/toString"],
+      ["rId3", REL_SLIDE, "slides/slide1.xml"],
+    ]),
+    "ppt/slides/slide1.xml": slide([shape("title", [para(run("Real"))])]),
+  });
+  const slides = await extractOutline(bytes);
+  assert.deepEqual(
+    slides.map((s) => [s.index, s.title, s.paragraphs, s.notes]),
+    [
+      [1, "", [], ""],
+      [2, "", [], ""],
+      [3, "Real", [], ""],
+    ],
+  );
+});
