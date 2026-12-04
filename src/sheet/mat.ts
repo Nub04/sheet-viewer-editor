@@ -92,6 +92,22 @@ export interface MatVariable {
   /** The array flags word (class byte, logical, global and other bits) and the word after it, written back as read. */
   flags?: number;
   nzmax?: number;
+  /**
+   * Where the data of an editable variable starts, counted from the start of
+   * its miMATRIX element (inflated, for a compressed one), and its miTYPE. A
+   * save copies unedited elements from there, bit for bit.
+   */
+  dataAt?: number;
+  dataType?: number;
+}
+
+/** One edited variable to write: its grid now, its grid as read, and where rows and columns as read are now. */
+export interface MatEdit {
+  cells: string[][];
+  original: string[][];
+  /** Row and column of the variable as read to their place in `cells`, or -1 once deleted. Absent: nothing moved. */
+  rowTo?: Int32Array;
+  colTo?: Int32Array;
 }
 
 export interface MatFile {
@@ -146,6 +162,7 @@ function elementSize(type: number): number {
 
 function formatNumber(v: number): string {
   if (Number.isNaN(v)) return "NaN";
+  if (Object.is(v, -0)) return "-0";
   if (v === Infinity) return "Inf";
   if (v === -Infinity) return "-Inf";
   return String(v);
@@ -244,6 +261,8 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
   }
 
   const dataTag = readTag(view, off, le);
+  v.dataAt = dataTag.dataOffset - (start - 8);
+  v.dataType = dataTag.type;
   const count = rows * cols;
   if (Math.floor(dataTag.nbytes / elementSize(dataTag.type)) < count) {
     v.note = `${className} array with unexpected data length, shown read-only`;
@@ -497,8 +516,98 @@ function toInteger(text: string, className: string): bigint {
   return DIGITS.test(s) ? BigInt(s) : BigInt(readNumber(s)!);
 }
 
+/** The variable's miMATRIX element as read, inflated when it was compressed. */
+function elementBytes(le: boolean, v: MatVariable): Uint8Array {
+  const view = new DataView(v.raw.buffer, v.raw.byteOffset, v.raw.byteLength);
+  if (view.getUint32(0, le) !== miCOMPRESSED) return v.raw;
+  return inflateSync(v.raw.subarray(8, 8 + view.getUint32(4, le)));
+}
+
+/** Write grid text as element `i` of `view`, in miTYPE `mi` of class `className`. */
+function encodeValue(view: DataView, i: number, mi: number, size: number, text: string, className: string, le: boolean): void {
+  const p = i * size;
+  switch (mi) {
+    case miDOUBLE:
+      return view.setFloat64(p, toFloat(text, className), le);
+    case miSINGLE:
+      return view.setFloat32(p, toFloat(text, className), le);
+    case miINT8:
+      return view.setInt8(p, Number(toInteger(text, className)));
+    case miUINT8:
+      return view.setUint8(p, Number(toInteger(text, className)));
+    case miINT16:
+      return view.setInt16(p, Number(toInteger(text, className)), le);
+    case miUINT16:
+      return view.setUint16(p, Number(toInteger(text, className)), le);
+    case miINT32:
+      return view.setInt32(p, Number(toInteger(text, className)), le);
+    case miUINT32:
+      return view.setUint32(p, Number(toInteger(text, className)), le);
+    case miINT64:
+      return view.setBigInt64(p, toInteger(text, className), le);
+    case miUINT64:
+      return view.setBigUint64(p, toInteger(text, className), le);
+  }
+}
+
+/**
+ * The data of an edited numeric or logical variable. An element whose text
+ * is the text it was read with is copied from the file bit for bit, so -0,
+ * NaN payloads and signalling NaNs stay as they were, also after rows and
+ * columns moved. Only typed and new elements are encoded from their text.
+ * Data MATLAB stored in a smaller type (a double as miUINT8) is written in
+ * the class's own type, from the text, which holds those values exactly.
+ */
+function numericData(le: boolean, v: MatVariable, edit: MatEdit, fmt: { mi: number; size: number }): Uint8Array {
+  const { cells, original } = edit;
+  const rows = cells.length;
+  const cols = rows > 0 ? cells[0].length : 0;
+  const data = new Uint8Array(rows * cols * fmt.size);
+  const view = new DataView(data.buffer);
+  const rows0 = original.length;
+  const cols0 = rows0 > 0 ? original[0].length : 0;
+  // Bits are copied only from data in the class's own type.
+  const el = v.dataType === fmt.mi && v.dataAt !== undefined ? elementBytes(le, v) : undefined;
+  const from = el ? el.subarray(v.dataAt!, v.dataAt! + rows0 * cols0 * fmt.size) : undefined;
+  const moved = !!edit.rowTo || !!edit.colTo;
+  if (from && !moved && rows === rows0 && cols === cols0) {
+    // Same place for every element: copy the data, then encode the cells whose text changed.
+    data.set(from);
+    for (let c = 0; c < cols; c++) {
+      for (let r = 0; r < rows; r++) {
+        const text = cells[r][c];
+        if (text !== original[r][c]) encodeValue(view, c * rows + r, fmt.mi, fmt.size, String(text ?? ""), v.className, le);
+      }
+    }
+    return data;
+  }
+  // Each element as read that is still in the grid with the same text is copied to its new place.
+  const copied = new Uint8Array(rows * cols);
+  if (from) {
+    for (let c0 = 0; c0 < cols0; c0++) {
+      const c = edit.colTo ? edit.colTo[c0] : c0;
+      if (c < 0 || c >= cols) continue;
+      for (let r0 = 0; r0 < rows0; r0++) {
+        const r = edit.rowTo ? edit.rowTo[r0] : r0;
+        if (r < 0 || r >= rows || cells[r][c] !== original[r0][c0]) continue;
+        const i = c * rows + r;
+        const i0 = (c0 * rows0 + r0) * fmt.size;
+        data.set(from.subarray(i0, i0 + fmt.size), i * fmt.size);
+        copied[i] = 1;
+      }
+    }
+  }
+  for (let c = 0; c < cols; c++) {
+    for (let r = 0; r < rows; r++) {
+      const i = c * rows + r;
+      if (!copied[i]) encodeValue(view, i, fmt.mi, fmt.size, String(cells[r]?.[c] ?? ""), v.className, le);
+    }
+  }
+  return data;
+}
+
 /** Serialise one edited variable as an uncompressed miMATRIX element. */
-function writeMatrix(le: boolean, v: MatVariable): Uint8Array {
+function writeMatrix(le: boolean, v: MatVariable, edit: MatEdit): Uint8Array {
   let rows: number;
   let cols: number;
   let cls: number;
@@ -506,7 +615,7 @@ function writeMatrix(le: boolean, v: MatVariable): Uint8Array {
   let data: Uint8Array;
 
   if (v.className === "char") {
-    const lines = v.data.map((r) => String(r[0] ?? ""));
+    const lines = edit.cells.map((r) => String(r[0] ?? ""));
     rows = lines.length;
     cols = lines.reduce((m, s) => Math.max(m, s.length), 0);
     cls = mxCHAR;
@@ -523,52 +632,11 @@ function writeMatrix(le: boolean, v: MatVariable): Uint8Array {
     }
   } else {
     const fmt = WRITE_FORMAT[v.className] ?? WRITE_FORMAT.double;
-    rows = v.data.length;
-    cols = rows > 0 ? v.data[0].length : 0;
+    rows = edit.cells.length;
+    cols = rows > 0 ? edit.cells[0].length : 0;
     cls = fmt.cls;
     dataType = fmt.mi;
-    data = new Uint8Array(rows * cols * fmt.size);
-    const view = new DataView(data.buffer);
-    let i = 0;
-    for (let c = 0; c < cols; c++) {
-      for (let r = 0; r < rows; r++) {
-        const text = String(v.data[r]?.[c] ?? "");
-        const p = i * fmt.size;
-        switch (fmt.mi) {
-          case miDOUBLE:
-            view.setFloat64(p, toFloat(text, v.className), le);
-            break;
-          case miSINGLE:
-            view.setFloat32(p, toFloat(text, v.className), le);
-            break;
-          case miINT8:
-            view.setInt8(p, Number(toInteger(text, v.className)));
-            break;
-          case miUINT8:
-            view.setUint8(p, Number(toInteger(text, v.className)));
-            break;
-          case miINT16:
-            view.setInt16(p, Number(toInteger(text, v.className)), le);
-            break;
-          case miUINT16:
-            view.setUint16(p, Number(toInteger(text, v.className)), le);
-            break;
-          case miINT32:
-            view.setInt32(p, Number(toInteger(text, v.className)), le);
-            break;
-          case miUINT32:
-            view.setUint32(p, Number(toInteger(text, v.className)), le);
-            break;
-          case miINT64:
-            view.setBigInt64(p, toInteger(text, v.className), le);
-            break;
-          case miUINT64:
-            view.setBigUint64(p, toInteger(text, v.className), le);
-            break;
-        }
-        i++;
-      }
-    }
+    data = numericData(le, v, edit, fmt);
   }
 
   // The class never changes, so the flags word read from the file is written back whole: global and
@@ -602,9 +670,12 @@ function concat(parts: Uint8Array[]): Uint8Array {
 }
 
 /** Write the file back. Only variables in `edited` are re-encoded; the rest keep their original bytes. */
-export function writeMat(file: MatFile, edited: Set<MatVariable>): Uint8Array {
+export function writeMat(file: MatFile, edited: Map<MatVariable, MatEdit>): Uint8Array {
   const parts = [file.header];
-  for (const v of file.variables) parts.push(v.editable && edited.has(v) ? writeMatrix(file.littleEndian, v) : v.raw);
+  for (const v of file.variables) {
+    const edit = v.editable ? edited.get(v) : undefined;
+    parts.push(edit ? writeMatrix(file.littleEndian, v, edit) : v.raw);
+  }
   parts.push(file.tail);
   return concat(parts);
 }

@@ -4,7 +4,7 @@
 // SheetJS.
 import * as XLSX from "xlsx";
 import { parseDelimited, serializeDelimited, encodeText, representable, countStrayBytes, DelimitedFormat, DelimitedSource, TextEncodingName } from "./csv";
-import { MatFile, MatVariable, matValueProblem, parseMat, writeMat } from "./mat";
+import { MatEdit, MatFile, MatVariable, matValueProblem, parseMat, writeMat } from "./mat";
 import { SheetMove, movedFormula } from "./formulaText";
 import {
   CellContent,
@@ -1096,8 +1096,8 @@ function parseMatModel(bytes: Uint8Array): Model {
       note: "No supported variables found in this .mat file.",
     });
   }
-  // Saving re-encodes only the variables that changed. The grids the parse made are
-  // kept as they are: a save replaces v.data, it never changes it in place.
+  // Saving re-encodes only the variables that changed, against the grids the parse made.
+  // Those are never changed: the sheets hold copies of their rows.
   const original = vars.map((v) => v.data);
   return { fileType: "mat", sheets, mat: { file, sheetVars: vars, original } };
 }
@@ -1299,15 +1299,21 @@ function serializeDelimitedModel(model: Model): SerializeResult {
 export function serializeModel(model: Model): SerializeResult {
   if (model.fileType === "mat" && model.mat) {
     const { file, sheetVars, original } = model.mat;
-    const edited = new Set<MatVariable>();
+    const edited = new Map<MatVariable, MatEdit>();
     model.sheets.forEach((sheet, i) => {
       const v = sheetVars[i];
       if (!v || !v.editable) return;
-      const data = v.className === "char" ? sheet.cells.map((r) => [r[0] ?? ""]) : sheet.cells.map((r) => r.slice());
-      if (!sameRows(data, original[i])) {
-        v.data = data;
-        edited.add(v);
+      const cells = v.className === "char" ? sheet.cells.map((r) => [r[0] ?? ""]) : sheet.cells;
+      if (sameRows(cells, original[i])) return;
+      const edit: MatEdit = { cells, original: original[i] };
+      // Rows and columns that moved: the writer copies each unedited element to its new place.
+      const moves = sheet.moves;
+      if (moves?.length) {
+        const cols0 = original[i][0]?.length ?? 0;
+        edit.rowTo = Int32Array.from({ length: original[i].length }, (_, r) => follow(r, moves, "row"));
+        edit.colTo = Int32Array.from({ length: cols0 }, (_, c) => follow(c, moves, "col"));
       }
+      edited.set(v, edit);
     });
     return { bytes: writeMat(file, edited) };
   }

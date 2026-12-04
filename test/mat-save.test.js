@@ -44,6 +44,14 @@ function element(type, payload, le = true) {
   return out;
 }
 
+/** A data element in the compact form: type and length in one 4-byte word, then up to 4 bytes of data. */
+function smallElement(type, payload, le = true) {
+  const out = new Uint8Array(8);
+  new DataView(out.buffer).setUint32(0, (payload.length << 16) | type, le);
+  out.set(payload, 4);
+  return out;
+}
+
 function header(le = true) {
   const hd = new Uint8Array(128).fill(32);
   const t = "MATLAB 5.0 MAT-file, holes test";
@@ -73,7 +81,8 @@ function put(view, p, fmt, x, le) {
 
 /**
  * A miMATRIX element. `grid` is row-major; values are written column-major.
- * opts: { le, flagsExtra, dataFmt (store as another miTYPE), compressed }
+ * opts: { le, flagsExtra, dataFmt (store as another miTYPE), compressed,
+ *   patch(dataView, le) to set exact element bits, small (4-byte tag form for data of up to 4 bytes) }
  */
 function matrix(name, className, grid, opts = {}) {
   const le = opts.le ?? true;
@@ -90,7 +99,9 @@ function matrix(name, className, grid, opts = {}) {
   const dv = new DataView(data.buffer);
   let i = 0;
   for (let c = 0; c < cols; c++) for (let r = 0; r < rows; r++) put(dv, (i++) * dataFmt.size, dataFmt, grid[r][c], le);
-  const el = element(mi.MATRIX, concat([element(mi.UINT32, flags, le), element(mi.INT32, dims, le), element(mi.INT8, Buffer.from(name), le), element(dataFmt.mi, data, le)]), le);
+  if (opts.patch) opts.patch(dv, le);
+  const dataEl = opts.small ? smallElement(dataFmt.mi, data, le) : element(dataFmt.mi, data, le);
+  const el = element(mi.MATRIX, concat([element(mi.UINT32, flags, le), element(mi.INT32, dims, le), element(mi.INT8, Buffer.from(name), le), dataEl]), le);
   return opts.compressed ? compressed(el, le) : el;
 }
 
@@ -147,7 +158,7 @@ function get(v, p, type, le) {
   }
 }
 
-/** Every top-level variable: { name, flags, dims, values (column-major, exact), rawBits (for doubles) }. */
+/** Every top-level variable: { name, flags, dims, values (column-major, exact), bits (for doubles and singles) }. */
 function readMat(bytes) {
   const le = bytes[126] === 73;
   const out = [];
@@ -180,6 +191,7 @@ function readMat(bytes) {
     for (let i = 0; i < count; i++) {
       values.push(get(bv, dt.data + i * SIZE[dt.type], dt.type, le));
       if (dt.type === mi.DOUBLE) bits.push(bv.getBigUint64(dt.data + i * 8, le));
+      else if (dt.type === mi.SINGLE) bits.push(BigInt(bv.getUint32(dt.data + i * 4, le)));
     }
     out.push({ name, flags, dims, values, bits });
   }
@@ -228,6 +240,30 @@ for (const [cls, grid] of Object.entries(SAMPLES)) {
     assert.ok(same(await s.save(), bytes));
   });
 
+  test(`.mat ${cls}: one edit changes that element only, exact bits elsewhere`, async () => {
+    const s = await h.open(bytes, "a.mat");
+    const typed = other(s.doc.model.sheets[1].cells[2][2]);
+    await s.edit(1, 2, 2, typed);
+    const out = await s.save();
+    const before = readMat(bytes);
+    const after = readMat(out);
+    assert.equal(after.length, 2);
+    // The untouched variable keeps its exact bytes.
+    const otherVar = matrix("other", "double", [[42]]);
+    assert.ok(same(out.subarray(128, 128 + otherVar.length), otherVar));
+    const b = before[1];
+    const a = after[1];
+    assert.equal(a.name, "v");
+    assert.deepEqual(a.dims, b.dims);
+    assert.equal(a.flags, b.flags, "array flags (class, logical, global) are kept");
+    // Column-major index of (2,2) in a 3x3 is 8.
+    for (let i = 0; i < b.values.length; i++) {
+      if (i === 8) continue;
+      if (b.bits.length) assert.equal(a.bits[i], b.bits[i], `element ${i}: bits ${b.bits[i].toString(16)} became ${a.bits[i].toString(16)}`);
+      else assert.ok(Object.is(Number(a.values[i]), Number(b.values[i])) && String(a.values[i]) === String(b.values[i]), `element ${i}: ${b.values[i]} became ${a.values[i]}`);
+    }
+    assert.equal(Number(a.values[8]), Number(typed));
+  });
 }
 
 // ------------------------------------------------------------ the aliasing question
@@ -436,4 +472,151 @@ test(".mat: a paste with a cell its class cannot hold is refused whole, with a m
   // Cells the paste clips away are not checked: they are not pasted.
   await s.send({ type: "paste", sheet: 0, row: 1, col: 2, values: [["60", "x"], ["y"]] });
   assert.deepEqual(s.doc.model.sheets[0].cells, [["1", "2", "3"], ["4", "5", "60"]]);
+});
+
+// ------------------------------------------------------------ exact bits: -0 and NaN payloads
+
+test(".mat: compressed and big-endian variables survive an edit to a neighbour, and take one themselves", async () => {
+  for (const le of [true, false]) {
+    const a = matrix("A", "double", [[1, -0], [3, 4]], { le, compressed: true });
+    const b = matrix("B", "uint16", [[10, 20]], { le });
+    const bytes = concat([header(le), a, b]);
+    let s = await h.open(bytes, "a.mat");
+    await s.edit(1, 0, 1, "21");
+    let out = await s.save();
+    assert.ok(same(out.subarray(128, 128 + a.length), a), "the compressed neighbour keeps its bytes");
+    assert.deepEqual(readMat(out)[1].values, [10, 21]);
+
+    s = await h.open(bytes, "a.mat");
+    await s.edit(0, 0, 0, "2");
+    out = await s.save();
+    const v = readMat(out)[0];
+    assert.equal(v.values[0], 2);
+    assert.ok(Object.is(v.values[2], -0), `-0 in A(1,2) became ${v.values[2]}`);
+  }
+});
+
+const QNAN_PAYLOAD = 0x7ff8000000000123n;
+const SNAN = 0x7ff0000000000001n;
+const NEG_NAN = 0xfff8000000000000n;
+const NEG_ZERO = 0x8000000000000000n;
+/** A 2x2 double whose first column holds two NaNs with other bits than JavaScript's, and -0 at (1,2). */
+const oddDoubles = (opts = {}) =>
+  matrix("D", "double", [[0, 0], [0, 5]], {
+    ...opts,
+    patch: (dv, le) => {
+      dv.setBigUint64(0, QNAN_PAYLOAD, le);
+      dv.setBigUint64(8, SNAN, le);
+      dv.setBigUint64(16, NEG_ZERO, le);
+    },
+  });
+
+test(".mat: NaN payloads, a signalling NaN, a negative NaN and -0 keep their bits through an edit, plain, compressed and big-endian", async () => {
+  for (const le of [true, false]) {
+    for (const compressed of [false, true]) {
+      const d = oddDoubles({ le, compressed });
+      const sgl = matrix("S", "single", [[0, 0], [0, 1]], {
+        le,
+        compressed,
+        patch: (dv, le2) => {
+          dv.setUint32(0, 0x7fc00123, le2);
+          dv.setUint32(4, 0xffc00000, le2);
+          dv.setUint32(8, 0x80000000, le2);
+        },
+      });
+      const n = matrix("N", "double", [[1, 2]], { le, compressed, patch: (dv, le2) => dv.setBigUint64(0, NEG_NAN, le2) });
+      const bytes = concat([header(le), d, sgl, n]);
+      const s = await h.open(bytes, "a.mat");
+      assert.equal(s.doc.model.sheets[0].cells[0][1], "-0", "the grid shows -0");
+      await s.edit(0, 1, 1, "6");
+      await s.edit(1, 1, 1, "2");
+      await s.edit(2, 0, 1, "3");
+      const after = readMat(await s.save());
+      const where = `${le ? "little" : "big"}-endian${compressed ? ", compressed" : ""}`;
+      assert.deepEqual(after[0].bits.slice(0, 3), [QNAN_PAYLOAD, SNAN, NEG_ZERO], `double, ${where}`);
+      assert.equal(after[0].values[3], 6);
+      assert.deepEqual(after[1].bits.slice(0, 3), [0x7fc00123n, 0xffc00000n, 0x80000000n], `single, ${where}`);
+      assert.equal(after[1].values[3], 2);
+      assert.equal(after[2].bits[0], NEG_NAN, `negative NaN, ${where}`);
+      assert.equal(after[2].values[1], 3);
+    }
+  }
+});
+
+test(".mat: NaN payloads and -0 keep their bits through row and column inserts and deletes", async () => {
+  const bytes = file(oddDoubles());
+  let s = await h.open(bytes, "a.mat");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  await s.send({ type: "structural", sheet: 0, op: "addCol", index: 0 });
+  // Now 3x3: row 0 and column 0 are new, the old grid sits at (1..2, 1..2).
+  let v = readMat(await s.save())[0];
+  assert.deepEqual(v.dims, [3, 3]);
+  assert.deepEqual(v.bits.slice(4, 6), [QNAN_PAYLOAD, SNAN]);
+  assert.equal(v.bits[7], NEG_ZERO);
+  assert.deepEqual(v.values.slice(0, 4), [0, 0, 0, 0], "new cells are 0");
+
+  s = await h.open(bytes, "a.mat");
+  await s.send({ type: "structural", sheet: 0, op: "delRow", index: 0 });
+  v = readMat(await s.save())[0];
+  assert.deepEqual(v.dims, [1, 2]);
+  assert.deepEqual(v.bits, [SNAN, 0x4014000000000000n]);
+
+  s = await h.open(bytes, "a.mat");
+  await s.send({ type: "structural", sheet: 0, op: "delCol", index: 0 });
+  v = readMat(await s.save())[0];
+  assert.deepEqual(v.dims, [2, 1]);
+  assert.deepEqual(v.bits, [NEG_ZERO, 0x4014000000000000n]);
+
+  // Undo of every move gives back the file as it was.
+  s = await h.open(bytes, "a.mat");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 1 });
+  await s.send({ type: "structural", sheet: 0, op: "delCol", index: 0 });
+  s.undo();
+  s.undo();
+  assert.ok(same(await s.save(), bytes));
+});
+
+test(".mat: a NaN or -0 typed into a cell, or a new cell on a NaN's old place, is written as typed", async () => {
+  const bytes = file(oddDoubles());
+  let s = await h.open(bytes, "a.mat");
+  // Delete row 0 and add a row at the end: (1,0) is now a new cell, not the old NaN.
+  await s.send({ type: "structural", sheet: 0, op: "delRow", index: 0 });
+  await s.send({ type: "structural", sheet: 0, op: "addRow" });
+  await s.edit(0, 1, 0, "NaN");
+  await s.edit(0, 1, 1, "-0");
+  let v = readMat(await s.save())[0];
+  assert.deepEqual(v.dims, [2, 2]);
+  assert.equal(v.bits[0], SNAN, "the NaN that moved up keeps its bits");
+  assert.ok(Number.isNaN(v.values[1]));
+  assert.notEqual(v.bits[1], QNAN_PAYLOAD, "a typed NaN is a plain NaN");
+  assert.equal(v.bits[3], NEG_ZERO, "a typed -0 is -0");
+
+  s = await h.open(bytes, "a.mat");
+  await s.edit(0, 0, 0, "0");
+  v = readMat(await s.save())[0];
+  assert.equal(v.bits[0], 0n);
+});
+
+test(".mat: data held in the 4-byte tag form is edited, and its other element kept", async () => {
+  const bytes = file(
+    matrix("I", "int16", [[-7, 6]], { small: true }),
+    matrix("S", "single", [[1]], { small: true, patch: (dv, le) => dv.setUint32(0, 0x80000000, le) }),
+  );
+  const s = await h.open(bytes, "a.mat");
+  assert.equal(s.doc.model.sheets[1].cells[0][0], "-0");
+  await s.edit(0, 0, 1, "9");
+  await s.edit(1, 0, 0, "2.5");
+  const after = readMat(await s.save());
+  assert.deepEqual(after[0].values, [-7, 9]);
+  assert.deepEqual(after[1].values, [2.5]);
+});
+
+test(".mat: a double stored compactly as miINT16 keeps its values through an edit and a row insert", async () => {
+  const bytes = file(matrix("A", "double", [[-300, 2], [3, 4]], { dataFmt: CLASSES.int16 }));
+  let s = await h.open(bytes, "a.mat");
+  await s.edit(0, 1, 1, "0.25");
+  assert.deepEqual(readMat(await s.save())[0].values, [-300, 3, 2, 0.25]);
+  s = await h.open(bytes, "a.mat");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  assert.deepEqual(readMat(await s.save())[0].values, [0, -300, 3, 0, 2, 4]);
 });
