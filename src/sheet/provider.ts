@@ -116,7 +116,12 @@ export class SheetDocument implements vscode.CustomDocument {
     if (result.warning && !(await this.confirmRewrite(kind, `${result.warning} Save anyway?`, "Save anyway"))) {
       throw new Error("Save cancelled: the workbook was left unchanged.");
     }
+    if (result.encodingWarning && !(await this.confirmRewrite("encoding", `${result.encodingWarning} Save as UTF-8?`, "Save as UTF-8"))) {
+      throw new Error("Save cancelled: the file was left unchanged.");
+    }
     await vscode.workspace.fs.writeFile(target, result.bytes);
+    // The file is now in that encoding, so later saves write it the same way.
+    if (result.encoding && model.delimited) model.delimited.format.encoding = result.encoding;
     if (result.formulaWarning) this.warnOnce("formula", result.formulaWarning);
     if (result.textWarning) this.warnOnce("text", result.textWarning);
   }

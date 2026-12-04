@@ -3,7 +3,7 @@
 // and loaded the first time a spreadsheet opens, so previews never load
 // SheetJS.
 import * as XLSX from "xlsx";
-import { parseDelimited, serializeDelimited, DelimitedFormat } from "./csv";
+import { parseDelimited, serializeDelimited, encodeText, representable, DelimitedFormat, TextEncodingName } from "./csv";
 import { MatFile, MatVariable, parseMat, writeMat } from "./mat";
 import { SheetMove, movedFormula } from "./formulaText";
 import {
@@ -113,6 +113,13 @@ export interface SerializeResult {
   formulaWarning?: string;
   /** Set when cell text was cut to the length Excel can hold. */
   textWarning?: string;
+  /**
+   * Set when edited cells hold characters the file's encoding cannot store, so
+   * `bytes` is the file in UTF-8 instead. The save must ask first.
+   */
+  encodingWarning?: string;
+  /** The encoding `bytes` is in, when it is not the one the file was read in. */
+  encoding?: TextEncodingName;
 }
 
 /** Longest text Excel keeps in one cell. */
@@ -189,9 +196,26 @@ function rectangular(rows: unknown[][]): string[][] {
 const BACKUP_MAGIC = new TextEncoder().encode("SEBKUP01");
 const BACKUP_HEADER_BYTES = BACKUP_MAGIC.length + 4;
 
+/**
+ * Prefix of a hot-exit backup of a CSV/TSV that is not UTF-8. The backup holds
+ * the text in UTF-8, which can hold any edit, and names the file's encoding
+ * on the first line, so a restored file is still saved in that encoding.
+ */
+const CSV_BACKUP_MAGIC = new TextEncoder().encode("\0SVE-CSV-BACKUP\0");
+
 export function parseModel(bytes: Uint8Array, fileType: FileType): Model {
   if ((fileType === "xlsx" || fileType === "xlsm") && startsWith(bytes, BACKUP_MAGIC)) {
     return parseBackup(bytes, fileType);
+  }
+  if ((fileType === "csv" || fileType === "tsv") && startsWith(bytes, CSV_BACKUP_MAGIC)) {
+    const eol = bytes.indexOf(0x0a, CSV_BACKUP_MAGIC.length);
+    const name = new TextDecoder().decode(bytes.subarray(CSV_BACKUP_MAGIC.length, eol));
+    if (eol < 0 || !["windows-1252", "utf-16le", "utf-16be"].includes(name)) {
+      throw new Error("This Sheet Editor backup is damaged and cannot be restored.");
+    }
+    const model = parseDelimitedModel(bytes.subarray(eol + 1), fileType, true);
+    model.delimited!.format.encoding = name as TextEncodingName;
+    return model;
   }
   return withPrototypeGuard(() => parse(bytes, fileType));
 }
@@ -219,20 +243,22 @@ function readLayout(bytes: Uint8Array, fileType: FileType): { layout?: SheetLayo
   }
 }
 
+function parseDelimitedModel(bytes: Uint8Array, fileType: "csv" | "tsv", utf8Backup: boolean): Model {
+  const delimiter = fileType === "tsv" ? "\t" : ",";
+  const parsed = parseDelimited(bytes, delimiter, utf8Backup);
+  return {
+    fileType,
+    delimited: {
+      delimiter,
+      format: { bom: parsed.bom, eol: parsed.eol, trailingNewline: parsed.trailingNewline, encoding: parsed.encoding },
+    },
+    sheets: [{ name: fileType.toUpperCase(), cells: parsed.rows, editable: true }],
+  };
+}
+
 function parse(bytes: Uint8Array, fileType: FileType): Model {
   if (fileType === "mat") return parseMatModel(bytes);
-  if (fileType === "csv" || fileType === "tsv") {
-    const delimiter = fileType === "tsv" ? "\t" : ",";
-    const parsed = parseDelimited(bytes, delimiter);
-    return {
-      fileType,
-      delimited: {
-        delimiter,
-        format: { bom: parsed.bom, eol: parsed.eol, trailingNewline: parsed.trailingNewline },
-      },
-      sheets: [{ name: fileType.toUpperCase(), cells: parsed.rows, editable: true }],
-    };
-  }
+  if (fileType === "csv" || fileType === "tsv") return parseDelimitedModel(bytes, fileType, false);
 
   // xlfn keeps the _xlfn. prefix on formulas, so they can be written back as Excel stores them.
   // Dense sheets (rows of cell arrays) read faster and use less memory than one key per cell.
@@ -343,6 +369,16 @@ function openedPackage(
  * patched. Other formats back up as a normal save.
  */
 export function backupBytes(model: Model): Uint8Array {
+  const encoding = model.delimited?.format.encoding;
+  if ((model.fileType === "csv" || model.fileType === "tsv") && encoding && encoding !== "utf-8") {
+    const result = serializeModel(model, "utf-8");
+    const head = new TextEncoder().encode(`${encoding}\n`);
+    const out = new Uint8Array(CSV_BACKUP_MAGIC.length + head.length + result.bytes.length);
+    out.set(CSV_BACKUP_MAGIC, 0);
+    out.set(head, CSV_BACKUP_MAGIC.length);
+    out.set(result.bytes, CSV_BACKUP_MAGIC.length + head.length);
+    return out;
+  }
   const source = model.xlsx;
   if (!source || source.fileType !== model.fileType) return serializeModel(model).bytes;
   const json = new TextEncoder().encode(
@@ -779,7 +815,61 @@ function applyFormulas(
   }
 }
 
-export function serializeModel(model: Model): SerializeResult {
+/** Where a delimited file's cells hold text `encoding` cannot store, as A1 references. */
+function unrepresentableCells(cells: string[][], encoding: TextEncodingName): string[] {
+  const refs: string[] = [];
+  cells.forEach((row, r) =>
+    row.forEach((v, c) => {
+      if (v && !representable(v, encoding)) refs.push(XLSX.utils.encode_cell({ r, c }));
+    }),
+  );
+  return refs;
+}
+
+function cellList(refs: string[]): string {
+  return refs.slice(0, 5).join(", ") + (refs.length > 5 ? ` and ${refs.length - 5} more` : "");
+}
+
+const ENCODING_NAMES: Record<TextEncodingName, string> = {
+  "utf-8": "UTF-8",
+  "windows-1252": "Windows-1252",
+  "utf-16le": "UTF-16LE",
+  "utf-16be": "UTF-16BE",
+};
+
+/**
+ * A CSV/TSV in the encoding it was read in. When edited cells hold characters
+ * that encoding cannot store, the bytes are UTF-8 and `encodingWarning` says
+ * so; text no encoding can write (an unpaired surrogate) is refused.
+ */
+function serializeDelimitedModel(model: Model, encodingOverride?: TextEncodingName): SerializeResult {
+  const delimiter = model.fileType === "tsv" ? "\t" : ",";
+  const format: DelimitedFormat = model.delimited?.format ?? { bom: false, eol: "\n", trailingNewline: true, encoding: "utf-8" };
+  const cells = model.sheets[0]?.cells ?? [[""]];
+  const text = serializeDelimited(cells, delimiter, format);
+  const encoding = encodingOverride ?? format.encoding;
+  const bytes = encodeText(text, encoding, format.bom);
+  if (bytes) return { bytes };
+  const utf8 = encodeText(text, "utf-8", format.bom);
+  if (!utf8) {
+    const refs = unrepresentableCells(cells, "utf-8");
+    throw new Error(
+      `Sheet Editor cannot save cell(s) ${cellList(refs)}: they hold a broken character (an unpaired UTF-16 surrogate) ` +
+        "that no text encoding can store. Retype those cells, then save again.",
+    );
+  }
+  const refs = unrepresentableCells(cells, encoding);
+  return {
+    bytes: utf8,
+    encoding: "utf-8",
+    encodingWarning:
+      `This file was read as ${ENCODING_NAMES[encoding]}, which cannot store the characters in cell(s) ${cellList(refs)}. ` +
+      `Saving will write the whole file as UTF-8 instead; programs that expect ${ENCODING_NAMES[encoding]} may then show its accented letters wrongly.`,
+  };
+}
+
+/** `encodingOverride` writes a CSV/TSV in that encoding instead of its own (for hot-exit backups). */
+export function serializeModel(model: Model, encodingOverride?: TextEncodingName): SerializeResult {
   if (model.fileType === "mat" && model.mat) {
     const { file, sheetVars, original } = model.mat;
     const edited = new Set<MatVariable>();
@@ -794,11 +884,7 @@ export function serializeModel(model: Model): SerializeResult {
     });
     return { bytes: writeMat(file, edited) };
   }
-  if (model.fileType === "csv" || model.fileType === "tsv") {
-    const delimiter = model.fileType === "tsv" ? "\t" : ",";
-    const format = model.delimited?.format ?? { bom: false, eol: "\n", trailingNewline: true };
-    return { bytes: serializeDelimited(model.sheets[0]?.cells ?? [[""]], delimiter, format) };
-  }
+  if (model.fileType === "csv" || model.fileType === "tsv") return serializeDelimitedModel(model, encodingOverride);
 
   // Same format as opened: patch the original package so only edited cells change.
   // `invalid` collects the cells whose formulas Excel cannot read; they are saved as text.
