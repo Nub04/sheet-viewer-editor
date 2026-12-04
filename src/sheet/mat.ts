@@ -514,8 +514,9 @@ export function matValueProblem(className: string, text: string): string | undef
 /** Grid text as a double or single value. Throws for text matValueProblem refuses. */
 function toFloat(text: string, className: string): number {
   const n = readNumber(text);
-  // Most values need no more checks: only Inf, NaN, 0 and values a single cannot hold might be refused.
-  if (n !== undefined && n !== 0 && Number.isFinite(className === "single" ? Math.fround(n) : n)) return n;
+  // Most values need no more checks: only Inf, NaN, 0 and values the class turns into one of those might be refused.
+  const stored = n === undefined ? NaN : className === "single" ? Math.fround(n) : n;
+  if (stored !== 0 && Number.isFinite(stored)) return n!;
   const problem = matValueProblem(className, text);
   if (problem) throw new Error(problem);
   return n!;

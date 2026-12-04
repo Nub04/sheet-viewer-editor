@@ -710,3 +710,12 @@ test(".mat: a number typed past the last column of a lower row widens the variab
   assert.deepEqual(v.dims, [2, 3]);
   assert.deepEqual(v.values, [1, 3, 2, 4, 0, 9], "the 9 is kept and the new cell above it is 0");
 });
+
+test(".mat: the writer itself refuses text a class cannot hold, so a model it was never checked on is not saved with a guess", () => {
+  const bytes = file(matrix("S", "single", [[1, 2]]), matrix("D", "double", [[1]]));
+  for (const [si, text] of [[0, "1e-50"], [0, "1e39"], [0, "1,5"], [1, "1e-400"], [1, "abc"]]) {
+    const model = h.workbook.parseModel(bytes, "mat");
+    model.sheets[si].cells[0][0] = text;
+    assert.throws(() => h.workbook.serializeModel(model), /single|double|number/, `"${text}" was written`);
+  }
+});
