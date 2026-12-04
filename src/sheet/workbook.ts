@@ -235,11 +235,16 @@ function pollutionError(keys: string[]): Error {
   );
 }
 
-/** What a date number format shows: bits of DATE_PART, TIME_PART, ELAPSED and SECONDS; 0 for a format that is not a date. */
+/**
+ * What a date number format shows: bits of DATE_PART, TIME_PART, ELAPSED and
+ * SECONDS, plus the decimal places of the seconds ("ss.00": 2) times
+ * PLACES; 0 for a format that is not a date.
+ */
 const DATE_PART = 1;
 const TIME_PART = 2;
 const ELAPSED = 4;
 const SECONDS = 8;
+const PLACES = 16;
 /** Cached by format text: a workbook has few formats. */
 const dateFormats = new Map<string, number>();
 
@@ -256,6 +261,8 @@ function dateKind(format: string | undefined): number {
       else kind = (time ? TIME_PART : 0) | (/[ydeb]/i.test(f) || (/m/i.test(f) && !time) ? DATE_PART : 0);
       if (/s/i.test(f)) kind |= SECONDS;
       if (kind === 0) kind = DATE_PART;
+      const places = /s\]?\.(0+)/i.exec(f);
+      if (places) kind |= Math.min(3, places[1].length) * PLACES;
     }
     if (dateFormats.size > 1000) dateFormats.clear();
     dateFormats.set(format, kind);
@@ -272,15 +279,20 @@ const LAST_SERIAL = 2958465;
  * with seconds when the format or the value has them. Worked out from the
  * serial number with UTC arithmetic, never a local-time Date, so every time
  * zone reads the same day. A date-only format shows the day the serial is
- * in, as Excel does; a time is rounded to the second, and a date and time
+ * in, as Excel does; a time is rounded to the second, or to the tenths,
+ * hundredths or thousandths its format shows ("ss.0"), and a date and time
  * that rounds up to midnight shows the next day. A serial no date can show
  * (negative, or past 9999-12-31) reads as its number.
  */
 function dateText(serial: number, kind: number, date1904: boolean): string {
-  if (!(serial >= 0) || serial > (kind & ELAPSED ? Number.MAX_SAFE_INTEGER / 86400 : LAST_SERIAL)) return String(serial);
+  // Fractions of a second the format shows: rounded to them, not to the second.
+  const places = Math.floor(kind / PLACES) & 3;
+  const scale = places ? 10 ** places : 1;
+  if (!(serial >= 0) || serial > (kind & ELAPSED ? Number.MAX_SAFE_INTEGER / 86400 / scale : LAST_SERIAL)) return String(serial);
   const out: number[] = [];
   const two = (n: number) => out.push(48 + Math.floor(n / 10), 48 + (n % 10));
-  const secs = kind & (TIME_PART | ELAPSED) ? Math.round(serial * 86400) : Math.floor(serial) * 86400;
+  const units = kind & (TIME_PART | ELAPSED) ? Math.round(serial * 86400 * scale) : Math.floor(serial) * 86400 * scale;
+  const secs = places ? Math.floor(units / scale) : units;
   const tod = secs % 86400;
   if (kind & DATE_PART) {
     // The 1900 date system: 1 is 1900-01-01, 0 is 1900-01-00 and 60 is 1900-02-29, a day that did not exist.
@@ -316,6 +328,12 @@ function dateText(serial: number, kind: number, date1904: boolean): string {
     if (kind & SECONDS || tod % 60 !== 0) {
       out.push(58);
       two(tod % 60);
+    }
+    if (places) {
+      out.push(46);
+      const frac = String(units - secs * scale);
+      for (let i = frac.length; i < places; i++) out.push(48);
+      for (let i = 0; i < frac.length; i++) out.push(frac.charCodeAt(i));
     }
   }
   // One flat string, not a chain of concatenated pieces.

@@ -175,6 +175,23 @@ test("date and time texts at the edges: the 1900 leap-year day, rounding, elapse
   }
 });
 
+test("times whose format shows tenths or hundredths of a second keep them in the grid and in Save As .csv", async () => {
+  const cells = [
+    [(5 * 60 + 30.5) / 86400, "mm:ss.0", "00:05:30.5"],
+    [1.25 + 0.25 / 86400, "[mm]:ss.00", "30:00:00.25"],
+    [0.5 + 0.123 / 86400, "h:mm:ss.000", "12:00:00.123"],
+    [59.96 / 86400, "mm:ss.0", "00:01:00.0"],
+    [45000.75 + 1.5 / 86400, "yyyy-mm-dd hh:mm:ss.0", "2023-03-15 18:00:01.5"],
+    [(5 * 60 + 30.5) / 86400, "mm:ss", "00:05:31"],
+  ];
+  const src = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(src, XLSX.utils.aoa_to_sheet([cells.map(([v, z]) => ({ t: "n", v, z }))]), "S");
+  const bytes = new Uint8Array(XLSX.write(src, { type: "array", bookType: "xlsx" }));
+  assert.deepEqual(h.workbook.parseModel(bytes, "xlsx").sheets[0].cells[0], cells.map((c) => c[2]));
+  const s = await h.open(bytes, "a.xlsx");
+  assert.equal(Buffer.from(await s.saveAs("a.csv")).toString("utf8").split("\n")[0], cells.map((c) => c[2]).join(","));
+});
+
 test("dates in a 1904-based workbook read as the same day as in Excel", () => {
   // 43538 in the 1904 date system is 2023-03-15.
   const bytes = book({ date1904: true, sheet: SHEET.replace("<v>45000</v>", "<v>43538</v>") });
