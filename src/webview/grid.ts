@@ -2,6 +2,8 @@
 // spacer rows and columns stand in for the rest, so huge files scroll fast.
 // The host owns the model: every edit is sent to it and becomes an undo step.
 
+import { dateText } from "../sheet/dateText";
+
 declare function acquireVsCodeApi(): {
   postMessage(msg: unknown): void;
   getState(): any;
@@ -14,6 +16,12 @@ interface Sheet {
   editable: boolean;
   note?: string;
   fc?: Record<string, [string, unknown]>;
+  /** Cells whose text is not what they hold (dates and error values): flat [row, col, value] triples, row-major. */
+  kv?: number[];
+  /** Each kv cell's text when the model arrived; a cell edited since is read as its new text. */
+  kvTexts?: string[];
+  /** Formula cells the file shows as dates: flat [row, col, kind] triples, row-major (kind as in dateText). */
+  kf?: number[];
 }
 interface Pos {
   r: number;
@@ -23,7 +31,14 @@ interface FormulaEngine {
   value(sheet: number, row: number, col: number): unknown;
 }
 interface SheetFormulaGlobal {
-  createEngine(sheets: Sheet[], opts: { fallback: (si: number, r: number, c: number, raw: string) => unknown }): FormulaEngine;
+  createEngine(
+    sheets: Sheet[],
+    opts: {
+      fallback: (si: number, r: number, c: number, raw: string) => unknown;
+      kept: (si: number) => { kv: number[]; texts: string[] } | null;
+      date1904: boolean;
+    },
+  ): FormulaEngine;
   display(v: unknown): string;
 }
 declare global {
@@ -59,6 +74,8 @@ let sheets: Sheet[] = [];
 let active = 0;
 let fileName = "";
 let fileType = "";
+/** Workbook dates count days from 1904-01-01, not 1900. */
+let date1904 = false;
 /** Selection anchor and active cell; the range spans both. */
 let anchor: Pos = { r: 0, c: 0 };
 let cursor: Pos = { r: 0, c: 0 };
@@ -105,9 +122,32 @@ function displayValue(r: number, c: number, raw: string): string {
         const hit = sheets[si]?.fc?.[`${rr}:${cc}`];
         return hit && hit[0] === rw ? hit[1] : undefined;
       },
+      kept: (si) => {
+        const s = sheets[si];
+        return s?.kv && s.kvTexts ? { kv: s.kv, texts: s.kvTexts } : null;
+      },
+      date1904,
     });
   }
-  return window.SheetFormula!.display(engine.value(active, r, c));
+  const v = engine.value(active, r, c);
+  const kind = typeof v === "number" ? dateKindAt(sheet()?.kf, r, c) : 0;
+  return kind ? dateText(v as number, kind, date1904) : window.SheetFormula!.display(v);
+}
+
+/** The kind of date a formula cell shows (see Sheet.kf), or 0. */
+function dateKindAt(kf: number[] | undefined, r: number, c: number): number {
+  if (!kf) return 0;
+  let lo = 0;
+  let hi = kf.length / 3 - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const mr = kf[mid * 3];
+    const mc = kf[mid * 3 + 1];
+    if (mr < r || (mr === r && mc < c)) lo = mid + 1;
+    else if (mr > r || mc > c) hi = mid - 1;
+    else return kf[mid * 3 + 2];
+  }
+  return 0;
 }
 
 function updateFormulaBar(): void {
@@ -158,6 +198,11 @@ function selection() {
     c1: Math.min(anchor.c, cursor.c),
     c2: Math.max(anchor.c, cursor.c),
   };
+}
+
+/** Tell the extension which sheet is on screen: Save As .csv writes that one. */
+function reportSheet(): void {
+  vscode.postMessage({ type: "activeSheet", sheet: active });
 }
 
 function persist(): void {
@@ -382,6 +427,7 @@ function renderTabs(): void {
       runSearch();
       showSheet();
       persist();
+      reportSheet();
     };
     tabsEl.appendChild(b);
   });
@@ -928,12 +974,21 @@ window.addEventListener("message", (ev) => {
   const first = sheets.length === 0;
   const want = first ? saved.active ?? 0 : active;
   sheets = msg.sheets;
+  for (const s of sheets) {
+    if (!Array.isArray(s.kv)) continue;
+    const kv = s.kv;
+    // References to the cells' own strings, not copies.
+    s.kvTexts = new Array(kv.length / 3);
+    for (let i = 0; i < kv.length; i += 3) s.kvTexts[i / 3] = s.cells[kv[i]]?.[kv[i + 1]];
+  }
   engine = null;
   fileName = msg.fileName || "";
   fileType = msg.fileType || "";
+  date1904 = msg.date1904 === true;
   // CSV, TSV and .mat keep "=" as plain text.
   formulas = !["csv", "tsv", "mat"].includes(fileType) && !!window.SheetFormula;
   active = Math.max(0, Math.min(want, sheets.length - 1));
+  reportSheet();
   const sel = first ? saved.sel || { r: 0, c: 0 } : cursor;
   editing = null;
   if (first && saved.scroll) pendingScroll = saved.scroll;

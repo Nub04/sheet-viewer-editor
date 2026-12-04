@@ -1607,23 +1607,25 @@ export async function extractOutline(bytes: Uint8Array): Promise<OutlineSlide[]>
   // fflate allocates each part from the size the archive header declares, so the
   // declared sizes are capped, per part and in total, before anything is inflated.
   let declaredTotal = 0;
-  let files: Record<string, Uint8Array>;
+  let files: Map<string, Uint8Array>;
   try {
-    files = unzipSync(bytes, {
+    // A Map of the same arrays: a part name taken from a relationship ("constructor") then
+    // finds only an entry of that name, never an Object.prototype member.
+    files = new Map(Object.entries(unzipSync(bytes, {
       filter: (f) => {
         if (!keepPart(f.name)) return false;
         if (f.originalSize > MAX_PART_BYTES || declaredTotal + f.originalSize > MAX_TOTAL_BYTES) return false;
         declaredTotal += f.originalSize;
         return true;
       },
-    });
+    })));
   } catch {
     throw new Error("This file isn't a readable PowerPoint package.");
   }
   const take = (name: string): string | undefined => {
-    const part = files[name];
+    const part = files.get(name);
     if (!part) return undefined;
-    delete files[name]; // each part is read once; let it go as soon as it is decoded
+    files.delete(name); // each part is read once; let it go as soon as it is decoded
     return strFromU8(part);
   };
   const presXml = take("ppt/presentation.xml");

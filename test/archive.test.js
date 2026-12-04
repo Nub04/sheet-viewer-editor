@@ -414,3 +414,65 @@ test("a late failure of an older open does not clear a newer one", async () => {
   assert.equal(await opener.get(), "new");
   assert.equal(n, 2);
 });
+
+/** A zip holding the given entries, with "__proto_X" renamed to "__proto__" in its headers (fflate cannot write that name). */
+function zipWithProtoNames(entries) {
+  const bytes = Buffer.from(zipSync(entries, { level: 1 }));
+  const from = Buffer.from("__proto_X");
+  for (let at = bytes.indexOf(from); at >= 0; at = bytes.indexOf(from, at + 1)) bytes.write("__proto__", at, "latin1");
+  return new Uint8Array(bytes);
+}
+
+test("zip entries named like Object.prototype members read as themselves, and missing ones as missing", async () => {
+  const names = ["constructor", "toString", "hasOwnProperty", "__proto__"];
+  const bytes = zipWithProtoNames({ constructor: strToU8("c"), toString: strToU8("t"), hasOwnProperty: strToU8("h"), __proto_X: strToU8("p"), "x.txt": strToU8("x") });
+  const a = await open("zip", bytes);
+  assert.deepEqual((await a.list()).map((e) => e.path), [...names, "x.txt"]);
+  for (const name of names) assert.equal(new TextDecoder().decode(await a.read(name)), name[0] === "_" ? "p" : name[0]);
+  const got = [];
+  await a.readMany([...names, "x.txt"], (path, data) => {
+    got.push([path, new TextDecoder().decode(data)]);
+  });
+  assert.deepEqual(got, [["constructor", "c"], ["toString", "t"], ["hasOwnProperty", "h"], ["__proto__", "p"], ["x.txt", "x"]]);
+
+  const plain = await open("zip", zipSync({ "x.txt": strToU8("x") }));
+  for (const name of names) await assert.rejects(plain.read(name), /is not in the archive/, name);
+});
+
+/** zipWithProtoNames, then "N00" renamed to "100": an integer key would sort first in the object. */
+function zipWithProtoAnd100(entries) {
+  const bytes = Buffer.from(zipWithProtoNames(entries));
+  for (let at = bytes.indexOf("N00"); at >= 0; at = bytes.indexOf("N00", at + 1)) bytes.write("100", at, "latin1");
+  return new Uint8Array(bytes);
+}
+
+test("entries after a __proto__ entry in one batch are read, including length and integer names", async () => {
+  // fflate stores "__proto__" as the result's prototype, a Uint8Array. Later
+  // names in the same pass then hit its getters (length) or its indices ("100").
+  const small = await open("zip", zipWithProtoAnd100({ __proto_X: strToU8("pppp"), N00: strToU8("h"), "x.txt": strToU8("x") }));
+  const seen = [];
+  const counts = await writeEntries(small, ["__proto__", "100", "x.txt"], async (path) => void seen.push(path));
+  assert.deepEqual(seen.sort(), ["100", "__proto__", "x.txt"]);
+  assert.deepEqual(counts, { written: 3, failed: 0 });
+
+  const bytes = zipWithProtoAnd100({
+    __proto_X: strToU8("pppp"),
+    length: strToU8("L"),
+    byteLength: strToU8("B"),
+    buffer: strToU8("F"),
+    N00: strToU8("h"),
+    "x.txt": strToU8("x"),
+  });
+  const a = await open("zip", bytes);
+  assert.deepEqual((await a.list()).map((e) => e.path), ["__proto__", "length", "byteLength", "buffer", "100", "x.txt"]);
+  const names = (await a.list()).map((e) => e.path);
+  const written = [];
+  const result = await writeEntries(a, names, async (path, data) => {
+    written.push([path, new TextDecoder().decode(data)]);
+  });
+  assert.deepEqual(result, { written: names.length, failed: 0 });
+  assert.deepEqual(
+    written.sort(),
+    [["100", "h"], ["__proto__", "pppp"], ["buffer", "F"], ["byteLength", "B"], ["length", "L"], ["x.txt", "x"]],
+  );
+});

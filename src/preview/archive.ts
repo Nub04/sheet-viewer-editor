@@ -85,6 +85,19 @@ abstract class BaseArchive implements Archive {
   }
 }
 
+/**
+ * The entry `name` from what unzipSync returned. fflate stores the entries on a
+ * plain object, so only its own properties are entries, except that an entry
+ * named "__proto__" was stored as the object's prototype.
+ */
+function unzipped(files: Record<string, Uint8Array>, name: string): Uint8Array | undefined {
+  if (name === "__proto__") {
+    const proto: unknown = Object.getPrototypeOf(files);
+    return proto instanceof Uint8Array ? proto : undefined;
+  }
+  return Object.prototype.hasOwnProperty.call(files, name) ? files[name] : undefined;
+}
+
 class ZipArchive extends BaseArchive {
   format = "zip";
   constructor(private bytes: Uint8Array) {
@@ -107,7 +120,7 @@ class ZipArchive extends BaseArchive {
   async read(path: string): Promise<Uint8Array> {
     // A name can repeat. Only its first copy is inflated, the one entry() describes.
     let found = false;
-    const data = unzipSync(this.bytes, { filter: (f) => !found && f.name === path && (found = true) })[path];
+    const data = unzipped(unzipSync(this.bytes, { filter: (f) => !found && f.name === path && (found = true) }), path);
     if (!data) throw new Error(`${path} is not in the archive.`);
     return data;
   }
@@ -118,6 +131,9 @@ class ZipArchive extends BaseArchive {
    * batch holds at most READ_BATCH_BYTES of declared size, which bounds memory.
    * A stored entry is copied at its packed size, so a batch counts the larger of the two.
    * As in read(), only the first copy of a repeated name is inflated.
+   * An entry named "__proto__" is read in a pass of its own: fflate makes it the
+   * result's prototype, a Uint8Array, and later names in the same pass would land
+   * on that array ("length" throws, "100" past its end is dropped).
    */
   async readMany(paths: Iterable<string>, each: EachEntry): Promise<void> {
     const wanted = await this.wanted(paths);
@@ -127,14 +143,18 @@ class ZipArchive extends BaseArchive {
     while (i < wanted.length) {
       const batch = new Set<string>();
       let size = 0;
-      while (i < wanted.length && (batch.size === 0 || size + (sizes.get(wanted[i]) ?? 0) <= READ_BATCH_BYTES)) {
+      while (
+        i < wanted.length &&
+        (batch.size === 0 || (wanted[i] !== "__proto__" && size + (sizes.get(wanted[i]) ?? 0) <= READ_BATCH_BYTES))
+      ) {
         size += sizes.get(wanted[i]) ?? 0;
         batch.add(wanted[i++]);
+        if (wanted[i - 1] === "__proto__") break;
       }
       const pending = new Set(batch);
       const files = unzipSync(this.bytes, { filter: (f) => pending.delete(f.name) });
       for (const name of batch) {
-        const data = files[name];
+        const data = unzipped(files, name);
         delete files[name];
         if (data && (await each(name, data)) === false) return;
       }

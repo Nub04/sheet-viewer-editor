@@ -34,8 +34,8 @@ const modelOf = (bytes, fileType = "xlsx") => wb.parseModel(bytes, fileType);
 function expectedText(text) {
   if (text === "" || text.startsWith("=")) return text;
   const t = text.trim();
-  if (t === "TRUE" || t === "true") return "true";
-  if (t === "FALSE" || t === "false") return "false";
+  if (t === "TRUE" || t === "true") return "TRUE";
+  if (t === "FALSE" || t === "false") return "FALSE";
   if (/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(t) && Number.isFinite(Number(t))) return String(Number(t));
   return text;
 }
@@ -321,7 +321,7 @@ test("a Save As to another workbook type warns that the rewrite drops formatting
   const model = modelOf(fx.buildWorkbook());
   for (const type of ["xlsm", "ods", "xls"]) {
     const result = wb.serializeModel(wb.retarget(model, type));
-    assert.match(result.warning, /rewrites it from its cell values/, type);
+    assert.match(result.warning, /rebuilds it from its cell values/, type);
     assert.equal(readBack(result.bytes).Sheets.Sheet1.A2.v, 2, type);
   }
   // Delimited text has no formatting to lose.

@@ -89,12 +89,33 @@ export interface MatVariable {
   raw: Uint8Array;
   /** False for elements that are not variables (e.g. subsystem data). */
   visible: boolean;
+  /** The array flags word (class byte, logical, global and other bits) and the word after it, written back as read. */
+  flags?: number;
+  nzmax?: number;
+  /**
+   * Where the data of an editable variable starts, counted from the start of
+   * its miMATRIX element (inflated, for a compressed one), and its miTYPE. A
+   * save copies unedited elements from there, bit for bit.
+   */
+  dataAt?: number;
+  dataType?: number;
+}
+
+/** One edited variable to write: its grid now, its grid as read, and where rows and columns as read are now. */
+export interface MatEdit {
+  cells: string[][];
+  original: string[][];
+  /** Row and column of the variable as read to their place in `cells`, or -1 once deleted. Absent: nothing moved. */
+  rowTo?: Int32Array;
+  colTo?: Int32Array;
 }
 
 export interface MatFile {
   header: Uint8Array;
   littleEndian: boolean;
   variables: MatVariable[];
+  /** Bytes after the last element, too few to hold a tag (MATLAB writes none). Written back as they were. */
+  tail: Uint8Array;
 }
 
 interface Tag {
@@ -141,6 +162,7 @@ function elementSize(type: number): number {
 
 function formatNumber(v: number): string {
   if (Number.isNaN(v)) return "NaN";
+  if (Object.is(v, -0)) return "-0";
   if (v === Infinity) return "Inf";
   if (v === -Infinity) return "-Inf";
   return String(v);
@@ -205,6 +227,7 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
   let off = start;
   const flagsTag = readTag(view, off, le);
   const flags = view.getUint32(flagsTag.dataOffset, le);
+  const nzmax = flagsTag.nbytes >= 8 ? view.getUint32(flagsTag.dataOffset + 4, le) : 0;
   const cls = flags & 0xff;
   const isLogical = (flags & FLAG_LOGICAL) !== 0;
   const isComplex = (flags & FLAG_COMPLEX) !== 0;
@@ -222,7 +245,7 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
   const className = isLogical ? "logical" : CLASS_NAMES[cls] || `class${cls}`;
   const rows = dims[0] || 0;
   const cols = dims[1] || 0;
-  const v: MatVariable = { name, className, dims, data: [], editable: false, raw, visible: true };
+  const v: MatVariable = { name, className, dims, data: [], editable: false, raw, visible: true, flags, nzmax };
 
   if (dims.length !== 2) {
     v.note = `${dims.join("×")} ${className} array (N-D), shown read-only`;
@@ -238,6 +261,8 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
   }
 
   const dataTag = readTag(view, off, le);
+  v.dataAt = dataTag.dataOffset - (start - 8);
+  v.dataType = dataTag.type;
   const count = rows * cols;
   if (Math.floor(dataTag.nbytes / elementSize(dataTag.type)) < count) {
     v.note = `${className} array with unexpected data length, shown read-only`;
@@ -245,23 +270,47 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
   }
 
   // MATLAB stores column-major; the grid is row-major.
-  const values = readValues(view, dataTag.dataOffset, count, dataTag.type, le);
   if (cls === mxCHAR) {
     if (dataTag.type === miUTF8 && dataTag.nbytes !== count) {
       v.note = "UTF-8 char array with multi-byte characters, shown read-only";
       return v;
     }
+    if (dataTag.type === miUTF8) {
+      // One byte per character, so a byte past ASCII is not UTF-8: what it stands for would be a guess,
+      // and a save would write that guess for every row.
+      const bytes = new Uint8Array(view.buffer, view.byteOffset + dataTag.dataOffset, count);
+      for (let i = 0; i < count; i++) {
+        if (bytes[i] >= 0x80) {
+          v.note = "UTF-8 char array with bytes that are not UTF-8, shown read-only";
+          return v;
+        }
+      }
+    }
+    // Each row as stored, trailing spaces and NULs included, so a save writes unedited rows back exactly.
+    // Codes in the usual types are read straight from the data; a row is made from them in one go,
+    // since a string grown a character at a time is kept as a chain of pieces.
+    const t = dataTag.type;
+    const size = t === miUINT16 || t === miUTF16 ? 2 : t === miUINT8 || t === miUTF8 ? 1 : 0;
+    const values = size ? undefined : readValues(view, dataTag.dataOffset, count, t, le);
     const lines: string[][] = [];
+    const codes = new Uint16Array(cols);
     for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const i = c * rows + r;
+        const p = dataTag.dataOffset + i * size;
+        codes[c] = size === 2 ? view.getUint16(p, le) : size === 1 ? view.getUint8(p) : Number(values![i]);
+      }
       let s = "";
-      for (let c = 0; c < cols; c++) s += String.fromCharCode(Number(values[c * rows + r]) || 32);
-      lines.push([s.replace(/\s+$/, "")]);
+      for (let at = 0; at < cols; at += 8192) s += String.fromCharCode(...codes.subarray(at, at + 8192));
+      lines.push([s]);
     }
     v.data = lines;
     v.editable = true;
     v.note = "char array: each MATLAB row is one editable text cell";
     return v;
   }
+
+  const values = readValues(view, dataTag.dataOffset, count, dataTag.type, le);
 
   const grid: string[][] = [];
   for (let r = 0; r < rows; r++) {
@@ -322,7 +371,8 @@ export function parseMat(bytes: Uint8Array): MatFile {
     if (end <= off) break;
     off = end;
   }
-  return { header, littleEndian, variables };
+  const tail = off < bytes.length ? bytes.slice(off) : new Uint8Array(0);
+  return { header, littleEndian, variables, tail };
 }
 
 function unreadable(raw: Uint8Array, why: string): MatVariable {
@@ -408,116 +458,398 @@ function element(le: boolean, type: number, payload: Uint8Array): Uint8Array {
   return out;
 }
 
-/** Parse grid text as a double the way a MATLAB user would type it. */
-function parseDouble(text: string): number {
+/** A decimal number as typed: optional sign, digits with an optional point, optional exponent. */
+const DECIMAL = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
+const DIGITS = /^[+-]?\d+$/;
+
+/**
+ * Grid text as a number, or undefined when it is not one. Takes decimal and
+ * exponent forms, Inf, -Inf, Infinity and NaN in any case, and true/false.
+ * Empty text is 0, the fill of rows and columns added to a variable.
+ */
+function readNumber(text: string): number | undefined {
   const s = text.trim();
+  if (DECIMAL.test(s)) return Number(s);
   if (s === "") return 0;
-  const lower = s.toLowerCase();
-  if (lower === "nan") return NaN;
-  if (lower === "inf" || lower === "+inf" || lower === "infinity" || lower === "+infinity") return Infinity;
-  if (lower === "-inf" || lower === "-infinity") return -Infinity;
-  if (lower === "true") return 1;
-  if (lower === "false") return 0;
-  const n = Number(s);
-  return Number.isNaN(n) ? parseFloat(s) : n;
+  switch (s.toLowerCase()) {
+    case "nan":
+      return NaN;
+    case "inf":
+    case "+inf":
+    case "infinity":
+    case "+infinity":
+      return Infinity;
+    case "-inf":
+    case "-infinity":
+      return -Infinity;
+    case "true":
+      return 1;
+    case "false":
+      return 0;
+  }
+  return undefined;
 }
 
-/** Cast grid text to an integer class: round half away from zero and saturate, like MATLAB. */
-function toInteger(text: string, className: string): bigint {
-  const [min, max] = INT_RANGE[className];
+/**
+ * Why `text` cannot be stored in a variable of `className` as typed, or
+ * undefined when it can. Nothing is rounded, clamped or guessed: a decimal
+ * comma, a fraction in an integer class or a value out of range is refused.
+ * A double or single keeps the nearest value its precision holds.
+ */
+export function matValueProblem(className: string, text: string): string | undefined {
   const s = text.trim();
-  let v: bigint;
-  if (/^[+-]?\d+$/.test(s)) {
-    v = BigInt(s);
-  } else {
-    const d = parseDouble(s);
-    if (Number.isNaN(d)) return 0n;
-    if (d === Infinity) return max;
-    if (d === -Infinity) return min;
-    v = BigInt(Math.sign(d) * Math.round(Math.abs(d)));
+  if (INT_RANGE[className]) {
+    const v = readInteger(className, s, text);
+    return typeof v === "string" ? v : undefined;
   }
-  return v < min ? min : v > max ? max : v;
+  const single = className === "single";
+  const kind = single ? "single" : "double";
+  const n = readNumber(s);
+  if (n === undefined) return `"${text}" is not a number. Type a number such as 1.5, -2e3, Inf, -Inf or NaN (with a decimal point, not a comma).`;
+  const stored = single ? Math.fround(n) : n;
+  // Inf only when typed as Inf: a decimal too large for the class would turn into it.
+  if (DECIMAL.test(s) && !Number.isFinite(stored)) return `"${text}" is too large for a ${kind}. Type Inf or -Inf if that is what you mean.`;
+  if (stored === 0 && /[1-9]/.test(s.split(/e/i)[0])) return `"${text}" is too small for a ${kind} and would be saved as 0.`;
+  return undefined;
+}
+
+/** A decimal's parts: sign, digits before and after the point, exponent. */
+const DECIMAL_PARTS = /^([+-]?)(\d*)\.?(\d*)(?:e([+-]?\d+))?$/i;
+
+/**
+ * Decimal text as the whole number it is exactly, worked out from its digits rather than from a
+ * double, which would round 0.99999999999999999 to 1 and 1e-400 to 0. "fraction" when the text is
+ * not whole, "large" when it has more than 20 digits before the point (past every integer class).
+ */
+function exactWhole(s: string): bigint | "fraction" | "large" {
+  const [, sign, whole, frac, e] = DECIMAL_PARTS.exec(s)!;
+  let digits = (whole + frac).replace(/^0+/, "");
+  if (digits === "") return 0n;
+  // The exponent can have any number of digits; a huge one is out of range or a fraction either way.
+  let exp = (e ? Number(e) : 0) - frac.length;
+  const trimmed = digits.replace(/0+$/, "");
+  exp += digits.length - trimmed.length;
+  digits = trimmed;
+  if (exp < 0) return "fraction";
+  if (digits.length + exp > 20) return "large";
+  return BigInt(sign + digits + "0".repeat(exp));
+}
+
+/**
+ * Text `s` (trimmed; `text` as typed, for messages) as a value of integer or logical class
+ * `className`, or why it cannot be one. Whole numbers are read exactly from their digits.
+ */
+function readInteger(className: string, s: string, text: string): bigint | string {
+  const [min, max] = INT_RANGE[className];
+  const holds = className === "logical" ? "logical holds only 0 and 1 (or false and true)" : `${className} holds whole numbers from ${min} to ${max}`;
+  let v: bigint;
+  if (DIGITS.test(s)) v = BigInt(s);
+  else if (DECIMAL.test(s)) {
+    const w = exactWhole(s);
+    if (w === "fraction") return `${holds}; "${text}" is not one.`;
+    if (w === "large") return `${holds}; "${text}" is outside that.`;
+    v = w;
+  } else {
+    const n = readNumber(s);
+    if (n === undefined) return `"${text}" is not a number. ${holds}.`;
+    if (!Number.isInteger(n)) return `${holds}; "${text}" is not one.`;
+    v = BigInt(n);
+  }
+  if (v < min || v > max) return `${holds}; "${text}" is outside that.`;
+  return v;
+}
+
+/** Grid text as a double or single value. Throws for text matValueProblem refuses. */
+function toFloat(text: string, className: string): number {
+  const n = readNumber(text);
+  // Most values need no more checks: only Inf, NaN, 0 and values the class turns into one of those might be refused.
+  const stored = n === undefined ? NaN : className === "single" ? Math.fround(n) : n;
+  if (stored !== 0 && Number.isFinite(stored)) return n!;
+  const problem = matValueProblem(className, text);
+  if (problem) throw new Error(problem);
+  return n!;
+}
+
+/** Grid text as a value of an integer class. Throws for text matValueProblem refuses. */
+function toInteger(text: string, className: string): bigint {
+  const v = readInteger(className, text.trim(), text);
+  if (typeof v === "string") throw new Error(v);
+  return v;
+}
+
+/** INT_RANGE as numbers, for the classes of up to 32 bits. */
+const SMALL_RANGE: Record<string, [number, number]> = {};
+for (const [cls, [min, max]] of Object.entries(INT_RANGE)) if (!cls.endsWith("64")) SMALL_RANGE[cls] = [Number(min), Number(max)];
+
+/**
+ * Grid text as a value of an integer class of up to 32 bits. Most text is plain digits, as the grid
+ * shows these values, so it is read here digit by digit; anything else goes through toInteger.
+ */
+function toSmallInteger(text: string, className: string): number {
+  const n = text.length;
+  if (n === 0) return 0;
+  if (n <= 11) {
+    let i = text.charCodeAt(0) === 45 ? 1 : 0; // "-"
+    let v = 0;
+    if (i < n) {
+      for (; i < n; i++) {
+        const d = text.charCodeAt(i) - 48;
+        if (d < 0 || d > 9) break;
+        v = v * 10 + d;
+      }
+      if (i === n) {
+        if (text.charCodeAt(0) === 45) v = -v;
+        const [min, max] = SMALL_RANGE[className];
+        if (v >= min && v <= max) return v;
+      }
+    }
+  }
+  return Number(toInteger(text, className));
+}
+
+/** The variable's miMATRIX element as read, inflated when it was compressed. */
+function elementBytes(le: boolean, v: MatVariable): Uint8Array {
+  const view = new DataView(v.raw.buffer, v.raw.byteOffset, v.raw.byteLength);
+  if (view.getUint32(0, le) !== miCOMPRESSED) return v.raw;
+  return inflateSync(v.raw.subarray(8, 8 + view.getUint32(4, le)));
+}
+
+/**
+ * The width of a variable's grid: its widest row. A cell typed past the last column widens only its own
+ * row; the other rows' missing cells are empty, so they are written as 0, like added rows and columns.
+ */
+function gridWidth(cells: string[][]): number {
+  let width = 0;
+  for (const row of cells) if (row.length > width) width = row.length;
+  return width;
+}
+
+/** Write grid text as element `i` of `view`, in miTYPE `mi` of class `className`. */
+function encodeValue(view: DataView, i: number, mi: number, size: number, text: string, className: string, le: boolean): void {
+  const p = i * size;
+  switch (mi) {
+    case miDOUBLE:
+      return view.setFloat64(p, toFloat(text, className), le);
+    case miSINGLE:
+      return view.setFloat32(p, toFloat(text, className), le);
+    case miINT8:
+      return view.setInt8(p, toSmallInteger(text, className));
+    case miUINT8:
+      return view.setUint8(p, toSmallInteger(text, className));
+    case miINT16:
+      return view.setInt16(p, toSmallInteger(text, className), le);
+    case miUINT16:
+      return view.setUint16(p, toSmallInteger(text, className), le);
+    case miINT32:
+      return view.setInt32(p, toSmallInteger(text, className), le);
+    case miUINT32:
+      return view.setUint32(p, toSmallInteger(text, className), le);
+    case miINT64:
+      return view.setBigInt64(p, toInteger(text, className), le);
+    case miUINT64:
+      return view.setBigUint64(p, toInteger(text, className), le);
+  }
+}
+
+/** The integer miTYPEs, each by the name of the class whose values it holds. */
+const INT_MI: Record<number, string> = {
+  [miINT8]: "int8",
+  [miUINT8]: "uint8",
+  [miINT16]: "int16",
+  [miUINT16]: "uint16",
+  [miINT32]: "int32",
+  [miUINT32]: "uint32",
+  [miINT64]: "int64",
+  [miUINT64]: "uint64",
+};
+
+/** The value at byte `p` of `view`, in integer miTYPE `mi`. */
+function readStored(view: DataView, p: number, mi: number, le: boolean): number | bigint {
+  switch (mi) {
+    case miINT8:
+      return view.getInt8(p);
+    case miUINT8:
+      return view.getUint8(p);
+    case miINT16:
+      return view.getInt16(p, le);
+    case miUINT16:
+      return view.getUint16(p, le);
+    case miINT32:
+      return view.getInt32(p, le);
+    case miUINT32:
+      return view.getUint32(p, le);
+    case miINT64:
+      return view.getBigInt64(p, le);
+    default:
+      return view.getBigUint64(p, le);
+  }
+}
+
+/** Write `x` at byte `p` of `view` in integer miTYPE `mi`; false, writing nothing, when that type cannot hold it. */
+function writeStored(view: DataView, p: number, mi: number, x: number | bigint, le: boolean): boolean {
+  if (mi === miINT64 || mi === miUINT64) {
+    const b = BigInt(x);
+    const [min, max] = INT_RANGE[INT_MI[mi]];
+    if (b < min || b > max) return false;
+    if (mi === miINT64) view.setBigInt64(p, b, le);
+    else view.setBigUint64(p, b, le);
+    return true;
+  }
+  const [min, max] = SMALL_RANGE[INT_MI[mi]];
+  if (x < min || x > max) return false;
+  const n = Number(x);
+  switch (mi) {
+    case miINT8:
+      view.setInt8(p, n);
+      break;
+    case miUINT8:
+      view.setUint8(p, n);
+      break;
+    case miINT16:
+      view.setInt16(p, n, le);
+      break;
+    case miUINT16:
+      view.setUint16(p, n, le);
+      break;
+    case miINT32:
+      view.setInt32(p, n, le);
+      break;
+    default:
+      view.setUint32(p, n, le);
+  }
+  return true;
+}
+
+/**
+ * The data of an edited numeric or logical variable. An element whose text
+ * is the text it was read with is copied from the file bit for bit, so -0,
+ * NaN payloads and signalling NaNs stay as they were, also after rows and
+ * columns moved. Only typed and new elements are encoded from their text.
+ * Data MATLAB stored in a smaller type (a double as miUINT8) is written in
+ * the class's own type: an integer or logical class's unedited elements by
+ * their value as stored, the rest from the text, which holds those values
+ * exactly. A stored value the class's own type cannot hold is refused.
+ */
+function numericData(le: boolean, v: MatVariable, edit: MatEdit, fmt: { mi: number; size: number }): Uint8Array {
+  const { cells, original } = edit;
+  const rows = cells.length;
+  const cols = gridWidth(cells);
+  const data = new Uint8Array(rows * cols * fmt.size);
+  const view = new DataView(data.buffer);
+  const rows0 = original.length;
+  const cols0 = rows0 > 0 ? original[0].length : 0;
+  // Bits are copied only from data in the class's own type.
+  const el = v.dataType === fmt.mi && v.dataAt !== undefined ? elementBytes(le, v) : undefined;
+  const from = el ? el.subarray(v.dataAt!, v.dataAt! + rows0 * cols0 * fmt.size) : undefined;
+  // An integer or logical class stored in another integer type: unedited elements are carried by value,
+  // so one its class would not take typed (a logical's 2) is kept, as it is when stored in its own type.
+  const srcMi = v.dataType!;
+  const stored = !el && v.dataAt !== undefined && INT_RANGE[v.className] && INT_MI[srcMi] && INT_MI[fmt.mi] ? elementBytes(le, v) : undefined;
+  const src = stored ? new DataView(stored.buffer, stored.byteOffset + v.dataAt!) : undefined;
+  const moved = !!edit.rowTo || !!edit.colTo;
+  if (from && !moved && rows === rows0 && cols === cols0) {
+    // Same place for every element: copy the data, then encode the cells whose text changed.
+    data.set(from);
+    for (let c = 0; c < cols; c++) {
+      for (let r = 0; r < rows; r++) {
+        const text = cells[r][c];
+        if (text !== original[r][c]) encodeValue(view, c * rows + r, fmt.mi, fmt.size, String(text ?? ""), v.className, le);
+      }
+    }
+    return data;
+  }
+  const srcSize = elementSize(srcMi);
+  const carry = (i: number, i0: number, r: number, c: number) => {
+    const x = readStored(src!, i0 * srcSize, srcMi, le);
+    if (!writeStored(view, i * fmt.size, fmt.mi, x, le)) {
+      throw new Error(`${v.name}(${r + 1},${c + 1}) holds ${x} in the file, which ${v.className} data written as ${INT_MI[fmt.mi]} cannot hold, so ${v.name} was not saved.`);
+    }
+  };
+  if (src && !moved && rows === rows0 && cols === cols0) {
+    // Same place for every element: carry each value whose text is unchanged, encode the others.
+    for (let r = 0; r < rows; r++) {
+      const now = cells[r];
+      const was = original[r];
+      for (let c = 0; c < cols; c++) {
+        const i = c * rows + r;
+        if (now[c] === was[c]) carry(i, i, r, c);
+        else encodeValue(view, i, fmt.mi, fmt.size, String(now[c] ?? ""), v.className, le);
+      }
+    }
+    return data;
+  }
+  // Each element as read that is still in the grid with the same text is copied to its new place.
+  const copied = new Uint8Array(rows * cols);
+  if (from || src) {
+    for (let c0 = 0; c0 < cols0; c0++) {
+      const c = edit.colTo ? edit.colTo[c0] : c0;
+      if (c < 0 || c >= cols) continue;
+      for (let r0 = 0; r0 < rows0; r0++) {
+        const r = edit.rowTo ? edit.rowTo[r0] : r0;
+        if (r < 0 || r >= rows || cells[r][c] !== original[r0][c0]) continue;
+        const i = c * rows + r;
+        if (from) {
+          const i0 = (c0 * rows0 + r0) * fmt.size;
+          data.set(from.subarray(i0, i0 + fmt.size), i * fmt.size);
+        } else carry(i, c0 * rows0 + r0, r, c);
+        copied[i] = 1;
+      }
+    }
+  }
+  for (let c = 0; c < cols; c++) {
+    for (let r = 0; r < rows; r++) {
+      const i = c * rows + r;
+      if (!copied[i]) encodeValue(view, i, fmt.mi, fmt.size, String(cells[r]?.[c] ?? ""), v.className, le);
+    }
+  }
+  return data;
 }
 
 /** Serialise one edited variable as an uncompressed miMATRIX element. */
-function writeMatrix(le: boolean, v: MatVariable): Uint8Array {
+function writeMatrix(le: boolean, v: MatVariable, edit: MatEdit): Uint8Array {
   let rows: number;
   let cols: number;
   let cls: number;
   let dataType: number;
   let data: Uint8Array;
-  let flagBits = 0;
 
   if (v.className === "char") {
-    const lines = v.data.map((r) => String(r[0] ?? ""));
+    // Rows hold their text as read, so unedited rows are written back exactly. The array never gets
+    // narrower than it was; rows shorter than the widest are padded with spaces, as MATLAB pads them.
+    const lines = edit.cells.map((r) => String(r[0] ?? ""));
     rows = lines.length;
-    cols = lines.reduce((m, s) => Math.max(m, s.length), 0);
+    cols = lines.reduce((m, s) => Math.max(m, s.length), v.dims[1] ?? 0);
     cls = mxCHAR;
-    dataType = miUINT16;
-    data = new Uint8Array(rows * cols * 2);
+    // Text read as single bytes stays single bytes while every character fits in 7 bits.
+    const narrow = (v.dataType === miUTF8 || v.dataType === miUINT8) && lines.every((s) => !/[^\x00-\x7f]/.test(s));
+    dataType = narrow ? v.dataType! : miUINT16;
+    const size = narrow ? 1 : 2;
+    data = new Uint8Array(rows * cols * size);
     const view = new DataView(data.buffer);
     let i = 0;
     for (let c = 0; c < cols; c++) {
       for (let r = 0; r < rows; r++) {
         const s = lines[r];
-        view.setUint16(i * 2, c < s.length ? s.charCodeAt(c) : 32, le);
+        const code = c < s.length ? s.charCodeAt(c) : 32;
+        if (narrow) view.setUint8(i, code);
+        else view.setUint16(i * 2, code, le);
         i++;
       }
     }
   } else {
     const fmt = WRITE_FORMAT[v.className] ?? WRITE_FORMAT.double;
-    rows = v.data.length;
-    cols = rows > 0 ? v.data[0].length : 0;
+    rows = edit.cells.length;
+    cols = gridWidth(edit.cells);
     cls = fmt.cls;
     dataType = fmt.mi;
-    if (v.className === "logical") flagBits |= FLAG_LOGICAL;
-    data = new Uint8Array(rows * cols * fmt.size);
-    const view = new DataView(data.buffer);
-    let i = 0;
-    for (let c = 0; c < cols; c++) {
-      for (let r = 0; r < rows; r++) {
-        const text = String(v.data[r]?.[c] ?? "");
-        const p = i * fmt.size;
-        switch (fmt.mi) {
-          case miDOUBLE:
-            view.setFloat64(p, parseDouble(text), le);
-            break;
-          case miSINGLE:
-            view.setFloat32(p, parseDouble(text), le);
-            break;
-          case miINT8:
-            view.setInt8(p, Number(toInteger(text, v.className)));
-            break;
-          case miUINT8:
-            view.setUint8(p, Number(toInteger(text, v.className)));
-            break;
-          case miINT16:
-            view.setInt16(p, Number(toInteger(text, v.className)), le);
-            break;
-          case miUINT16:
-            view.setUint16(p, Number(toInteger(text, v.className)), le);
-            break;
-          case miINT32:
-            view.setInt32(p, Number(toInteger(text, v.className)), le);
-            break;
-          case miUINT32:
-            view.setUint32(p, Number(toInteger(text, v.className)), le);
-            break;
-          case miINT64:
-            view.setBigInt64(p, toInteger(text, v.className), le);
-            break;
-          case miUINT64:
-            view.setBigUint64(p, toInteger(text, v.className), le);
-            break;
-        }
-        i++;
-      }
-    }
+    data = numericData(le, v, edit, fmt);
   }
 
+  // The class never changes, so the flags word read from the file is written back whole: global and
+  // the other bits stay. A variable without one (not read from a file) gets the class and logical bit.
   const flags = new ByteWriter(le);
-  flags.u32(flagBits | cls);
-  flags.u32(0);
+  flags.u32(v.flags ?? ((v.className === "logical" ? FLAG_LOGICAL : 0) | cls));
+  flags.u32(v.nzmax ?? 0);
   const dims = new ByteWriter(le);
   dims.i32(rows);
   dims.i32(cols);
@@ -544,8 +876,12 @@ function concat(parts: Uint8Array[]): Uint8Array {
 }
 
 /** Write the file back. Only variables in `edited` are re-encoded; the rest keep their original bytes. */
-export function writeMat(file: MatFile, edited: Set<MatVariable>): Uint8Array {
+export function writeMat(file: MatFile, edited: Map<MatVariable, MatEdit>): Uint8Array {
   const parts = [file.header];
-  for (const v of file.variables) parts.push(v.editable && edited.has(v) ? writeMatrix(file.littleEndian, v) : v.raw);
+  for (const v of file.variables) {
+    const edit = v.editable ? edited.get(v) : undefined;
+    parts.push(edit ? writeMatrix(file.littleEndian, v, edit) : v.raw);
+  }
+  parts.push(file.tail);
   return concat(parts);
 }

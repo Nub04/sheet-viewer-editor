@@ -193,7 +193,7 @@ test("a row insert that moves cells in an xlsx asks first; No leaves the sheet a
   await send({ type: "structural", sheet: 0, op: "addRow", index: 2 });
   assert.equal(fake.warnings.length, 1);
   assert.ok(fake.warnings[0].modal);
-  assert.match(fake.warnings[0].message, /rebuild .*drop its formatting, tables, charts/);
+  assert.match(fake.warnings[0].message, /rebuild .*merged cells.*charts/);
   assert.equal(doc.model.sheets[0].cells.length, rows);
   assert.equal(edits.length, 0);
 

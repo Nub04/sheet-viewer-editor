@@ -495,3 +495,49 @@ test("grid search: hits already on screen are marked as soon as the search runs"
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.deepEqual(marked(), [[1, 1]]);
 });
+
+test("grid: the sheet on screen is reported on load and on each tab change, for Save As .csv", async () => {
+  const { dom, $, init } = bootGrid({ active: 1 });
+  await init([
+    { name: "S1", cells: [["a"]], editable: true },
+    { name: "S2", cells: [["b"]], editable: true },
+  ]);
+  $("tabs").children[0].onclick();
+  assert.deepEqual(
+    dom.posted.filter((m) => m.type === "activeSheet").map((m) => m.sheet),
+    [1, 0],
+  );
+});
+
+test("grid: formulas over a workbook's error values show Excel's results, and a retyped error cell is text", async () => {
+  const { dom, $, init } = bootGrid({});
+  window.SheetFormula = require("../media/formula.js");
+  // As the host sends it: A1 and B1 are error values (kv lists them: row, col, value).
+  await init([{ name: "S1", cells: [["#N/A", "#DIV/0!", "=IFERROR(B1,0)", "=IFNA(A1,7)", "=ISNA(A1)", "=ISNA(C2)"], ["", "", "#N/A"]], editable: true, kv: [0, 0, 42, 0, 1, 7] }]);
+  const shown = () => [2, 3, 4, 5].map((c) => $("grid").querySelector(`td[data-row="0"][data-col="${c}"]`).textContent);
+  assert.deepEqual(shown(), ["0", "7", "TRUE", "FALSE"], "C2 holds the text #N/A, not an error");
+  // The host echoes an edit of B1 back as a cell update.
+  await dom.message({ type: "cells", sheet: 0, updates: [[0, 1, "4"]] });
+  assert.deepEqual(shown(), ["4", "7", "TRUE", "FALSE"]);
+});
+
+test("grid: formulas over a workbook's dates read their serial numbers, in the 1904 date system too", async () => {
+  const { $, init, dom } = bootGrid({});
+  window.SheetFormula = require("../media/formula.js");
+  const cells = [["2023-03-15", "=A1+1", "=YEAR(A1)"]];
+  await init([{ name: "S1", cells, editable: true, kv: [0, 0, 45000] }]);
+  const shown = () => [1, 2].map((c) => $("grid").querySelector(`td[data-row="0"][data-col="${c}"]`).textContent);
+  assert.deepEqual(shown(), ["45001", "2023"]);
+  await dom.message({ type: "init", sheets: [{ name: "S1", cells, editable: true, kv: [0, 0, 43538] }], fileName: "f.xlsx", fileType: "xlsx", date1904: true });
+  assert.deepEqual(shown(), ["43539", "2023"]);
+});
+
+test("grid: a formula cell the file shows as a date shows its result as a date", async () => {
+  const { $, init } = bootGrid({});
+  window.SheetFormula = require("../media/formula.js");
+  // kf lists formula cells shown as dates: row, col and the kind of date (1: a date, 3: a date and time).
+  const cells = [["2023-03-15", "=A1+1", "=A1+0.75", "=A1+1", '="x"']];
+  await init([{ name: "S1", cells, editable: true, kv: [0, 0, 45000], kf: [0, 1, 1, 0, 2, 3, 0, 4, 1] }]);
+  const shown = [1, 2, 3, 4].map((c) => $("grid").querySelector(`td[data-row="0"][data-col="${c}"]`).textContent);
+  assert.deepEqual(shown, ["2023-03-16", "2023-03-15 18:00", "45001", "x"]);
+});

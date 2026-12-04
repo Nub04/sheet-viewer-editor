@@ -314,3 +314,23 @@ test("grid: a cell diff during an edit refreshes dependent formulas and lays out
   assert.equal(text(0, 5), "colF", "the new column is drawn once the edit closes");
   assert.equal(text(1, 0), "abc");
 });
+
+// ------------------------------------------------------------ text that reads like TRUE or a number
+
+test("formulas read a text cell that says TRUE or 007 as text, in the host and in the grid", async () => {
+  const ws = XLSX.utils.aoa_to_sheet([
+    [{ t: "s", v: "TRUE" }, true, { t: "s", v: "007" }, { t: "s", v: "", f: "ISTEXT(A1)" }, { t: "s", v: "", f: "A1=B1" }, { t: "s", v: "", f: "ISTEXT(C1)" }, { t: "s", v: "", f: "ISLOGICAL(B1)" }, { t: "s", v: "", f: "C1+1" }],
+  ]);
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, ws, "S");
+  const model = wb.parseModel(new Uint8Array(XLSX.write(book, { type: "array", bookType: "xlsx" })), "xlsx");
+  // Excel: ISTEXT("TRUE") is TRUE, "TRUE"=TRUE is FALSE (text never equals a boolean), ISTEXT("007") is TRUE;
+  // arithmetic still reads the text "007" as 7.
+  const want = ["TRUE", "FALSE", "TRUE", "TRUE", "8"];
+  assert.deepEqual(wb.parseModel(wb.serializeModel(wb.retarget(model, "csv")).bytes, "csv").sheets[0].cells[0].slice(3), want);
+  // The grid gets the kept cells through JSON.
+  const { dom, text } = bootGrid();
+  const sheets = JSON.parse(JSON.stringify(model.sheets.map((s) => ({ name: s.name, editable: true, fc: s.fc, cells: s.cells, kv: wb.keptValues(s)?.kv }))));
+  await dom.message({ type: "init", fileType: "xlsx", fileName: "t.xlsx", sheets });
+  assert.deepEqual([3, 4, 5, 6, 7].map((c) => text(0, c)), want);
+});

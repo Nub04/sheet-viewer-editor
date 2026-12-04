@@ -156,12 +156,13 @@
   const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
   const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
-  function textFmt(v, fmt) {
+  // shift: days from the workbook's day 0 to 1899-12-30 (1462 in the 1904 date system).
+  function textFmt(v, fmt, shift) {
     if (typeof v === 'string') return v;
     if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
     v = v === null ? 0 : v;
     if (/[ymdhs]/i.test(fmt.replace(/"[^"]*"/g, '')) && !/[0#]/.test(fmt.replace(/"[^"]*"/g, ''))) {
-      const d = dateOf(v); const frac = v - Math.floor(v);
+      const d = dateOf(v + (shift || 0)); const frac = v - Math.floor(v);
       const secs = Math.round(frac * 86400);
       const H = Math.floor(secs / 3600), Mi = Math.floor(secs / 60) % 60, S = secs % 60;
       let prev = '';
@@ -226,11 +227,44 @@
       return s;
     };
 
+    // opts.kept(si): the cells of sheet si whose text is not what they hold (a workbook's dates and
+    // error values), as { kv, texts }: kv is flat [row, col, value] triples in row-major order and
+    // texts[i] the text triple i was listed with. A date reads as its serial number, an error value
+    // (text starting with #) as that error, and a value of null (or NaN) marks text that is text, though
+    // it reads like a number or TRUE ("007", "TRUE"). A cell whose text changed since is read as typed.
+    // opts.date1904: serial numbers count days from 1904-01-01, as the workbook's do.
+    const shift = opts.date1904 ? 1462 : 0;
+    const keptBySheet = [];
+    function keptValue(si, r, c, rw) {
+      let k = keptBySheet[si];
+      if (k === undefined) k = keptBySheet[si] = (opts.kept && opts.kept(si)) || null;
+      if (!k) return undefined;
+      const kv = k.kv;
+      let lo = 0, hi = kv.length / 3 - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1, mr = kv[mid * 3], mc = kv[mid * 3 + 1];
+        if (mr < r || (mr === r && mc < c)) lo = mid + 1;
+        else if (mr > r || mc > c) hi = mid - 1;
+        else {
+          if (k.texts[mid] !== rw) return undefined;
+          const v = kv[mid * 3 + 2];
+          return v === null || v !== v ? rw : rw[0] === '#' ? E(rw) : v;
+        }
+      }
+      return undefined;
+    }
+
     function cellValue(si, r, c) {
       const key = si + ':' + r + ':' + c;
       if (cache.has(key)) return cache.get(key);
       const rw = rawAt(si, r, c);
-      if (!isFormula(rw) || opts.formulas === false) return coerceRaw(rw);
+      if (!isFormula(rw) || opts.formulas === false) {
+        if (opts.kept && typeof rw === 'string' && rw !== '') {
+          const v = keptValue(si, r, c, rw);
+          if (v !== undefined) return v;
+        }
+        return coerceRaw(rw);
+      }
       if (busy.has(key)) return E(CIRC);
       busy.add(key);
       let v;
@@ -470,7 +504,7 @@
       FIND: (a, si) => { need(a, 2, 3); const i = str(ev(a[1], si)).indexOf(str(ev(a[0], si)), a.length > 2 ? num(ev(a[2], si)) - 1 : 0); if (i < 0) throw E(VALUE); return i + 1; },
       SEARCH: (a, si) => { need(a, 2, 3); const i = str(ev(a[1], si)).toLowerCase().indexOf(str(ev(a[0], si)).toLowerCase(), a.length > 2 ? num(ev(a[2], si)) - 1 : 0); if (i < 0) throw E(VALUE); return i + 1; },
       VALUE: (a, si) => { need(a, 1, 1); const v = scalar(ev(a[0], si)); if (typeof v === 'number') return v; const s = String(v === null ? '' : v).trim().replace(/,/g, ''); if (s.endsWith('%') && NUMLIT.test(s.slice(0, -1))) return parseFloat(s) / 100; if (!NUMLIT.test(s)) throw E(VALUE); return parseFloat(s); },
-      TEXT: (a, si) => { need(a, 2, 2); return textFmt(scalar(ev(a[0], si)), str(ev(a[1], si))); },
+      TEXT: (a, si) => { need(a, 2, 2); return textFmt(scalar(ev(a[0], si)), str(ev(a[1], si)), shift); },
       ISNUMBER: (a, si) => { need(a, 1, 1); try { return typeof scalar(ev(a[0], si)) === 'number'; } catch (e) { if (e instanceof XlErr) return false; throw e; } },
       ISTEXT: (a, si) => { need(a, 1, 1); try { return typeof scalar(ev(a[0], si)) === 'string'; } catch (e) { if (e instanceof XlErr) return false; throw e; } },
       ISLOGICAL: (a, si) => { need(a, 1, 1); try { return typeof scalar(ev(a[0], si)) === 'boolean'; } catch (e) { if (e instanceof XlErr) return false; throw e; } },
@@ -511,13 +545,13 @@
         for (let j = 0; j < colsOf(g); j++) { const v = at(g, 0, j); if (v === null || v instanceof XlErr || rank(v) !== rank(x === null ? 0 : x)) continue; const c = cmpVals(v, x); if (approx) { if (c <= 0) hit = j; else break; } else if (c === 0) { hit = j; break; } }
         if (hit < 0) throw E(NA); const r = at(g, ri - 1, hit); if (r instanceof XlErr) throw r; return r;
       },
-      DATE: (a, si) => { need(a, 3, 3); return serialOf(num(ev(a[0], si)), num(ev(a[1], si)), num(ev(a[2], si))); },
-      TODAY: () => { const d = new Date(); return serialOf(d.getFullYear(), d.getMonth() + 1, d.getDate()); },
-      NOW: () => { const d = new Date(); return serialOf(d.getFullYear(), d.getMonth() + 1, d.getDate()) + (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400; },
-      YEAR: (a, si) => { need(a, 1, 1); return dateOf(num(ev(a[0], si))).getUTCFullYear(); },
-      MONTH: (a, si) => { need(a, 1, 1); return dateOf(num(ev(a[0], si))).getUTCMonth() + 1; },
-      DAY: (a, si) => { need(a, 1, 1); return dateOf(num(ev(a[0], si))).getUTCDate(); },
-      WEEKDAY: (a, si) => { need(a, 1, 2); return dateOf(num(ev(a[0], si))).getUTCDay() + 1; },
+      DATE: (a, si) => { need(a, 3, 3); return serialOf(num(ev(a[0], si)), num(ev(a[1], si)), num(ev(a[2], si))) - shift; },
+      TODAY: () => { const d = new Date(); return serialOf(d.getFullYear(), d.getMonth() + 1, d.getDate()) - shift; },
+      NOW: () => { const d = new Date(); return serialOf(d.getFullYear(), d.getMonth() + 1, d.getDate()) - shift + (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400; },
+      YEAR: (a, si) => { need(a, 1, 1); return dateOf(num(ev(a[0], si)) + shift).getUTCFullYear(); },
+      MONTH: (a, si) => { need(a, 1, 1); return dateOf(num(ev(a[0], si)) + shift).getUTCMonth() + 1; },
+      DAY: (a, si) => { need(a, 1, 1); return dateOf(num(ev(a[0], si)) + shift).getUTCDate(); },
+      WEEKDAY: (a, si) => { need(a, 1, 2); return dateOf(num(ev(a[0], si)) + shift).getUTCDay() + 1; },
     };
 
     return {
@@ -530,5 +564,7 @@
   // Excel error codes, for writing cached values to .xlsx
   const ERRCODES = { '#NULL!': 0, '#DIV/0!': 7, '#VALUE!': 15, '#REF!': 23, '#NAME?': 29, '#NUM!': 36, '#N/A': 42 };
 
-  return { createEngine, display, XlErr, ERRCODES, isFormula: (s) => typeof s === 'string' && s.length > 1 && s[0] === '=', numToCol, colToNum };
+  // True when a cell's text reads as a number or TRUE/FALSE, not as text (see coerceRaw).
+  const readsAsValue = (s) => typeof s === 'string' && (NUMLIT.test(s.trim()) || /^\s*(true|false)\s*$/i.test(s));
+  return { createEngine, display, XlErr, ERRCODES, isFormula: (s) => typeof s === 'string' && s.length > 1 && s[0] === '=', readsAsValue, numToCol, colToNum };
 });

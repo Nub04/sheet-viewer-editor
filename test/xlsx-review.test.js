@@ -321,7 +321,8 @@ test("a paste step keeps only the overwritten block and restores rows and length
 test("sheets read in dense mode match a sparse read for xlsx, xlsb, xls and ods", () => {
   const aoa = [
     ["name", "qty", "price", "total", "when"],
-    ["apple", 3, 1.5, null, new Date(Date.UTC(2024, 0, 2))],
+    // SheetJS writes a Date as local time, so a local midnight is stored as 2024-01-02 in every time zone.
+    ["apple", 3, 1.5, null, new Date(2024, 0, 2)],
     ["pear", 0, -2, null, null],
     [null, null, "x&y", true, "z"],
   ];
@@ -342,7 +343,14 @@ test("sheets read in dense mode match a sparse read for xlsx, xlsb, xls and ods"
       row.forEach((v, c) => {
         const addr = XLSX.utils.encode_cell({ r, c });
         const formula = ref[addr]?.f;
-        const want = formula ? "=" + String(formula).replace(/_xlfn\.|_xlws\.|_xlpm\./g, "") : v instanceof Date ? v.toISOString().slice(0, 10) : String(v);
+        // A true/false cell shows as Excel shows it: TRUE or FALSE.
+        const want = formula
+          ? "=" + String(formula).replace(/_xlfn\.|_xlws\.|_xlpm\./g, "")
+          : v instanceof Date
+            ? "2024-01-02"
+            : typeof v === "boolean"
+              ? (v ? "TRUE" : "FALSE")
+              : String(v);
         assert.equal(cells[r][c], want, `${type} ${addr}`);
       }),
     );

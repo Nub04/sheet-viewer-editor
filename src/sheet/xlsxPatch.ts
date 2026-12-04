@@ -64,6 +64,8 @@ export interface SheetLayout {
   sheetNames: string[];
   sheetParts: (string | null)[];
   workbookPart: string;
+  /** The shared-string part, when the workbook has one. */
+  sharedStringsPart?: string;
 }
 
 const WORKBOOK_PART = "xl/workbook.xml";
@@ -276,9 +278,24 @@ function escapeText(text: string): string {
  */
 function escapeStringValue(text: string): string {
   const marked = text
-    .replace(/_(?=x[0-9A-Fa-f]{4}_)/g, "_x005F_")
+    .replace(/_(?=[xX][0-9A-Fa-f]{4}_)/g, "_x005F_")
     .replace(ESCAPABLE_CONTROL, (ch) => `_x${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}_`);
   return escapeText(marked);
+}
+
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+
+/**
+ * A formula's text with Excel's escapes where the readers would decode or
+ * XML cannot hold it: an underscore that starts "_xHHHH_" (either case) as
+ * "_x005F_", and a control character or an unpaired surrogate (which Excel's
+ * own "_xD83D_" decodes to) as "_xHHHH_". Not yet XML-escaped.
+ */
+export function escapeFormulaText(text: string): string {
+  return text
+    .replace(/_(?=[xX][0-9A-Fa-f]{4}_)/g, "_x005F_")
+    .replace(ESCAPABLE_CONTROL, (ch) => `_x${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}_`)
+    .replace(LONE_SURROGATE, (ch) => `_x${ch.charCodeAt(0).toString(16).toUpperCase()}_`);
 }
 
 /** Decode the predefined and numeric XML entities in an attribute value. */
@@ -294,7 +311,7 @@ function decodeEntities(text: string): string {
 
 /** Decode Excel's _xHHHH_ escapes, as SheetJS does for sheet names. */
 function decodeExcelEscapes(text: string): string {
-  return text.replace(/_x([0-9A-Fa-f]{4})_/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+  return text.replace(/_x([0-9A-Fa-f]{4})_/gi, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)));
 }
 
 function columnNumber(letters: string): number {
@@ -450,30 +467,46 @@ function openParts(bytes: Uint8Array): Parts {
       finish: () => pkg.write(changed, DEFLATE_LEVEL),
     };
   }
-  let files: Record<string, Uint8Array>;
+  // fflate keys the parts by name on a plain object, where a part named __proto__ would
+  // become the prototype and be lost, with junk written in its place, and of two parts
+  // with one name only the last would be kept: such a package is not patched.
+  const reserved = () => new XlsxPatchError('the package has a part named "__proto__", which its zip layout cannot keep');
+  const seen = new Set<string>();
+  let unzipped: Record<string, Uint8Array>;
   try {
-    files = unzipSync(bytes);
-  } catch {
+    unzipped = unzipSync(bytes, {
+      filter: (f) => {
+        if (f.name === "__proto__") throw reserved();
+        if (seen.has(f.name)) throw new XlsxPatchError("the package has two parts with the same name");
+        seen.add(f.name);
+        return true;
+      },
+    });
+  } catch (err) {
+    if (err instanceof XlsxPatchError) throw err;
     throw unreadable();
   }
+  // A Map of the same arrays, so a part name taken from a relationship ("constructor",
+  // "toString") finds only an entry of that name, never an Object.prototype member.
+  const files = new Map(Object.entries(unzipped));
   return {
-    read: (name) => files[name],
+    read: (name) => files.get(name),
     set(name, data) {
-      if (data === null) delete files[name];
-      else files[name] = data;
+      if (data === null) files.delete(name);
+      else files.set(name, data);
     },
-    finish: () => zipSync(files, { level: 6 }),
+    finish: () => zipSync(Object.fromEntries(files), { level: 6 }),
   };
 }
 
-/** Inflate just the named parts. */
-function readSome(bytes: Uint8Array, names: string[]): Record<string, Uint8Array> {
+/** Inflate just the named parts, keyed by name. */
+function readSome(bytes: Uint8Array, names: string[]): Map<string, Uint8Array> {
   try {
     const zip = ZipPackage.open(bytes);
-    const out: Record<string, Uint8Array> = {};
+    const out = new Map<string, Uint8Array>();
     for (const name of names) {
       const data = zip.read(name);
-      if (data) out[name] = data;
+      if (data) out.set(name, data);
     }
     return out;
   } catch (err) {
@@ -481,7 +514,7 @@ function readSome(bytes: Uint8Array, names: string[]): Record<string, Uint8Array
   }
   const wanted = new Set(names);
   try {
-    return unzipSync(bytes, { filter: (f) => wanted.has(f.name) });
+    return new Map(Object.entries(unzipSync(bytes, { filter: (f) => wanted.has(f.name) })));
   } catch {
     throw unreadable();
   }
@@ -506,17 +539,24 @@ function relationshipsOf(read: (name: string) => Uint8Array | undefined, part: s
 export function readSheetLayout(bytes: Uint8Array): SheetLayout {
   const relsName = relsPartFor(WORKBOOK_PART).rels;
   const files = readSome(bytes, [WORKBOOK_PART, relsName]);
-  const workbookXml = files[WORKBOOK_PART];
-  if (!workbookXml || !files[relsName]) throw new XlsxPatchError("the package has no workbook relationships");
+  const workbookXml = files.get(WORKBOOK_PART);
+  if (!workbookXml || !files.has(relsName)) throw new XlsxPatchError("the package has no workbook relationships");
 
   const relationships = new Map<string, Attr[]>();
-  for (const rel of relationshipsOf((n) => files[n], WORKBOOK_PART).rels) relationships.set(attrIn(rel, "Id") ?? "", rel);
+  for (const rel of relationshipsOf((n) => files.get(n), WORKBOOK_PART).rels) relationships.set(attrIn(rel, "Id") ?? "", rel);
 
   const sheetsEl = child(parseTree(decodeXml(workbookXml, WORKBOOK_PART)).root, "sheets");
   if (!sheetsEl) throw new XlsxPatchError("the workbook lists no sheets");
   const sheetNames: string[] = [];
   const sheetParts: (string | null)[] = [];
   const baseDir = relsPartFor(WORKBOOK_PART).dir;
+  let sharedStringsPart: string | undefined;
+  for (const rel of relationships.values()) {
+    const target = attrIn(rel, "Target");
+    if (target && /\/sharedStrings$/.test(attrIn(rel, "Type") ?? "") && attrIn(rel, "TargetMode") !== "External") {
+      sharedStringsPart = resolveTarget(baseDir, target);
+    }
+  }
   for (const sheet of sheetsEl.children) {
     if (sheet.name !== "sheet") continue;
     const name = decodeExcelEscapes(decodeEntities(attrValue(sheet, "name") ?? ""));
@@ -528,7 +568,208 @@ export function readSheetLayout(bytes: Uint8Array): SheetLayout {
     sheetNames.push(name);
     sheetParts.push(target && mode !== "External" && /\/worksheet$/.test(type) ? resolveTarget(baseDir, target) : null);
   }
-  return { sheetNames, sheetParts, workbookPart: WORKBOOK_PART };
+  return { sheetNames, sheetParts, workbookPart: WORKBOOK_PART, ...(sharedStringsPart && { sharedStringsPart }) };
+}
+
+/** The given parts of a package, inflated once for the readers below; empty when the package cannot be read. */
+export function readParts(bytes: Uint8Array, names: (string | null | undefined)[]): Map<string, Uint8Array> {
+  try {
+    return readSome(bytes, names.filter((n): n is string => !!n));
+  } catch {
+    return new Map();
+  }
+}
+
+// ------------------------------------------------------- text SheetJS misreads
+
+/** A carriage return written as Excel's escape or as a character reference. */
+const CR_ESCAPE = /_[xX]000[dD]_|&#0*13;|&#[xX]0*[dD];/;
+/** Any of Excel's _xHHHH_ escapes (the readers take either case), or a carriage return reference. */
+const ANY_ESCAPE = /_[xX][0-9A-Fa-f]{4}_|&#0*13;|&#[xX]0*[dD];/;
+
+/**
+ * XML with its comments taken out and each CDATA section replaced by a
+ * placeholder (U+0000, its number, U+0000), so the structure can be read
+ * with regular expressions; `text()` decodes character data, the sections'
+ * text as it is and the rest with its entities and _xHHHH_ escapes.
+ */
+function withoutCdata(xml: string): { xml: string; text: (raw: string) => string } {
+  if (!xml.includes("<![CDATA[") && !xml.includes("<!--")) return { xml, text: (raw) => decodeExcelEscapes(decodeEntities(raw)) };
+  const sections: string[] = [];
+  const out = xml.replace(/<!\[CDATA\[([\s\S]*?)\]\]>|<!--[\s\S]*?-->/g, (m, cdata: string | undefined) => {
+    if (cdata === undefined) return "";
+    sections.push(cdata);
+    return `\u0000${sections.length - 1}\u0000`;
+  });
+  return {
+    xml: out,
+    text: (raw) =>
+      raw
+        .split(/\u0000(\d+)\u0000/)
+        .map((part, i) => (i % 2 ? sections[Number(part)] : decodeExcelEscapes(decodeEntities(part))))
+        .join(""),
+  };
+}
+
+/** The text of a shared string item or inline string: its <t> runs, without phonetic runs, decoded. */
+function stringItemText(xml: string, text: (raw: string) => string): string {
+  const body = xml.replace(/<(\w+:)?rPh\b[\s\S]*?<\/\1rPh>/g, "");
+  let out = "";
+  const T_RE = /<(\w+:)?t\b[^>]*?(?:\/>|>([\s\S]*?)<\/\1t>)/g;
+  for (let m = T_RE.exec(body); m; m = T_RE.exec(body)) out += text(m[2] ?? "");
+  return out;
+}
+
+/**
+ * The text of each string cell SheetJS reads wrongly, as Excel reads it:
+ * SheetJS turns a CR LF in cell text into LF, and decodes the _xHHHH_
+ * escapes of a string value (t="str") twice, so "_x005F_x0041_" reads as
+ * "A". `byText`: for shared strings with a CR, the text SheetJS read (with
+ * LF) to the text with its CRs; used when `strings`, the shared strings as
+ * SheetJS read them, shows that no other shared string reads the same.
+ * Otherwise, and for inline strings and string values, `texts`: per sheet,
+ * "row:col" (zero-based) to text, from the sheet XML, with cells and rows
+ * without a reference placed after the one before. `unreadable` is set when
+ * such a cell cannot be placed or a part cannot be read.
+ */
+export function carriageReturnTexts(
+  files: Map<string, Uint8Array>,
+  layout: SheetLayout,
+  strings?: string[],
+): { texts: Map<string, string>[]; byText: Map<string, string>; unreadable: boolean } {
+  let unreadable = false;
+  const texts = layout.sheetParts.map(() => new Map<string, string>());
+  const byText = new Map<string, string>();
+  // A string value (t="str") with any entity is read twice by SheetJS too: "&amp;amp;" as "&".
+  const strEntities = (data: Uint8Array) => hasAscii(data, 't="str"') && hasAscii(data, "&");
+  const has = (data: Uint8Array) => hasAscii(data, "_x") || hasAscii(data, "_X") || hasAscii(data, "&#") || strEntities(data);
+  // Shared strings with a carriage return, by index: only the items around each escaped CR are read.
+  const shared = new Map<number, string>();
+  const sstData = layout.sharedStringsPart ? files.get(layout.sharedStringsPart) : undefined;
+  try {
+    if (sstData && (hasAscii(sstData, "_x000") || hasAscii(sstData, "_X000") || hasAscii(sstData, "&#"))) {
+      const { xml, text } = withoutCdata(decodeXml(sstData, layout.sharedStringsPart!));
+      if (CR_ESCAPE.test(xml)) {
+        const SI_START = /<(?:\w+:)?si[\s>/]/g;
+        const CR_ALL = new RegExp(CR_ESCAPE.source, "g");
+        let index = -1;
+        let itemStart = -1;
+        for (let m = CR_ALL.exec(xml); m; m = CR_ALL.exec(xml)) {
+          // Count items up to the one this CR is in.
+          for (let st = SI_START.exec(xml); st; st = SI_START.exec(xml)) {
+            if (st.index > m.index) {
+              SI_START.lastIndex = st.index;
+              break;
+            }
+            index++;
+            itemStart = st.index;
+          }
+          if (itemStart < 0 || shared.has(index)) continue;
+          const close = /<\/(?:\w+:)?si>/g;
+          close.lastIndex = itemStart;
+          const end = close.exec(xml);
+          if (!end) continue;
+          shared.set(index, stringItemText(xml.slice(itemStart, end.index).replace(/^<[^>]*>/, ""), text));
+        }
+      }
+    }
+  } catch {
+    unreadable = true;
+  }
+  // By text, when no other shared string reads as the same text with LF only.
+  let sharedInXml = shared.size > 0;
+  if (sharedInXml && strings) {
+    const lf = new Map<string, string>();
+    for (const t of shared.values()) if (t.includes("\r")) lf.set(t.replace(/\r\n/g, "\n"), t);
+    const crItems = new Set([...shared.keys()]);
+    const clash = strings.some((t, i) => !crItems.has(i) && lf.has(t));
+    if (!clash) {
+      for (const [k, v] of lf) byText.set(k, v);
+      sharedInXml = false;
+    }
+  }
+  layout.sheetParts.forEach((part, si) => {
+    const data = part ? files.get(part) : undefined;
+    if (!data) return;
+    const local = has(data);
+    if (!sharedInXml && !local) return;
+    try {
+      // Without shared strings to place, a UTF-8 part with no CDATA or comments is read byte for byte (Latin-1),
+      // which costs no decoding, and the text of each cell found is decoded from its bytes.
+      const view = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+      const latin =
+        !sharedInXml && !(data[0] === 0xff && data[1] === 0xfe) && !(data[0] === 0xfe && data[1] === 0xff) && !hasAscii(data, "<![CDATA[") && !hasAscii(data, "<!--") &&
+        !/encoding=["'](?!utf-8["'])/i.test(view.subarray(0, 100).toString("latin1"));
+      const read = latin ? { xml: view.toString("latin1"), text: (raw: string) => withoutCdata("").text(Buffer.from(raw, "latin1").toString("utf8")) } : withoutCdata(decodeXml(data, part!));
+      const { xml, text } = read;
+      // Inline strings and string values hold their own text.
+      if (!sharedInXml && !ANY_ESCAPE.test(xml) && !strEntities(data)) return;
+      // What one cell reads as, or undefined when SheetJS reads it right.
+      const cellText = (type: string | undefined, body: string): string | undefined => {
+        let found: string | undefined;
+        if (type === "s" && sharedInXml) {
+          const v = /<(?:\w+:)?v>\s*(\d+)\s*</.exec(body);
+          found = v ? shared.get(Number(v[1])) : undefined;
+          if (found !== undefined && !found.includes("\r")) found = undefined;
+        } else if (type === "inlineStr" && CR_ESCAPE.test(body)) {
+          const is = /<(\w+:)?is\b[^>]*>([\s\S]*?)<\/\1is>/.exec(body);
+          found = is ? stringItemText(is[2], text) : undefined;
+          if (found !== undefined && !found.includes("\r")) found = undefined;
+        } else if (type === "str" && (ANY_ESCAPE.test(body) || body.includes("&")) && !/<(?:\w+:)?f\b/.test(body)) {
+          // A string value: decoded once. One with a formula shows the formula, read from the formula itself.
+          const v = /<(\w+:)?v\b[^>]*>([\s\S]*?)<\/\1v>/.exec(body);
+          found = v ? text(v[2]) : undefined;
+        }
+        return found;
+      };
+      const place = (ref: { row: number; col: number } | null, found: string) => {
+        if (!ref) unreadable = true;
+        else texts[si].set(`${ref.row - 1}:${ref.col - 1}`, found);
+      };
+      // Fast: without shared strings to place, every cell with a reference and no namespace prefix, only the
+      // cells around an "&" or "_" are read.
+      if (!sharedInXml && !/<\w+:c[\s>/]/.test(xml) && !/<c(?=[\s>/])(?![^>]*\sr=)/.test(xml)) {
+        const C_AT = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/y;
+        const MARK = /[&_]/g;
+        for (let m = MARK.exec(xml); m; m = MARK.exec(xml)) {
+          // The nearest cell start before it ("<c" then a space, ">" or "/"; not "<col" or "<cfRule").
+          let start = xml.lastIndexOf("<c", m.index);
+          while (start >= 0 && !/[\s>/]/.test(xml[start + 2])) start = xml.lastIndexOf("<c", start - 1);
+          if (start < 0) continue;
+          C_AT.lastIndex = start;
+          const cm = C_AT.exec(xml);
+          // Not inside a cell (in a formula of a row or the like): on to the next mark.
+          if (!cm || start + cm[0].length <= m.index) continue;
+          MARK.lastIndex = start + cm[0].length;
+          const attrs = parseAttributes(cm[1]);
+          const found = cellText(attrIn(attrs, "t"), cm[2] ?? "");
+          if (found !== undefined) place(parseCellRef(attrIn(attrs, "r")), found);
+        }
+        return;
+      }
+      const ROW_RE = /<(\w+:)?row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1row>)/g;
+      const C_RE = /<(\w+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1c>)/g;
+      let row = 0;
+      for (let rm = ROW_RE.exec(xml); rm; rm = ROW_RE.exec(xml)) {
+        const rowAttr = attrIn(parseAttributes(rm[2]), "r");
+        row = rowAttr === undefined ? row + 1 : /^\d+$/.test(rowAttr) ? Number(rowAttr) : -1;
+        let col = 0;
+        const cellsXml = rm[3] ?? "";
+        C_RE.lastIndex = 0;
+        for (let m = C_RE.exec(cellsXml); m; m = C_RE.exec(cellsXml)) {
+          const attrs = parseAttributes(m[2]);
+          const refAttr = attrIn(attrs, "r");
+          const ref = refAttr === undefined ? (row > 0 ? { row, col: col + 1 } : null) : parseCellRef(refAttr);
+          col = ref ? ref.col : -1;
+          const found = cellText(attrIn(attrs, "t"), m[3] ?? "");
+          if (found !== undefined) place(ref && row >= 1 ? ref : null, found);
+        }
+      }
+    } catch {
+      unreadable = true;
+    }
+  });
+  return { texts, byText, unreadable };
 }
 
 // ------------------------------------------------------- shared formulas
@@ -539,16 +780,10 @@ export function readSheetLayout(bytes: Uint8Array): SheetLayout {
  * element in the sheet XML, shifted to the dependent's cell, so it does not
  * depend on how SheetJS reads shared formulas.
  */
-export function sharedFormulaTexts(bytes: Uint8Array, parts: (string | null)[]): Map<string, string>[] {
-  let files: Record<string, Uint8Array>;
-  try {
-    files = readSome(bytes, parts.filter((p): p is string => p !== null));
-  } catch {
-    return parts.map(() => new Map());
-  }
+export function sharedFormulaTexts(files: Map<string, Uint8Array>, parts: (string | null)[]): Map<string, string>[] {
   return parts.map((part) => {
     const out = new Map<string, string>();
-    const data = part === null ? undefined : files[part];
+    const data = part === null ? undefined : files.get(part);
     if (!data) return out;
     try {
       // Most sheets have no shared formulas: look at the bytes first, so their XML is
@@ -751,7 +986,7 @@ function cellElement(prefix: string, ref: string, keptAttrs: Attr[], content: Ce
             ? { t: ' t="b"', v: result.value ? "1" : "0" }
             : { t: ` t="${result.type}"`, v: result.type === "str" ? escapeStringValue(result.value) : escapeText(result.value) };
       typeAttr = value.t;
-      body = `<${p}f>${escapeText(storedFormula(content.formula))}</${p}f><${p}v>${value.v}</${p}v>`;
+      body = `<${p}f>${escapeText(escapeFormulaText(storedFormula(content.formula)))}</${p}f><${p}v>${value.v}</${p}v>`;
       break;
     }
   }
