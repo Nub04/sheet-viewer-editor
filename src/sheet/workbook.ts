@@ -3,7 +3,7 @@
 // and loaded the first time a spreadsheet opens, so previews never load
 // SheetJS.
 import * as XLSX from "xlsx";
-import { parseDelimited, serializeDelimited, encodeText, decodeText, representable, countStrayBytes, DelimitedFormat, DelimitedSource, TextEncodingName } from "./csv";
+import { parseDelimited, serializeDelimited, encodeText, decodeText, readsAsCp1252, representable, countStrayBytes, DelimitedFormat, DelimitedSource, TextEncodingName } from "./csv";
 import { MatEdit, MatFile, MatVariable, matValueProblem, parseMat, writeMat } from "./mat";
 import { SheetMove, movedFormula } from "./formulaText";
 import {
@@ -1344,7 +1344,9 @@ function serializeDelimitedModel(model: Model): SerializeResult {
   const bytes = encodeText(text, encoding, format.bom, format.strayBytes, format.mixedUtf8);
   // Only a file whose encoding was a guess can read back otherwise; UTF-8 and UTF-16 files always read the same.
   if (bytes) {
-    const rereadWarning = encoding === "windows-1252" || format.strayBytes ? rereadNote(bytes, text, format.bom, model) : undefined;
+    // A Windows-1252 file that gets no UTF-8 character reads back the same whenever it is read as Windows-1252 again.
+    const sure = encoding === "windows-1252" && !format.mixedUtf8 && readsAsCp1252(bytes, format.bom);
+    const rereadWarning = !sure && (encoding === "windows-1252" || format.strayBytes) ? rereadNote(bytes, text, format.bom, model) : undefined;
     return { bytes, sheetWarning, formulaTextWarning, rereadWarning };
   }
   const utf8 = encodeText(text, "utf-8", format.bom);

@@ -74,28 +74,8 @@ function utf8Length(bytes: Uint8Array, i: number): number {
  * `utf8Chars`: the bytes hold at least one valid multi-byte UTF-8 character.
  */
 function decodeStrayUtf8(bytes: Uint8Array): { text: string | null; utf8Chars: boolean } {
-  let good = 0;
-  let stray = 0;
-  let tooMany = false;
-  for (let i = 0; i < bytes.length; ) {
-    if (bytes[i] < 0x80) {
-      i++;
-      continue;
-    }
-    const len = utf8Length(bytes, i);
-    if (len) {
-      good++;
-      // Already known not to be UTF-8; what is left to learn is that it holds a UTF-8 character.
-      if (tooMany) break;
-    } else if (!tooMany && ++stray > 64 + 4 * good) {
-      // Far more stray bytes than characters so far: another encoding, without counting on.
-      tooMany = true;
-      if (good > 0) break;
-    }
-    i += len || 1;
-  }
-  const utf8Chars = good > 0;
-  if (tooMany || good === 0 || good < stray) return { text: null, utf8Chars };
+  const { stray, utf8Chars } = utf8Verdict(bytes);
+  if (!stray) return { text: null, utf8Chars };
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   const parts: string[] = [];
   let from = 0;
@@ -115,6 +95,58 @@ function decodeStrayUtf8(bytes: Uint8Array): { text: string | null; utf8Chars: b
   }
   if (bytes.length > from) parts.push(decoder.decode(bytes.subarray(from)));
   return { text: parts.join(""), utf8Chars };
+}
+
+/**
+ * For bytes that are not valid UTF-8: `stray`, whether to read them as UTF-8
+ * with stray bytes (at least as many valid multi-byte characters as bytes
+ * that do not fit), and `utf8Chars`, whether they hold a valid multi-byte
+ * character at all; unless `wantChars` is false, when that may be left false.
+ */
+function utf8Verdict(bytes: Uint8Array, wantChars = true): { stray: boolean; utf8Chars: boolean } {
+  let good = 0;
+  let stray = 0;
+  let tooMany = false;
+  for (let i = 0; i < bytes.length; ) {
+    if (bytes[i] < 0x80) {
+      i++;
+      continue;
+    }
+    const len = utf8Length(bytes, i);
+    if (len) {
+      good++;
+      // Already known not to be UTF-8; what is left to learn is that it holds a UTF-8 character.
+      if (tooMany) break;
+    } else if (!tooMany && ++stray > 64 + 4 * good) {
+      // Far more stray bytes than characters so far: another encoding, without counting on.
+      tooMany = true;
+      if (good > 0 || !wantChars) break;
+    }
+    i += len || 1;
+  }
+  return { stray: !tooMany && good > 0 && good >= stray, utf8Chars: good > 0 };
+}
+
+/**
+ * True when decodeText() reads `bytes` as Windows-1252 with BOM `bom`,
+ * without building the text: then the text is what the bytes were written
+ * from, since Windows-1252 maps each byte to one character and back.
+ */
+export function readsAsCp1252(bytes: Uint8Array, bom: boolean): boolean {
+  const b0 = bytes[0];
+  const b1 = bytes[1];
+  // A UTF-16 BOM: decodeText tries UTF-16 first.
+  if ((b0 === 0xff && b1 === 0xfe) || (b0 === 0xfe && b1 === 0xff)) return false;
+  const hasBom = b0 === 0xef && b1 === 0xbb && bytes[2] === 0xbf;
+  if (hasBom !== bom) return false;
+  const body = hasBom ? bytes.subarray(3) : bytes;
+  try {
+    // Fails at the first byte that is not UTF-8, which in such a file is mostly near the start.
+    new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body);
+    return false;
+  } catch {
+    return !utf8Verdict(body, false).stray;
+  }
 }
 
 /**
