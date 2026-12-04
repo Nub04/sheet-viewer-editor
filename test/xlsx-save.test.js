@@ -1150,3 +1150,15 @@ test("a save that would drop a CR the reader could not place asks first, and No 
   assert.equal(asked.length, 1, h.fake.warnings.map((w) => w.message).join(" | "));
   assert.match(asked[0].message, /carriage return/);
 });
+
+test("a CR written as _X000D_, in capitals, reads as a CR in shared and inline strings", async () => {
+  const n = SST.length;
+  SST.push(`<si><t xml:space="preserve">g_X000D_\nh</t></si>`);
+  try {
+    const sheet = `${DECL}<worksheet xmlns="${MAIN}"><sheetData><row r="1"><c r="A1" t="s"><v>${n}</v></c><c r="B1" t="inlineStr"><is><t xml:space="preserve">i_X000d_\nj</t></is></c></row></sheetData></worksheet>`;
+    const s = await h.open(book({ sheet }), "a.xlsx");
+    assert.deepEqual(s.doc.model.sheets[0].cells[0], ["g\r\nh", "i\r\nj"]);
+  } finally {
+    SST.length = n;
+  }
+});

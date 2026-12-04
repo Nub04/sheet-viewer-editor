@@ -568,7 +568,7 @@ export function readParts(bytes: Uint8Array, names: (string | null | undefined)[
 // ------------------------------------------------------- text SheetJS misreads
 
 /** A carriage return written as Excel's escape or as a character reference. */
-const CR_ESCAPE = /_x000[dD]_|&#0*13;|&#[xX]0*[dD];/;
+const CR_ESCAPE = /_[xX]000[dD]_|&#0*13;|&#[xX]0*[dD];/;
 /** Any of Excel's _xHHHH_ escapes (the readers take either case), or a carriage return reference. */
 const ANY_ESCAPE = /_[xX][0-9A-Fa-f]{4}_|&#0*13;|&#[xX]0*[dD];/;
 
@@ -630,7 +630,7 @@ export function carriageReturnTexts(
   const shared = new Map<number, string>();
   const sstData = layout.sharedStringsPart ? files.get(layout.sharedStringsPart) : undefined;
   try {
-    if (sstData && (hasAscii(sstData, "_x000") || hasAscii(sstData, "&#"))) {
+    if (sstData && (hasAscii(sstData, "_x000") || hasAscii(sstData, "_X000") || hasAscii(sstData, "&#"))) {
       const { xml, text } = withoutCdata(decodeXml(sstData, layout.sharedStringsPart!));
       if (CR_ESCAPE.test(xml)) {
         const SI_START = /<(?:\w+:)?si[\s>/]/g;
