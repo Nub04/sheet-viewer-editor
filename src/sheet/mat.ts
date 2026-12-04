@@ -270,23 +270,36 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
   }
 
   // MATLAB stores column-major; the grid is row-major.
-  const values = readValues(view, dataTag.dataOffset, count, dataTag.type, le);
   if (cls === mxCHAR) {
     if (dataTag.type === miUTF8 && dataTag.nbytes !== count) {
       v.note = "UTF-8 char array with multi-byte characters, shown read-only";
       return v;
     }
+    // Each row as stored, trailing spaces and NULs included, so a save writes unedited rows back exactly.
+    // Codes in the usual types are read straight from the data; a row is made from them in one go,
+    // since a string grown a character at a time is kept as a chain of pieces.
+    const t = dataTag.type;
+    const size = t === miUINT16 || t === miUTF16 ? 2 : t === miUINT8 || t === miUTF8 ? 1 : 0;
+    const values = size ? undefined : readValues(view, dataTag.dataOffset, count, t, le);
     const lines: string[][] = [];
+    const codes = new Uint16Array(cols);
     for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const i = c * rows + r;
+        const p = dataTag.dataOffset + i * size;
+        codes[c] = size === 2 ? view.getUint16(p, le) : size === 1 ? view.getUint8(p) : Number(values![i]);
+      }
       let s = "";
-      for (let c = 0; c < cols; c++) s += String.fromCharCode(Number(values[c * rows + r]) || 32);
-      lines.push([s.replace(/\s+$/, "")]);
+      for (let at = 0; at < cols; at += 8192) s += String.fromCharCode(...codes.subarray(at, at + 8192));
+      lines.push([s]);
     }
     v.data = lines;
     v.editable = true;
     v.note = "char array: each MATLAB row is one editable text cell";
     return v;
   }
+
+  const values = readValues(view, dataTag.dataOffset, count, dataTag.type, le);
 
   const grid: string[][] = [];
   for (let r = 0; r < rows; r++) {
@@ -615,18 +628,25 @@ function writeMatrix(le: boolean, v: MatVariable, edit: MatEdit): Uint8Array {
   let data: Uint8Array;
 
   if (v.className === "char") {
+    // Rows hold their text as read, so unedited rows are written back exactly. The array never gets
+    // narrower than it was; rows shorter than the widest are padded with spaces, as MATLAB pads them.
     const lines = edit.cells.map((r) => String(r[0] ?? ""));
     rows = lines.length;
-    cols = lines.reduce((m, s) => Math.max(m, s.length), 0);
+    cols = lines.reduce((m, s) => Math.max(m, s.length), v.dims[1] ?? 0);
     cls = mxCHAR;
-    dataType = miUINT16;
-    data = new Uint8Array(rows * cols * 2);
+    // Text read as single bytes stays single bytes while every character fits in 7 bits.
+    const narrow = (v.dataType === miUTF8 || v.dataType === miUINT8) && lines.every((s) => !/[^\x00-\x7f]/.test(s));
+    dataType = narrow ? v.dataType! : miUINT16;
+    const size = narrow ? 1 : 2;
+    data = new Uint8Array(rows * cols * size);
     const view = new DataView(data.buffer);
     let i = 0;
     for (let c = 0; c < cols; c++) {
       for (let r = 0; r < rows; r++) {
         const s = lines[r];
-        view.setUint16(i * 2, c < s.length ? s.charCodeAt(c) : 32, le);
+        const code = c < s.length ? s.charCodeAt(c) : 32;
+        if (narrow) view.setUint8(i, code);
+        else view.setUint16(i * 2, code, le);
         i++;
       }
     }

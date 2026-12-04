@@ -374,6 +374,11 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     if (!sheet || !sheet.editable) return;
     if (op !== "addRow" && op !== "addCol" && op !== "delRow" && op !== "delCol") return;
     if ((op === "delRow" || op === "delCol") && index === undefined) return;
+    const problem = workbook().matOpProblem(doc.model, si, op);
+    if (problem) {
+      void vscode.window.showWarningMessage(problem);
+      return;
+    }
     const probe = workbook().structuralStep(sheet.cells, op as StructuralOp, index);
     if (!probe) return;
     // The original package cannot follow cells that move, so ask before the op, not after the save.

@@ -620,3 +620,84 @@ test(".mat: a double stored compactly as miINT16 keeps its values through an edi
   await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
   assert.deepEqual(readMat(await s.save())[0].values, [0, -300, 3, 0, 2, 4]);
 });
+
+// ------------------------------------------------------------ char arrays
+
+/** Rows of a saved char variable as strings, read from its column-major code units. */
+function charRows(v) {
+  const [rows, cols] = v.dims;
+  return Array.from({ length: rows }, (_, r) => String.fromCharCode(...Array.from({ length: cols }, (_, c) => v.values[c * rows + r])));
+}
+
+test(".mat: editing one row of a char array keeps the other rows' trailing spaces and the width", async () => {
+  const bytes = file(charMatrix("C", ["abc   ", "de    "]));
+  const s = await h.open(bytes, "a.mat");
+  await s.edit(0, 0, 0, "xyz");
+  const v = readMat(await s.save())[0];
+  assert.deepEqual(v.dims, [2, 6], `char array went from 2x6 to ${v.dims.join("x")}`);
+  assert.deepEqual(charRows(v), ["xyz   ", "de    "]);
+});
+
+test(".mat: editing one row of a char array keeps a NUL and a tab in another row", async () => {
+  const bytes = file(charMatrix("C", ["ab", "c\0", "d\t"]));
+  const s = await h.open(bytes, "a.mat");
+  await s.edit(0, 0, 0, "xy");
+  const v = readMat(await s.save())[0];
+  assert.deepEqual(charRows(v), ["xy", "c\0", "d\t"]);
+});
+
+test(".mat: a char row typed longer than the array widens it, and the other rows are padded with spaces", async () => {
+  const bytes = file(charMatrix("C", ["ab", "cd"]));
+  const s = await h.open(bytes, "a.mat");
+  await s.edit(0, 1, 0, "efgh");
+  const v = readMat(await s.save())[0];
+  assert.deepEqual(charRows(v), ["ab  ", "efgh"]);
+});
+
+test(".mat: an unedited char array keeps its exact bytes after a row insert and its undo, and the inserted row is spaces", async () => {
+  const bytes = file(charMatrix("C", ["a\0 ", "b\té"]), matrix("N", "double", [[1]]));
+  const s = await h.open(bytes, "a.mat");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 1 });
+  const v = readMat(await s.save())[0];
+  assert.deepEqual(charRows(v), ["a\0 ", "   ", "b\té"]);
+  s.undo();
+  assert.ok(same(await s.save(), bytes));
+});
+
+test(".mat: a column cannot be added to a char variable, nor text typed or pasted past its column A", async () => {
+  const bytes = file(charMatrix("C", ["ab", "cd"]));
+  const s = await h.open(bytes, "a.mat");
+  const warned = h.fake.warnings.length;
+  await s.send({ type: "structural", sheet: 0, op: "addCol", index: 1 });
+  assert.equal(s.doc.model.sheets[0].cells[0].length, 1, "no column added");
+  await s.edit(0, 0, 1, "TYPED");
+  await s.send({ type: "paste", sheet: 0, row: 0, col: 0, values: [["x", "y"]] });
+  const warnings = h.fake.warnings.slice(warned).map((w) => w.message);
+  assert.equal(warnings.length, 3, "each refusal says why");
+  for (const w of warnings) assert.match(w, /char/);
+  assert.deepEqual(s.doc.model.sheets[0].cells, [["ab"], ["cd"]]);
+  assert.ok(same(await s.save(), bytes));
+  // A paste that stays in column A is taken.
+  await s.send({ type: "paste", sheet: 0, row: 1, col: 0, values: [["zz"]] });
+  assert.deepEqual(charRows(readMat(await s.save())[0]), ["ab", "zz"]);
+});
+
+test(".mat: a char array stored as miUTF8 stays single bytes while its text is ASCII, and is widened for other text", async () => {
+  // ["ab"; "cd"] as miUTF8, column-major: a c b d.
+  const flags = new Uint8Array(8);
+  flags[0] = 4;
+  const dims = new Uint8Array(8);
+  new DataView(dims.buffer).setInt32(0, 2, true);
+  new DataView(dims.buffer).setInt32(4, 2, true);
+  const el = element(mi.MATRIX, concat([element(mi.UINT32, flags), element(mi.INT32, dims), element(mi.INT8, Buffer.from("U")), element(mi.UTF8, Buffer.from("acbd"))]));
+  const bytes = file(el);
+  let s = await h.open(bytes, "a.mat");
+  await s.edit(0, 0, 0, "xy");
+  let out = await s.save();
+  assert.deepEqual(charRows(readMat(out)[0]), ["xy", "cd"]);
+  assert.ok(Buffer.from(out).includes(Buffer.from("xcyd")), "written as single bytes");
+  s = await h.open(bytes, "a.mat");
+  await s.edit(0, 1, 0, "é€");
+  out = await s.save();
+  assert.deepEqual(charRows(readMat(out)[0]), ["ab", "é€"]);
+});

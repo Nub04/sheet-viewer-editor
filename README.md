@@ -186,7 +186,10 @@ code --install-extension sheet-viewer-editor-0.5.2.vsix
   numbers in range in an integer class, 0 and 1 (or `true` and `false`) in a
   logical. Anything else, such as `1,5` with a decimal comma, a fraction in an
   `int8` or `300` in a `uint8`, is refused with a message instead of being
-  rounded, clamped or saved as 0. An empty cell is saved as 0. Cells, structs, complex, sparse, and N-D arrays
+  rounded, clamped or saved as 0. An empty cell is saved as 0. A char array
+  shows one text cell per row, exactly as stored, trailing spaces included; a
+  longer row widens the array and pads the other rows with spaces, and columns
+  cannot be added to it. Cells, structs, complex, sparse, and N-D arrays
   are shown read-only but are preserved untouched when you save. `.mat` files saved
   from MATLAB with `-v7.3` (HDF5) are not supported; re-save with `-v7` in MATLAB
   to use them here.

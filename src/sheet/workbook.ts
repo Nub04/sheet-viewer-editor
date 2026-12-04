@@ -1102,13 +1102,25 @@ function parseMatModel(bytes: Uint8Array): Model {
   return { fileType: "mat", sheets, mat: { file, sheetVars: vars, original } };
 }
 
+const CHAR_ROWS =
+  "a char array is one text cell per row, in column A. Type or paste each row's whole text there; " +
+  "a longer row widens the array and pads the other rows with spaces.";
+
+/** Why a row or column op cannot be done on sheet `si` of a .mat file, or undefined when it can. */
+export function matOpProblem(model: Model, si: number, op: string): string | undefined {
+  const v = model.fileType === "mat" ? model.mat?.sheetVars[si] : undefined;
+  if (v?.editable && v.className === "char" && op === "addCol") return `Sheet Editor did not add a column to ${v.name}: ${CHAR_ROWS}`;
+  return undefined;
+}
+
 /**
  * Why `text` typed at (row, col) of sheet `si` of a .mat file cannot be
  * stored there, or undefined when it can (or the file is not a .mat).
  */
 export function matCellProblem(model: Model, si: number, row: number, col: number, text: string): string | undefined {
   const v = model.fileType === "mat" ? model.mat?.sheetVars[si] : undefined;
-  if (!v || !v.editable || v.className === "char") return undefined;
+  if (!v || !v.editable) return undefined;
+  if (v.className === "char") return col > 0 ? `Sheet Editor did not change ${v.name}: ${CHAR_ROWS}` : undefined;
   const problem = matValueProblem(v.className, text);
   return problem && `Sheet Editor did not change ${v.name}(${row + 1},${col + 1}): ${problem}`;
 }
@@ -1121,7 +1133,12 @@ export function matCellProblem(model: Model, si: number, row: number, col: numbe
 export function matPasteProblem(model: Model, si: number, row: number, col: number, block: string[][]): string | undefined {
   const v = model.fileType === "mat" ? model.mat?.sheetVars[si] : undefined;
   const cells = model.sheets[si]?.cells;
-  if (!v || !v.editable || v.className === "char" || !cells) return undefined;
+  if (!v || !v.editable || !cells) return undefined;
+  if (v.className === "char") {
+    // Clipping would drop the text pasted past column A without a word.
+    const past = block.some((line, i) => row + i < cells.length && col + line.length > 1);
+    return past ? `Sheet Editor did not paste into ${v.name}: ${CHAR_ROWS}` : undefined;
+  }
   const refs: string[] = [];
   let first: string | undefined;
   for (let i = 0; i < block.length && row + i < cells.length; i++) {
