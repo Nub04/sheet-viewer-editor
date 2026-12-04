@@ -131,6 +131,9 @@ class ZipArchive extends BaseArchive {
    * batch holds at most READ_BATCH_BYTES of declared size, which bounds memory.
    * A stored entry is copied at its packed size, so a batch counts the larger of the two.
    * As in read(), only the first copy of a repeated name is inflated.
+   * An entry named "__proto__" is read in a pass of its own: fflate makes it the
+   * result's prototype, a Uint8Array, and later names in the same pass would land
+   * on that array ("length" throws, "100" past its end is dropped).
    */
   async readMany(paths: Iterable<string>, each: EachEntry): Promise<void> {
     const wanted = await this.wanted(paths);
@@ -140,9 +143,13 @@ class ZipArchive extends BaseArchive {
     while (i < wanted.length) {
       const batch = new Set<string>();
       let size = 0;
-      while (i < wanted.length && (batch.size === 0 || size + (sizes.get(wanted[i]) ?? 0) <= READ_BATCH_BYTES)) {
+      while (
+        i < wanted.length &&
+        (batch.size === 0 || (wanted[i] !== "__proto__" && size + (sizes.get(wanted[i]) ?? 0) <= READ_BATCH_BYTES))
+      ) {
         size += sizes.get(wanted[i]) ?? 0;
         batch.add(wanted[i++]);
+        if (wanted[i - 1] === "__proto__") break;
       }
       const pending = new Set(batch);
       const files = unzipSync(this.bytes, { filter: (f) => pending.delete(f.name) });
