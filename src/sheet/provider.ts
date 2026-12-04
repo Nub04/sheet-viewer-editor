@@ -49,6 +49,8 @@ export class SheetDocument implements vscode.CustomDocument {
    * (Save As another workbook type).
    */
   private readonly accepted = new Set<string>();
+  /** The sheet on screen, as the webview last reported it: Save As .csv writes this one. */
+  activeSheet = 0;
 
   private constructor(
     readonly uri: vscode.Uri,
@@ -109,7 +111,7 @@ export class SheetDocument implements vscode.CustomDocument {
   async saveAs(target: vscode.Uri): Promise<void> {
     const wb = workbook();
     const type = wb.fileTypeOf(target.path);
-    const model = wb.FILE_TYPES.has(type) ? wb.retarget(this.model, type) : this.model;
+    const model = wb.FILE_TYPES.has(type) ? wb.retarget(this.model, type, this.activeSheet) : this.model;
     const result = wb.serializeModel(model);
     // A save that loses formatting asks first; nothing is written if the user says no.
     const kind = model.convertedFrom ? `convert:${model.fileType}` : "rewrite";
@@ -119,6 +121,11 @@ export class SheetDocument implements vscode.CustomDocument {
     // The answer holds for the file it was given for: a Save As copy in UTF-8 does not make this file UTF-8.
     const inPlace = target.toString() === this.uri.toString();
     const encodingKind = inPlace ? "encoding" : `encoding:${target.toString()}`;
+    // Asked for each file and sheet: another sheet written to the same file is another loss.
+    const sheetKind = `sheet:${target.toString()}:${model.oneOf?.index}`;
+    if (result.sheetWarning && !(await this.confirmRewrite(sheetKind, `${result.sheetWarning} Save anyway?`, "Save anyway"))) {
+      throw new Error("Save cancelled: the file was left unchanged.");
+    }
     if (result.charWarning && !(await this.confirmRewrite(`chars:${target.toString()}`, `${result.charWarning} Save anyway?`, "Save anyway"))) {
       throw new Error("Save cancelled: the file was left unchanged.");
     }
@@ -237,6 +244,9 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
           if (isIndex(msg.sheet) && typeof msg.op === "string") {
             void this.structural(doc, msg.sheet, msg.op, isIndex(msg.index) ? msg.index : undefined);
           }
+          break;
+        case "activeSheet":
+          if (isIndex(msg.sheet)) doc.activeSheet = msg.sheet;
           break;
         case "openInMatlab":
           loadInMatlab(doc.uri);

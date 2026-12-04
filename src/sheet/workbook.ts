@@ -136,6 +136,12 @@ export interface Model {
   date1904?: boolean;
   /** Set when a restored backup did not say where rows and columns moved, so cells kept as they were (see KeptCells) are not known. */
   keptLost?: boolean;
+  /**
+   * Set by retarget() when a .csv/.tsv is made from one sheet (or .mat
+   * variable) of several: which one, and the names of the others, which the
+   * file cannot hold.
+   */
+  oneOf?: { index: number; name: string; others: string[]; noun: "sheet" | "variable" };
 }
 
 /** The bytes to write, plus warnings for formatting that was dropped and formulas saved as text. */
@@ -149,6 +155,8 @@ export interface SerializeResult {
   textWarning?: string;
   /** Set when cells were saved as text because the format cannot hold their value. */
   valueWarning?: string;
+  /** Set when a .csv/.tsv holds one sheet of several (see Model.oneOf). The save must ask first. */
+  sheetWarning?: string;
   /**
    * Set when cells hold an unpaired surrogate (a stray byte of a UTF-8 file,
    * or a broken character) that the format cannot store, so `bytes` has
@@ -1166,6 +1174,11 @@ function unrepresentableCells(cells: string[][], encoding: TextEncodingName, str
   return refs;
 }
 
+function nameList(names: string[]): string {
+  const shown = names.slice(0, 5).map((n) => `"${n}"`);
+  return shown.join(", ") + (names.length > 5 ? ` and ${names.length - 5} more` : "");
+}
+
 function cellList(refs: string[]): string {
   return refs.slice(0, 5).join(", ") + (refs.length > 5 ? ` and ${refs.length - 5} more` : "");
 }
@@ -1198,8 +1211,13 @@ function delimitedText(model: Model): { text: string; format: DelimitedFormat; c
 function serializeDelimitedModel(model: Model): SerializeResult {
   const { text, format, cells } = delimitedText(model);
   const encoding = format.encoding;
+  const one = model.oneOf;
+  const sheetWarning = one
+    ? `A .${model.fileType} file holds one ${one.noun}, so this writes only "${one.name}", the ${one.noun} on screen. ` +
+      `The other ${one.others.length === 1 ? one.noun : `${one.others.length} ${one.noun}s`} (${nameList(one.others)}) will not be in it.`
+    : undefined;
   const bytes = encodeText(text, encoding, format.bom, format.strayBytes);
-  if (bytes) return { bytes };
+  if (bytes) return { bytes, sheetWarning };
   const utf8 = encodeText(text, "utf-8", format.bom);
   if (!utf8) {
     const refs = unrepresentableCells(cells, "utf-8", format.strayBytes);
@@ -1211,6 +1229,7 @@ function serializeDelimitedModel(model: Model): SerializeResult {
   const refs = unrepresentableCells(cells, encoding);
   return {
     bytes: utf8,
+    sheetWarning,
     encoding: "utf-8",
     encodingWarning:
       `This file was read as ${ENCODING_NAMES[encoding]}, which cannot store the characters in cell(s) ${cellList(refs)}. ` +
@@ -1485,31 +1504,40 @@ function rewriteWorkbook(model: Model, invalid: string[], truncated: string[], b
   return new Uint8Array(out);
 }
 
-/** Convert a model for "Save As" to another format. */
-export function retarget(model: Model, target: string): Model {
+/**
+ * Convert a model for "Save As" to another format. A .csv or .tsv holds one
+ * sheet: `sheet` (the one on screen) of a workbook or .mat file.
+ */
+export function retarget(model: Model, target: string, sheet = 0): Model {
   if (target === model.fileType || !FILE_TYPES.has(target)) return model;
   if (target === "mat") {
     throw new Error("Sheet Editor cannot save this file as .mat. Save it as .xlsx or .csv instead.");
   }
-  const fromWorkbook = ["xlsx", "xlsm", "ods", "xlsb", "xls"].includes(model.fileType);
-  if (fromWorkbook && (target === "csv" || target === "tsv")) {
+  if ((target === "csv" || target === "tsv") && model.fileType !== "csv" && model.fileType !== "tsv") {
+    const si = sheet < model.sheets.length ? sheet : 0;
+    const chosen = model.sheets[si];
+    const noun = model.fileType === "mat" ? "variable" : "sheet";
+    if (!chosen.editable) {
+      // A read-only .mat variable shows a note, not its values.
+      throw new Error(`Sheet Editor cannot save the ${noun} "${chosen.name}" as .${target}: it is read-only, so the grid does not hold its values.`);
+    }
     // Delimited text has no formulas: write the calculated values.
-    const engine = Formula.createEngine(model.sheets, { fallback: storedFallback(model) });
+    const engine = lazy(() => Formula.createEngine(model.sheets, { fallback: storedFallback(model) }));
+    // Text that reads like a formula ("=x") but was stored as text is written as its text.
+    const asText = textNotFormulas(chosen);
+    const formulas = model.fileType !== "mat";
+    const cells = chosen.cells.map((row, ri) =>
+      row.map((raw, ci) => (formulas && Formula.isFormula(raw) && !asText?.has(`${ri}:${ci}`) ? Formula.display(engine().value(si, ri, ci)) : raw)),
+    );
+    const others = model.sheets.filter((_, i) => i !== si).map((s) => s.name);
     return {
       ...model,
       fileType: target,
       mat: undefined,
       xlsx: undefined,
-      sheets: model.sheets.map((sheet, si) => {
-        // Text that reads like a formula ("=x") but was stored as text is written as its text.
-        const asText = textNotFormulas(sheet);
-        return {
-          ...sheet,
-          cells: sheet.cells.map((row, ri) =>
-            row.map((raw, ci) => (Formula.isFormula(raw) && !asText?.has(`${ri}:${ci}`) ? Formula.display(engine.value(si, ri, ci)) : raw)),
-          ),
-        };
-      }),
+      delimited: undefined,
+      sheets: [{ ...chosen, cells }],
+      oneOf: others.length > 0 ? { index: si, name: chosen.name, others, noun } : undefined,
     };
   }
   // Another format never patches the original package; the save warns that the rewrite drops formatting.

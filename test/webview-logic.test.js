@@ -495,3 +495,16 @@ test("grid search: hits already on screen are marked as soon as the search runs"
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.deepEqual(marked(), [[1, 1]]);
 });
+
+test("grid: the sheet on screen is reported on load and on each tab change, for Save As .csv", async () => {
+  const { dom, $, init } = bootGrid({ active: 1 });
+  await init([
+    { name: "S1", cells: [["a"]], editable: true },
+    { name: "S2", cells: [["b"]], editable: true },
+  ]);
+  $("tabs").children[0].onclick();
+  assert.deepEqual(
+    dom.posted.filter((m) => m.type === "activeSheet").map((m) => m.sheet),
+    [1, 0],
+  );
+});

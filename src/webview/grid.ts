@@ -160,6 +160,11 @@ function selection() {
   };
 }
 
+/** Tell the extension which sheet is on screen: Save As .csv writes that one. */
+function reportSheet(): void {
+  vscode.postMessage({ type: "activeSheet", sheet: active });
+}
+
 function persist(): void {
   vscode.setState({ active, sel: { ...cursor }, scroll: { top: wrap.scrollTop, left: wrap.scrollLeft } });
 }
@@ -382,6 +387,7 @@ function renderTabs(): void {
       runSearch();
       showSheet();
       persist();
+      reportSheet();
     };
     tabsEl.appendChild(b);
   });
@@ -934,6 +940,7 @@ window.addEventListener("message", (ev) => {
   // CSV, TSV and .mat keep "=" as plain text.
   formulas = !["csv", "tsv", "mat"].includes(fileType) && !!window.SheetFormula;
   active = Math.max(0, Math.min(want, sheets.length - 1));
+  reportSheet();
   const sel = first ? saved.sel || { r: 0, c: 0 } : cursor;
   editing = null;
   if (first && saved.scroll) pendingScroll = saved.scroll;

@@ -347,3 +347,92 @@ test("a backup that does not say where rows moved is restored, and its rewrite s
   assert.match(result.warning, /restored/);
   assert.equal(sheetOf(result.bytes).A1, undefined, "the inserted row is still there");
 });
+
+// ------------------------------------------------------------ Save As .csv/.tsv writes one sheet
+
+test("xlsx Save As .csv of a two-sheet workbook asks first, then writes the sheet on screen", async () => {
+  h.fake.warnings.length = 0;
+  const s = await h.open(book({ second: true }), "a.xlsx");
+  await s.send({ type: "activeSheet", sheet: 1 });
+  const csv = Buffer.from(await s.saveAs("a.csv")).toString("utf8");
+  assert.equal(csv, "Name,99\n");
+  const asked = h.fake.warnings.filter((w) => w.modal);
+  assert.equal(asked.length, 1, "one question before the save");
+  assert.match(asked[0].message, /"Other"/);
+  assert.match(asked[0].message, /"Data"/);
+});
+
+test("xlsx Save As .tsv of a two-sheet workbook writes the first sheet when it is the one on screen", async () => {
+  const s = await h.open(book({ second: true }), "a.xlsx");
+  const tsv = Buffer.from(await s.saveAs("a.tsv")).toString("utf8");
+  assert.equal(tsv.split("\n")[0], "Name\tBold and plain\t  padded  \t\t");
+  assert.doesNotMatch(tsv, /99/);
+});
+
+test("xlsx Save As .csv answered No writes nothing", async () => {
+  const s = await h.open(book({ second: true }), "a.xlsx");
+  h.fake.answers.push(undefined);
+  await assert.rejects(s.saveAs("no.csv"), /cancelled/);
+  assert.equal(fs.readdirSync(h.tmp).some((f) => f.endsWith("-no.csv")), false);
+});
+
+test("xlsx Save As .csv still asks about the other sheets after a row insert was accepted", async () => {
+  h.fake.warnings.length = 0;
+  const s = await h.open(book({ second: true }), "a.xlsx");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  await s.saveAs("a.csv");
+  assert.equal(h.fake.warnings.filter((w) => w.modal).length, 2, "the insert, then the sheets");
+});
+
+test("xlsx Save As .csv of a one-sheet workbook does not ask", async () => {
+  h.fake.warnings.length = 0;
+  const s = await h.open(book(), "a.xlsx");
+  await s.saveAs("a.csv");
+  assert.equal(h.fake.warnings.filter((w) => w.modal).length, 0);
+});
+
+/** A .mat (Level 5) file of 2-D variables: [name, class, rows, cols, column-major doubles]. */
+function matFile(vars) {
+  const el = (type, payload) => {
+    const out = Buffer.alloc(8 + payload.length + ((8 - (payload.length % 8)) % 8));
+    out.writeUInt32LE(type, 0);
+    out.writeUInt32LE(payload.length, 4);
+    payload.copy(out, 8);
+    return out;
+  };
+  const head = Buffer.alloc(128, 32);
+  head.write("MATLAB 5.0 MAT-file, test");
+  head.set([0, 1, 73, 77], 124);
+  const parts = [head];
+  for (const [name, cls, rows, cols, values] of vars) {
+    const flags = Buffer.alloc(8);
+    flags.writeUInt32LE(cls, 0);
+    const dims = Buffer.alloc(8);
+    dims.writeInt32LE(rows, 0);
+    dims.writeInt32LE(cols, 4);
+    const data = Buffer.alloc(values.length * 8);
+    values.forEach((v, i) => data.writeDoubleLE(v, i * 8));
+    parts.push(el(14, Buffer.concat([el(6, flags), el(5, dims), el(1, Buffer.from(name)), el(9, data)])));
+  }
+  return new Uint8Array(Buffer.concat(parts));
+}
+
+test(".mat Save As .csv with two variables asks first, then writes the variable on screen", async () => {
+  h.fake.warnings.length = 0;
+  const s = await h.open(matFile([["A", 6, 1, 2, [1, 2]], ["B", 6, 1, 2, [3, 4]]]), "v.mat");
+  await s.send({ type: "activeSheet", sheet: 1 });
+  const csv = Buffer.from(await s.saveAs("v.csv")).toString("utf8");
+  assert.equal(csv, "3,4\n");
+  const asked = h.fake.warnings.filter((w) => w.modal);
+  assert.equal(asked.length, 1);
+  assert.match(asked[0].message, /variable/);
+  assert.match(asked[0].message, /"A"/);
+});
+
+test(".mat Save As .csv of a read-only variable is refused, not written as its note", async () => {
+  // Class 1 is a cell array, which the grid shows read-only.
+  const s = await h.open(matFile([["A", 6, 1, 2, [1, 2]], ["C", 1, 1, 1, [5]]]), "v.mat");
+  await s.send({ type: "activeSheet", sheet: 1 });
+  await assert.rejects(s.saveAs("ro.csv"), /"C"/);
+  assert.equal(fs.readdirSync(h.tmp).some((f) => f.endsWith("-ro.csv")), false);
+});
