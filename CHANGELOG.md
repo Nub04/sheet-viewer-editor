@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.4
+
+Fixes for saves that changed data without saying so.
+
+- **CSV and TSV files keep their bytes.** Before, a file that was not UTF-8 (Windows-1252, for example) was read with each accented letter as � and saved that way, so the letters were lost. Now the file is read in its own encoding and saved in it, and rows you did not edit are written back exactly as they were, with their quotes and line endings. A UTF-8 file with a few bytes that are not UTF-8 keeps those bytes. If an edit needs a character the file's encoding cannot hold, the save asks before it writes the file as UTF-8, and a Save As copy in UTF-8 no longer changes the original's encoding.
+- A file that mixes UTF-8 characters with Windows-1252 bytes now says so when it opens. Before, saving an edit that needed UTF-8 converted the whole file, so a UTF-8 "é" elsewhere became "Ã©". Now only the edited cells change. A save after which the file would read differently when opened again (another encoding, or two stray bytes joined into one letter) now asks first and names the cells.
+- A last row holding one empty field, a CSV saved as TSV, and a first cell starting with U+FEFF are no longer lost or changed on save. Before, that character was written where it read back as a byte order mark and was dropped.
+- A hot-exit backup of a CSV keeps its encoding and any cell with a broken character, so restoring it no longer loses the edit.
+- **Workbooks keep their cell types when they are rebuilt** (a row inserted in the middle, `.xls`, `.xlsb` and `.ods` saves, Save As to another type). Before, text that looked like a number ("007") became a number, dates could move by a day depending on the time zone, and error values became text. Now each cell you did not edit keeps its type, dates read as the same day everywhere, and saving an `.xls`, `.xlsb` or `.ods` in place asks first and says what the rebuild keeps and drops.
+- Formulas read error values and dates as Excel does, so `ISNA`, `IFERROR` and date arithmetic over them give Excel's results instead of `#VALUE!`. A formula cell keeps its date format, and times show the fractions of a second their format shows.
+- An `.ods` save no longer drops formulas whose result is an error, such as `=1/0` or a lookup that finds nothing. Before, the cell was left out of the file; now the formula is kept with the error as its text, and the save says which cells, and that error tests such as `ISERROR` read text there when the file is opened again.
+- A rebuilt `.xlsx` keeps carriage returns inside cells; an `.ods` keeps the fractions of a second of formats like `[ss].0`; and a date format with conditions, such as `[<1]h:mm;m/d/yyyy`, shows each value the way Excel does instead of as a date and a time.
+- Save As `.xlsx`, `.ods`, `.xls` or `.xlsb` from a CSV asks before a byte that is not text is written as a broken character. Saving CSV text into a workbook names the cells whose text becomes a number or TRUE/FALSE that reads back differently, such as "007" saved as 7.
+- Save As `.csv` from a workbook with several sheets wrote the first sheet and did not say the others were left out. It now writes the sheet on screen, after asking. It names the cells whose text starts with `=`, `+`, `-` or `@`, including formula results, which other spreadsheet programs may run as formulas. True/false cells show and save as TRUE and FALSE, as formula results already did.
+- **`.mat` saves keep what you did not edit.** Before, unedited elements could change on save, the bytes after the last element and a variable's flag bits (such as global) were dropped, and a number typed past the end of a shorter row was lost. Now unedited elements are copied bit for bit, integers are read from their digits, and text a variable's class cannot hold is refused with a message instead of being changed.
+- **Word, Excel and archive files with unusual part names.** A zip entry named like `__proto__` or `constructor`, or two parts with the same name, could be read wrongly or lost when a `.docx` or `.xlsx` was saved. Now such entries are read as themselves, and a save that could lose one is refused with a message or done as a full rebuild that says so.
+
 ## 0.5.2
 
 - Find marks matches that are already on screen as soon as you type. Before, the first match was selected but the highlights only appeared after scrolling. Found while testing on Windows.
