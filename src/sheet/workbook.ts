@@ -566,7 +566,8 @@ const BACKUP_HEADER_BYTES = BACKUP_MAGIC.length + 4;
  * file is still saved in that encoding. Text with an unpaired surrogate,
  * which UTF-8 cannot hold, is kept as UTF-16LE code units instead, and the
  * first line says so after a space: "utf-16le". "stray-bytes" there marks a
- * UTF-8 file with bytes that are not UTF-8 (see DelimitedFormat).
+ * UTF-8 file with bytes that are not UTF-8, and "mixed-utf8" a Windows-1252
+ * file that also holds UTF-8 characters (see DelimitedFormat).
  */
 const CSV_BACKUP_MAGIC = new TextEncoder().encode("\0SVE-CSV-BACKUP\0");
 
