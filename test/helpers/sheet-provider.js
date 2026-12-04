@@ -2,7 +2,7 @@
 // Loads src/sheet/provider.ts against a small stand-in for the vscode module,
 // the same way test/xlsx-provider.test.js does, so save-path tests can drive
 // edits, undo, redo, paste and row/column ops exactly as the webview sends
-// them and then call the real save. Used by csv-save.test.js.
+// them and then call the real save. Used by csv-save.test.js and mat-save.test.js.
 const fs = require("fs");
 const os = require("os");
 const path = require("path");

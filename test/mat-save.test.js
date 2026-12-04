@@ -1,0 +1,298 @@
+"use strict";
+// .mat save tests, driven through the real provider. Files are
+// built here byte by byte (no scipy needed) and the saved bytes are decoded
+// by a small independent reader, so -0, NaN payloads and flag bits are seen
+// exactly rather than through the grid's text.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const zlib = require("zlib");
+const h = require("./helpers/sheet-provider.js");
+
+test.after(h.cleanup);
+
+const mi = { INT8: 1, UINT8: 2, INT16: 3, UINT16: 4, INT32: 5, UINT32: 6, SINGLE: 7, DOUBLE: 9, INT64: 12, UINT64: 13, MATRIX: 14, COMPRESSED: 15, UTF8: 16 };
+const CLASSES = {
+  double: { cls: 6, mi: mi.DOUBLE, size: 8 },
+  single: { cls: 7, mi: mi.SINGLE, size: 4 },
+  int8: { cls: 8, mi: mi.INT8, size: 1 },
+  uint8: { cls: 9, mi: mi.UINT8, size: 1 },
+  int16: { cls: 10, mi: mi.INT16, size: 2 },
+  uint16: { cls: 11, mi: mi.UINT16, size: 2 },
+  int32: { cls: 12, mi: mi.INT32, size: 4 },
+  uint32: { cls: 13, mi: mi.UINT32, size: 4 },
+  int64: { cls: 14, mi: mi.INT64, size: 8 },
+  uint64: { cls: 15, mi: mi.UINT64, size: 8 },
+  logical: { cls: 9, mi: mi.UINT8, size: 1, flags: 0x200 },
+};
+
+function concat(parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.length;
+  }
+  return out;
+}
+
+function element(type, payload, le = true) {
+  const out = new Uint8Array(8 + payload.length + ((8 - (payload.length % 8)) % 8));
+  const v = new DataView(out.buffer);
+  v.setUint32(0, type, le);
+  v.setUint32(4, payload.length, le);
+  out.set(payload, 8);
+  return out;
+}
+
+function header(le = true) {
+  const hd = new Uint8Array(128).fill(32);
+  const t = "MATLAB 5.0 MAT-file, holes test";
+  for (let i = 0; i < t.length; i++) hd[i] = t.charCodeAt(i);
+  hd[124] = le ? 0 : 1;
+  hd[125] = le ? 1 : 0;
+  hd[126] = le ? 73 : 77; // "IM" little, "MI" big
+  hd[127] = le ? 77 : 73;
+  return hd;
+}
+
+/** Write one value of a class into `view` at byte `p`. */
+function put(view, p, fmt, x, le) {
+  switch (fmt.mi) {
+    case mi.DOUBLE: return view.setFloat64(p, x, le);
+    case mi.SINGLE: return view.setFloat32(p, x, le);
+    case mi.INT8: return view.setInt8(p, x);
+    case mi.UINT8: return view.setUint8(p, x);
+    case mi.INT16: return view.setInt16(p, x, le);
+    case mi.UINT16: return view.setUint16(p, x, le);
+    case mi.INT32: return view.setInt32(p, x, le);
+    case mi.UINT32: return view.setUint32(p, x, le);
+    case mi.INT64: return view.setBigInt64(p, BigInt(x), le);
+    case mi.UINT64: return view.setBigUint64(p, BigInt(x), le);
+  }
+}
+
+/**
+ * A miMATRIX element. `grid` is row-major; values are written column-major.
+ * opts: { le, flagsExtra, dataFmt (store as another miTYPE), compressed }
+ */
+function matrix(name, className, grid, opts = {}) {
+  const le = opts.le ?? true;
+  const fmt = CLASSES[className];
+  const dataFmt = opts.dataFmt ?? fmt;
+  const rows = grid.length;
+  const cols = rows ? grid[0].length : 0;
+  const flags = new Uint8Array(8);
+  new DataView(flags.buffer).setUint32(0, (fmt.flags ?? 0) | (opts.flagsExtra ?? 0) | fmt.cls, le);
+  const dims = new Uint8Array(8);
+  new DataView(dims.buffer).setInt32(0, rows, le);
+  new DataView(dims.buffer).setInt32(4, cols, le);
+  const data = new Uint8Array(rows * cols * dataFmt.size);
+  const dv = new DataView(data.buffer);
+  let i = 0;
+  for (let c = 0; c < cols; c++) for (let r = 0; r < rows; r++) put(dv, (i++) * dataFmt.size, dataFmt, grid[r][c], le);
+  const el = element(mi.MATRIX, concat([element(mi.UINT32, flags, le), element(mi.INT32, dims, le), element(mi.INT8, Buffer.from(name), le), element(dataFmt.mi, data, le)]), le);
+  return opts.compressed ? compressed(el, le) : el;
+}
+
+/** A char matrix stored as miUINT16, rows given as equal-length strings. */
+function charMatrix(name, lines, opts = {}) {
+  const le = opts.le ?? true;
+  const rows = lines.length;
+  const cols = rows ? lines[0].length : 0;
+  const flags = new Uint8Array(8);
+  new DataView(flags.buffer).setUint32(0, (opts.flagsExtra ?? 0) | 4, le);
+  const dims = new Uint8Array(8);
+  new DataView(dims.buffer).setInt32(0, rows, le);
+  new DataView(dims.buffer).setInt32(4, cols, le);
+  const data = new Uint8Array(rows * cols * 2);
+  const dv = new DataView(data.buffer);
+  let i = 0;
+  for (let c = 0; c < cols; c++) for (let r = 0; r < rows; r++) dv.setUint16((i++) * 2, lines[r].charCodeAt(c), le);
+  return element(mi.MATRIX, concat([element(mi.UINT32, flags, le), element(mi.INT32, dims, le), element(mi.INT8, Buffer.from(name), le), element(mi.UINT16, data, le)]), le);
+}
+
+function compressed(el, le = true) {
+  const z = zlib.deflateSync(el);
+  const out = new Uint8Array(8 + z.length); // compressed elements are not padded
+  const v = new DataView(out.buffer);
+  v.setUint32(0, mi.COMPRESSED, le);
+  v.setUint32(4, z.length, le);
+  out.set(z, 8);
+  return out;
+}
+
+// ------------------------------------------------------------ independent reader
+
+function readTag(v, o, le) {
+  const first = v.getUint32(o, le);
+  const small = first >>> 16;
+  if (small) return { type: first & 0xffff, n: small, data: o + 4, next: o + 8 };
+  const n = v.getUint32(o + 4, le);
+  return { type: first, n, data: o + 8, next: o + 8 + n + ((8 - (n % 8)) % 8) };
+}
+
+const SIZE = { 1: 1, 2: 1, 3: 2, 4: 2, 5: 4, 6: 4, 7: 4, 9: 8, 12: 8, 13: 8, 16: 1 };
+function get(v, p, type, le) {
+  switch (type) {
+    case 1: return v.getInt8(p);
+    case 2: case 16: return v.getUint8(p);
+    case 3: return v.getInt16(p, le);
+    case 4: return v.getUint16(p, le);
+    case 5: return v.getInt32(p, le);
+    case 6: return v.getUint32(p, le);
+    case 7: return v.getFloat32(p, le);
+    case 9: return v.getFloat64(p, le);
+    case 12: return v.getBigInt64(p, le);
+    case 13: return v.getBigUint64(p, le);
+  }
+}
+
+/** Every top-level variable: { name, flags, dims, values (column-major, exact), rawBits (for doubles) }. */
+function readMat(bytes) {
+  const le = bytes[126] === 73;
+  const out = [];
+  let o = 128;
+  while (o + 8 <= bytes.length) {
+    const v0 = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const t = readTag(v0, o, le);
+    let body, bv, start;
+    if (t.type === mi.COMPRESSED) {
+      body = zlib.inflateSync(bytes.subarray(t.data, t.data + t.n));
+      bv = new DataView(body.buffer, body.byteOffset, body.byteLength);
+      start = readTag(bv, 0, le).data;
+      o = t.data + t.n;
+    } else {
+      bv = v0;
+      start = t.data;
+      o = t.next;
+    }
+    const f = readTag(bv, start, le);
+    const flags = bv.getUint32(f.data, le);
+    const d = readTag(bv, f.next, le);
+    const dims = [bv.getInt32(d.data, le), bv.getInt32(d.data + 4, le)];
+    const nm = readTag(bv, d.next, le);
+    let name = "";
+    for (let i = 0; i < nm.n; i++) name += String.fromCharCode(bv.getUint8(nm.data + i));
+    const dt = readTag(bv, nm.next, le);
+    const count = dt.n / SIZE[dt.type];
+    const values = [];
+    const bits = [];
+    for (let i = 0; i < count; i++) {
+      values.push(get(bv, dt.data + i * SIZE[dt.type], dt.type, le));
+      if (dt.type === mi.DOUBLE) bits.push(bv.getBigUint64(dt.data + i * 8, le));
+    }
+    out.push({ name, flags, dims, values, bits });
+  }
+  return out;
+}
+
+const file = (...vars) => concat([header(), ...vars]);
+const same = (a, b) => Buffer.from(a).equals(Buffer.from(b));
+
+// ------------------------------------------------------------ per-class round trips
+
+const SAMPLES = {
+  double: [[1.5, -0, NaN], [Infinity, -Infinity, 5e-324], [0.1, 1e308, 2 ** 53 + 2]],
+  single: [[0.1, -0, NaN], [Infinity, 3.4e38, 1.17549435e-38], [1, 2, 3]],
+  int8: [[-128, 127, 0], [1, -1, 5], [9, 8, 7]],
+  uint8: [[0, 255, 1], [2, 3, 4], [5, 6, 7]],
+  int16: [[-32768, 32767, 0], [1, -1, 5], [9, 8, 7]],
+  uint16: [[0, 65535, 1], [2, 3, 4], [5, 6, 7]],
+  int32: [[-2147483648, 2147483647, 0], [1, -1, 5], [9, 8, 7]],
+  uint32: [[0, 4294967295, 1], [2, 3, 4], [5, 6, 7]],
+  int64: [["-9223372036854775808", "9223372036854775807", "9007199254740993"], ["1", "-1", "5"], ["9", "8", "7"]],
+  uint64: [["0", "18446744073709551615", "9007199254740993"], ["2", "3", "4"], ["5", "6", "7"]],
+  logical: [[0, 1, 0], [1, 1, 0], [0, 0, 1]],
+};
+
+/** A value that differs from `old`, valid in every class. */
+const other = (old) => (old === "1" ? "0" : "1");
+
+for (const [cls, grid] of Object.entries(SAMPLES)) {
+  const bytes = file(matrix("other", "double", [[42]]), matrix("v", cls, grid));
+
+  test(`.mat ${cls}: open, retype a cell to its old text, save: byte-identical`, async () => {
+    const s = await h.open(bytes, "a.mat");
+    const old = s.doc.model.sheets[1].cells[2][2];
+    await s.edit(1, 2, 2, other(old));
+    await s.edit(1, 2, 2, old);
+    assert.ok(same(await s.save(), bytes));
+  });
+
+  test(`.mat ${cls}: edit, undo, redo, undo, save: byte-identical`, async () => {
+    const s = await h.open(bytes, "a.mat");
+    await s.edit(1, 2, 2, other(s.doc.model.sheets[1].cells[2][2]));
+    s.undo();
+    s.redo();
+    s.undo();
+    assert.ok(same(await s.save(), bytes));
+  });
+
+}
+
+// ------------------------------------------------------------ the aliasing question
+
+test(".mat: edit, save, retype the old value, save again writes the old value", async () => {
+  const bytes = file(matrix("A", "double", [[1, 2], [3, 4]]));
+  const s = await h.open(bytes, "a.mat");
+  await s.edit(0, 0, 0, "9");
+  const first = await s.save();
+  assert.equal(readMat(first)[0].values[0], 9);
+  await s.edit(0, 0, 0, "1");
+  const second = await s.save();
+  assert.equal(readMat(second)[0].values[0], 1, "the second save must not keep the 9");
+  await s.edit(0, 1, 1, "7");
+  const third = await s.save();
+  assert.deepEqual(readMat(third)[0].values, [1, 3, 2, 7]);
+});
+
+test(".mat: edit, save, undo, save writes the original value", async () => {
+  const bytes = file(matrix("A", "double", [[1, 2], [3, 4]]));
+  const s = await h.open(bytes, "a.mat");
+  await s.edit(0, 0, 0, "9");
+  await s.save();
+  s.undo();
+  assert.ok(same(await s.save(), bytes));
+});
+
+test(".mat: row insert, delete, column insert, delete and paste each round-trip", async () => {
+  const bytes = file(matrix("A", "int16", [[1, 2, 3], [4, 5, 6]]));
+  let s = await h.open(bytes, "a.mat");
+  await s.send({ type: "structural", sheet: 0, op: "delRow", index: 0 });
+  let v = readMat(await s.save())[0];
+  assert.deepEqual(v.dims, [1, 3]);
+  assert.deepEqual(v.values, [4, 5, 6]);
+
+  s = await h.open(bytes, "a.mat");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 1 });
+  await s.send({ type: "structural", sheet: 0, op: "delCol", index: 0 });
+  v = readMat(await s.save())[0];
+  assert.deepEqual(v.dims, [3, 2]);
+  assert.deepEqual(v.values, [2, 0, 5, 3, 0, 6]);
+  s.undo();
+  s.undo();
+  assert.ok(same(await s.save(), bytes));
+
+  s = await h.open(bytes, "a.mat");
+  await s.send({ type: "paste", sheet: 0, row: 1, col: 1, values: [["70", "80", "90"], ["x", "y"]] });
+  v = readMat(await s.save())[0];
+  assert.deepEqual(v.dims, [2, 3], "paste is clipped to the variable");
+  assert.deepEqual(v.values, [1, 4, 2, 70, 3, 80]);
+});
+
+test(".mat: a double stored compactly as miUINT8 (as MATLAB does) is edited as a double", async () => {
+  const bytes = file(matrix("A", "double", [[1, 200], [3, 4]], { dataFmt: CLASSES.uint8 }));
+  const s = await h.open(bytes, "a.mat");
+  await s.edit(0, 0, 0, "0.5");
+  const v = readMat(await s.save())[0];
+  assert.deepEqual(v.values, [0.5, 3, 200, 4]);
+});
+
+test(".mat: a long variable name survives a re-encode", async () => {
+  const name = "a_rather_long_variable_name_xyz";
+  const bytes = file(matrix(name, "double", [[1]]));
+  const s = await h.open(bytes, "a.mat");
+  await s.edit(0, 0, 0, "2");
+  assert.equal(readMat(await s.save())[0].name, name);
+});
+
