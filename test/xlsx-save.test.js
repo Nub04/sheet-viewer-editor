@@ -854,3 +854,16 @@ test("Save As a workbook from a .csv names the cells whose text is stored as a n
     assert.doesNotMatch(notes[0].message, /E1|F1|G1|H1/, type);
   }
 });
+
+test("a true/false cell shows and saves to .csv as TRUE/FALSE, as a formula's true/false does", async () => {
+  const ws = XLSX.utils.aoa_to_sheet([[true, false, { t: "b", v: false, f: "1>2" }]]);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "S");
+  const s = await h.open(new Uint8Array(XLSX.write(wb, { type: "array", bookType: "xlsx" })), "a.xlsx");
+  assert.deepEqual(s.doc.model.sheets[0].cells[0].slice(0, 2), ["TRUE", "FALSE"]);
+  assert.equal(Buffer.from(await s.saveAs("a.csv")).toString(), "TRUE,FALSE,FALSE\n");
+  // Saved again as a workbook, they are still true/false.
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  const back = sheetOf(await s.save());
+  assert.deepEqual([back.A2.t, back.A2.v, back.B2.t, back.B2.v], ["b", true, "b", false]);
+});

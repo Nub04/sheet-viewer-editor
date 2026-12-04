@@ -315,7 +315,7 @@ function cellText(cell: XLSX.CellObject, dates: DateTexts): string {
       return kind ? dates.text(v as number, cell.z as string, kind) : String(v);
     }
     case "b":
-      return String(v);
+      return v ? "TRUE" : "FALSE";
     case "d":
       // Not made with cellDates off; the UTC day is the stored one.
       return v instanceof Date ? (isNaN(v.getTime()) ? "" : v.toISOString().slice(0, 10)) : String(v ?? "");

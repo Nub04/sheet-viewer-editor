@@ -34,8 +34,8 @@ const modelOf = (bytes, fileType = "xlsx") => wb.parseModel(bytes, fileType);
 function expectedText(text) {
   if (text === "" || text.startsWith("=")) return text;
   const t = text.trim();
-  if (t === "TRUE" || t === "true") return "true";
-  if (t === "FALSE" || t === "false") return "false";
+  if (t === "TRUE" || t === "true") return "TRUE";
+  if (t === "FALSE" || t === "false") return "FALSE";
   if (/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(t) && Number.isFinite(Number(t))) return String(Number(t));
   return text;
 }
