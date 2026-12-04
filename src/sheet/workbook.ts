@@ -1500,10 +1500,15 @@ function truncatedNote(refs: string[]): string | undefined {
 /** Warning text for cells whose unpaired surrogates the format cannot store. */
 function brokenNote(refs: string[], fileType: FileType): string | undefined {
   if (refs.length === 0) return undefined;
-  return (
-    `Cell(s) ${cellList(refs)} hold bytes that are not valid UTF-8, or a broken character, shown as \ufffd. ` +
-    `A .${fileType} file cannot store them, so saving writes each as U+FFFD (\ufffd) and the original bytes are lost.`
-  );
+  const what = `Cell(s) ${cellList(refs)} hold bytes that are not valid UTF-8, or a broken character, shown as \ufffd. `;
+  if (fileType === "xls" || fileType === "xlsb") {
+    return (
+      what +
+      `A .${fileType} file cannot store a byte that is not text: saving writes each as a broken character (an unpaired UTF-16 surrogate), not the byte, ` +
+      "so the original bytes are lost and other programs may show or treat that character differently."
+    );
+  }
+  return what + `A .${fileType} file cannot store them, so saving writes each as U+FFFD (\ufffd) and the original bytes are lost.`;
 }
 
 /** Text cut to the length Excel holds in a cell, without splitting a surrogate pair. */
@@ -1661,8 +1666,6 @@ function rewriteWorkbook(
   const used = new Set<string>();
   const engine = engineOf(model);
   const packaged = model.fileType === "xlsx" || model.fileType === "xlsm";
-  // XML text cannot hold an unpaired surrogate, and SheetJS writes U+FFFD for it; .xls and .xlsb keep it.
-  const xmlText = packaged || model.fileType === "ods";
   model.sheets.forEach((sheet, si) => {
     // Sheet names are limited to 31 characters and must be unique.
     let name = sheet.name.slice(0, 31) || "Sheet";
@@ -1671,7 +1674,8 @@ function rewriteWorkbook(
     const cellValue = (raw: string, r: number, c: number) => {
       // An empty cell is left out, not written as an empty string that formulas would read as text.
       if (raw === "") return null;
-      if (xmlText && !representable(raw, "utf-8")) broken.push(`${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`);
+      // XML text cannot hold an unpaired surrogate, and SheetJS writes U+FFFD for it; .xls and .xlsb store it as it is.
+      if (!representable(raw, "utf-8")) broken.push(`${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`);
       const v = typedValue(clampText(raw, () => `${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`, truncated));
       return packaged && typeof v === "string" ? escapeEncodedUnderscores(v) : v;
     };

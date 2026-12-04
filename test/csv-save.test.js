@@ -601,3 +601,18 @@ test("a first field that starts with U+FEFF is quoted when its row is written af
   assert.equal(wt.delimited.format.bom, false);
   assert.deepEqual(wt.sheets[0].cells, w.doc.model.sheets[0].cells);
 });
+
+for (const target of ["out.xls", "out.xlsb"]) {
+  test(`Save As ${target} from a UTF-8 file with a stray byte asks before writing it as a broken character`, async () => {
+    const s = await h.open(strayFile(), "f.csv");
+    const out = require("path").join(h.tmp, `${Math.random().toString(36).slice(2)}-${target}`);
+    h.fake.warnings.length = 0;
+    h.fake.answers.push(undefined);
+    await assert.rejects(s.provider.saveCustomDocumentAs(s.doc, s.doc.uri.constructor.file(out)), /cancel/i);
+    assert.equal(require("fs").existsSync(out), false, "nothing written on No");
+    const asked = h.fake.warnings.filter((w) => w.modal);
+    assert.equal(asked.length, 1);
+    assert.match(asked[0].message, /B3/);
+    assert.match(asked[0].message, /not the byte/);
+  });
+}
