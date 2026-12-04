@@ -510,3 +510,52 @@ test("Save As .ods does not say defined names are kept, since only .xlsx and .xl
   assert.match(asked.message, /defined names/);
   assert.doesNotMatch(asked.message, /keeps[^.]*defined names/);
 });
+
+// ------------------------------------------------------------ files that are always rebuilt
+
+/** An .ods, .xls or .xlsb of one sheet with a formula. */
+function otherBook(type) {
+  const ws = XLSX.utils.aoa_to_sheet([[1, 2, { t: "n", v: 3, f: "A1+B1" }]]);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "S");
+  return new Uint8Array(XLSX.write(wb, { type: "array", bookType: type }));
+}
+
+test("saving an .ods, .xls or .xlsb in place asks first, once, and says what the rebuild drops", async () => {
+  for (const type of ["ods", "xls", "xlsb"]) {
+    h.fake.warnings.length = 0;
+    const s = await h.open(otherBook(type), `a.${type}`);
+    await s.edit(0, 0, 0, "5");
+    await s.save();
+    await s.edit(0, 0, 0, "6");
+    await s.save();
+    const asked = h.fake.warnings.filter((w) => w.modal);
+    assert.equal(asked.length, 1, type);
+    assert.match(asked[0].message, new RegExp(`\\.${type}`), type);
+    assert.match(asked[0].message, /keeps only/, type);
+    if (type !== "ods") assert.match(asked[0].message, /Formulas are saved as their last values/, type);
+  }
+});
+
+test("saving an .ods in place answered No leaves the file as it was", async () => {
+  const bytes = otherBook("ods");
+  const s = await h.open(bytes, "a.ods");
+  await s.edit(0, 0, 0, "5");
+  h.fake.answers.push(undefined);
+  await assert.rejects(s.save(), /cancelled/);
+  assert.ok(Buffer.from(fs.readFileSync(s.file)).equals(Buffer.from(bytes)));
+});
+
+test("Save As .xlsx from an .xls asks first; from a .csv it does not", async () => {
+  h.fake.warnings.length = 0;
+  const s = await h.open(otherBook("xls"), "a.xls");
+  await s.saveAs("b.xlsx");
+  assert.equal(h.fake.warnings.filter((w) => w.modal).length, 1);
+  h.fake.warnings.length = 0;
+  const c = await h.open(new TextEncoder().encode("a,b\n1,2\n"), "a.csv");
+  await c.saveAs("c.xlsx");
+  await c.saveAs("c.ods");
+  const m = await h.open(matFile([["A", 6, 1, 2, [1, 2]]]), "v.mat");
+  await m.saveAs("v.xls");
+  assert.equal(h.fake.warnings.filter((w) => w.modal).length, 0);
+});

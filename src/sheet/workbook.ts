@@ -128,8 +128,10 @@ export interface Model {
   /** `source`: the text the file was read from, so a save writes unedited rows exactly as they were. */
   delimited?: { delimiter: string; format: DelimitedFormat; source?: DelimitedSource };
   xlsx?: XlsxSource;
-  /** Set by retarget() when an opened .xlsx/.xlsm is saved as another workbook type. */
+  /** Set by retarget() when an opened workbook is saved as another workbook type. */
   convertedFrom?: FileType;
+  /** Set by retarget() on a workbook made from a CSV, TSV or .mat file, which has no formatting a rebuild could drop. */
+  bare?: boolean;
   /** The workbook's defined names, carried into a rewrite and adjusted by row and column moves. */
   names?: DefinedName[];
   /** Dates count from 1904, not 1900; a rewrite says so too, so its date serials mean the same days. */
@@ -1290,10 +1292,12 @@ export function serializeModel(model: Model): SerializeResult {
     }
   }
   const bytes = rewriteWorkbook(model, invalid, truncated, broken, textErrors);
+  // A workbook always loses its formatting here; a file made from a CSV or .mat has none to lose.
   const warning = model.convertedFrom
-    ? `Saving the .${model.convertedFrom} workbook as .${model.fileType} rebuilds it from its cell values. ${rewriteNote(model.fileType)}` +
-      lost
-    : undefined;
+    ? `Saving the .${model.convertedFrom} workbook as .${model.fileType} rebuilds it from its cell values. ${rewriteNote(model.fileType)}` + lost
+    : !model.bare && (model.fileType === "xls" || model.fileType === "xlsb" || model.fileType === "ods")
+      ? `Saving rebuilds this .${model.fileType} file from its cell values. ${rewriteNote(model.fileType)}` + lost
+      : undefined;
   return { bytes, warning, ...notes() };
 }
 
@@ -1567,8 +1571,10 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
     };
   }
   // Another format never patches the original package; the save warns that the rewrite drops formatting.
-  const convertedFrom = model.xlsx ? model.xlsx.fileType : model.convertedFrom;
+  const fromWorkbook = model.fileType === "xls" || model.fileType === "xlsb" || model.fileType === "ods";
+  const convertedFrom = model.xlsx ? model.xlsx.fileType : model.convertedFrom ?? (fromWorkbook ? model.fileType : undefined);
   // CSV <-> TSV keeps the encoding and line endings, in a copy: a save may change the copy's encoding.
   const delimited = model.delimited && { ...model.delimited, format: { ...model.delimited.format } };
-  return { ...model, fileType: target as FileType, mat: undefined, xlsx: undefined, convertedFrom, delimited };
+  const bare = model.bare || model.fileType === "csv" || model.fileType === "tsv" || model.fileType === "mat";
+  return { ...model, fileType: target as FileType, mat: undefined, xlsx: undefined, convertedFrom, delimited, bare };
 }

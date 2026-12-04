@@ -166,7 +166,8 @@ code --install-extension sheet-viewer-editor-0.5.2.vsix
   names, and macros stay in the file. `.xls`, `.xlsb`, and `.ods` files, Save As
   to another type, and a few edits the patcher cannot do safely (for example a row
   inserted in the middle of a sheet) rebuild the workbook from its values, which
-  drops formatting; the extension asks before such a save and says what is lost.
+  drops formatting, and in `.xls` and `.xlsb` saves formulas as their values; the
+  extension asks once per file before such a save and says what is lost.
   A rebuild keeps each cell you did not edit as it was: text such as `007` stays
   text, and dates stay dates with their date format. A cell you type
   numeric-looking text into is stored as a number. Dates show as `2023-03-15`,
