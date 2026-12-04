@@ -693,3 +693,20 @@ test("formulas over dates in a 1904-based workbook count days from 1904", async 
   const ws = sheetOf(await s.save());
   assert.deepEqual([ws.A7.v, ws.E7.v, ws.F7.v, ws.G7.v], [43539, 20230315, "2023-03-15", 1]);
 });
+
+test("a rebuild keeps the date format of a formula cell over a date", async () => {
+  // A1 is a date; B1 =A1+1 and C1 =A1*1 are shown as dates (m/d/yyyy), D1 =A1+1 as a number.
+  const sheet = `${DECL}<worksheet xmlns="${MAIN}"><sheetData><row r="1"><c r="A1" s="3"><v>45000</v></c><c r="B1" s="3"><f>A1+1</f><v>45001</v></c><c r="C1" s="3"><f>A1*1</f><v>45000</v></c><c r="D1"><f>A1+1</f><v>45001</v></c></row></sheetData></worksheet>`;
+  const s = await h.open(book({ sheet }), "a.xlsx");
+  // C1 retyped as a plain number: it is written from its text, as any edited value.
+  await s.edit(0, 0, 2, "7");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  const check = (ws, label) => {
+    assert.deepEqual([ws.B2.t, ws.B2.v], ["n", 45001], label);
+    assert.ok(XLSX.SSF.is_date(ws.B2.z), `${label}: B2 keeps a date format, not ${ws.B2.z}`);
+    assert.ok(!XLSX.SSF.is_date(ws.C2.z ?? "General"), `${label}: C2 was retyped as a number`);
+    assert.ok(!XLSX.SSF.is_date(ws.D2.z ?? "General"), `${label}: D2 had no date format`);
+  };
+  check(sheetOf(await s.save()), "xlsx rewrite");
+  for (const type of ["xls", "xlsb", "ods"]) check(sheetOf(await s.saveAs(`b.${type}`)), type);
+});

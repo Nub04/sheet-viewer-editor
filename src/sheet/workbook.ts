@@ -97,6 +97,9 @@ export interface KeptCells {
   /** Index into `formats` of a date's number format; 0 ("") for an error. */
   format: Uint16Array | Uint32Array;
   formats: string[];
+  /** Formula cells shown as dates: position and index into `formats`. The format stays while the cell holds a formula. */
+  formulaAt: Uint32Array | Float64Array;
+  formulaFormat: Uint16Array | Uint32Array;
 }
 
 /** A defined name as SheetJS reads and writes it. */
@@ -410,7 +413,14 @@ function gridOf(ws: XLSX.WorkSheet, data: (XLSX.CellObject | undefined)[][], dat
   const valueText: string[] = [];
   const value: number[] = [];
   const format: number[] = [];
+  const formulaAt: number[] = [];
+  const formulaFormat: number[] = [];
   const formats = new Map<string, number>([["", 0]]);
+  const formatIndex = (z: string) => {
+    let index = formats.get(z);
+    if (index === undefined) formats.set(z, (index = formats.size));
+    return index;
+  };
   for (let r = 0; r <= end.r; r++) {
     // Sized up front: a pushed row keeps spare capacity for its whole life.
     const out: string[] = new Array(width);
@@ -423,8 +433,14 @@ function gridOf(ws: XLSX.WorkSheet, data: (XLSX.CellObject | undefined)[][], dat
       }
       const t = cellText(cell, dates);
       out[c] = t;
-      // A formula is written from its text.
-      if (cell.f) continue;
+      // A formula is written from its text; only its date format is kept.
+      if (cell.f) {
+        if (dateKind(cell.z as string | undefined)) {
+          formulaAt.push(r * width + c);
+          formulaFormat.push(formatIndex(cell.z as string));
+        }
+        continue;
+      }
       if (cell.t === "s") {
         if (retyped(t)) {
           textAt.push(r * width + c);
@@ -434,15 +450,12 @@ function gridOf(ws: XLSX.WorkSheet, data: (XLSX.CellObject | undefined)[][], dat
         valueAt.push(r * width + c);
         valueText.push(t);
         value.push(cell.v as number);
-        const z = cell.t === "e" ? "" : (cell.z as string);
-        let index = formats.get(z);
-        if (index === undefined) formats.set(z, (index = formats.size));
-        format.push(index);
+        format.push(formatIndex(cell.t === "e" ? "" : (cell.z as string)));
       }
     }
     cells[r] = out;
   }
-  if (textAt.length + valueAt.length === 0) return { cells };
+  if (textAt.length + valueAt.length + formulaAt.length === 0) return { cells };
   // Positions fit 32 bits unless the sheet is over 4 billion cells (Excel's limit is 2^34).
   const At = (end.r + 1) * width <= 0xffffffff ? Uint32Array : Float64Array;
   return {
@@ -456,6 +469,8 @@ function gridOf(ws: XLSX.WorkSheet, data: (XLSX.CellObject | undefined)[][], dat
       value: Float64Array.from(value),
       format: formats.size <= 0xffff ? Uint16Array.from(format) : Uint32Array.from(format),
       formats: [...formats.keys()],
+      formulaAt: At.from(formulaAt),
+      formulaFormat: formats.size <= 0xffff ? Uint16Array.from(formulaFormat) : Uint32Array.from(formulaFormat),
     },
   };
 }
@@ -499,6 +514,20 @@ function eachKept(
     for (let i = 0; i < kept.valueAt.length; i++) {
       visit(kept.valueAt[i], kept.valueText[i], (r, c) => onValue(r, c, kept.value[i], kept.formats[kept.format[i]], kept.valueText[i]));
     }
+  }
+}
+
+/** Visit the formula cells of `sheet` that were shown as dates (see KeptCells) and still hold a formula, where they are now. */
+function eachKeptFormula(sheet: Sheet, then: (r: number, c: number, format: string) => void): void {
+  const kept = sheet.kept;
+  if (!kept || kept.formulaAt.length === 0) return;
+  const moves = sheet.moves ?? [];
+  for (let i = 0; i < kept.formulaAt.length; i++) {
+    const at = kept.formulaAt[i];
+    const r0 = Math.floor(at / kept.width);
+    const r = moves.length ? follow(r0, moves, "row") : r0;
+    const c = moves.length ? follow(at - r0 * kept.width, moves, "col") : at - r0 * kept.width;
+    if (r >= 0 && c >= 0 && Formula.isFormula(sheet.cells[r]?.[c])) then(r, c, kept.formats[kept.formulaFormat[i]]);
   }
 }
 
@@ -1551,6 +1580,11 @@ function rewriteWorkbook(model: Model, invalid: string[], truncated: string[], b
     );
     const ws = XLSX.utils.aoa_to_sheet(rows);
     applyFormulas(ws, sheet, si, engine, model.fileType, invalid, textNotFormulas(sheet));
+    // A formula's number result keeps the date format its cell had.
+    eachKeptFormula(sheet, (r, c, format) => {
+      const cell = ws[XLSX.utils.encode_cell({ r, c })];
+      if (cell?.t === "n") cell.z = model.fileType === "ods" ? odsDateFormat(format) : format;
+    });
     XLSX.utils.book_append_sheet(wb, ws, name);
   });
   const props: NonNullable<XLSX.WorkBook["Workbook"]> = {};
