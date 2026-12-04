@@ -487,6 +487,31 @@ test(".mat: integer and logical classes refuse a decimal that is whole only once
   }
 });
 
+test(".mat: the writer stores each integer class's ends, -0 and leading zeros exactly, and refuses one past either end, also when every element is re-encoded", () => {
+  const ends = {
+    int8: [-128n, 127n], uint8: [0n, 255n], int16: [-32768n, 32767n], uint16: [0n, 65535n], int32: [-2147483648n, 2147483647n],
+    uint32: [0n, 4294967295n], int64: [-9223372036854775808n, 9223372036854775807n], uint64: [0n, 18446744073709551615n], logical: [0n, 1n],
+  };
+  for (const [cls, [min, max]] of Object.entries(ends)) {
+    // Stored as miINT8, a type other than the class's own (except int8), so each element is written from its text.
+    for (const dataFmt of [CLASSES.int8, CLASSES[cls]]) {
+      const bytes = file(matrix("A", cls, [[0, 1, 0, 1, 0]], { dataFmt }));
+      const big = cls.endsWith("64");
+      const want = (x) => (big ? x : Number(x));
+      const model = h.workbook.parseModel(bytes, "mat");
+      const lead = cls === "logical" ? "001" : "007";
+      model.sheets[0].cells[0] = [String(min), String(max), "-0", lead, ""];
+      const v = readMat(h.workbook.serializeModel(model).bytes)[0];
+      assert.deepEqual(v.values, [want(min), want(max), want(0n), want(BigInt(Number(lead))), want(0n)], `${cls} stored as miTYPE ${dataFmt.mi}`);
+      for (const past of [min - 1n, max + 1n]) {
+        const m = h.workbook.parseModel(bytes, "mat");
+        m.sheets[0].cells[0][2] = String(past);
+        assert.throws(() => h.workbook.serializeModel(m), new RegExp(cls), `${cls} took ${past}`);
+      }
+    }
+  }
+});
+
 test(".mat: a paste with a cell its class cannot hold is refused whole, with a message", async () => {
   const bytes = file(matrix("A", "int16", [[1, 2, 3], [4, 5, 6]]));
   const s = await h.open(bytes, "a.mat");

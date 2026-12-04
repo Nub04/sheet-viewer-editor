@@ -566,6 +566,36 @@ function toInteger(text: string, className: string): bigint {
   return v;
 }
 
+/** INT_RANGE as numbers, for the classes of up to 32 bits. */
+const SMALL_RANGE: Record<string, [number, number]> = {};
+for (const [cls, [min, max]] of Object.entries(INT_RANGE)) if (!cls.endsWith("64")) SMALL_RANGE[cls] = [Number(min), Number(max)];
+
+/**
+ * Grid text as a value of an integer class of up to 32 bits. Most text is plain digits, as the grid
+ * shows these values, so it is read here digit by digit; anything else goes through toInteger.
+ */
+function toSmallInteger(text: string, className: string): number {
+  const n = text.length;
+  if (n === 0) return 0;
+  if (n <= 11) {
+    let i = text.charCodeAt(0) === 45 ? 1 : 0; // "-"
+    let v = 0;
+    if (i < n) {
+      for (; i < n; i++) {
+        const d = text.charCodeAt(i) - 48;
+        if (d < 0 || d > 9) break;
+        v = v * 10 + d;
+      }
+      if (i === n) {
+        if (text.charCodeAt(0) === 45) v = -v;
+        const [min, max] = SMALL_RANGE[className];
+        if (v >= min && v <= max) return v;
+      }
+    }
+  }
+  return Number(toInteger(text, className));
+}
+
 /** The variable's miMATRIX element as read, inflated when it was compressed. */
 function elementBytes(le: boolean, v: MatVariable): Uint8Array {
   const view = new DataView(v.raw.buffer, v.raw.byteOffset, v.raw.byteLength);
@@ -592,17 +622,17 @@ function encodeValue(view: DataView, i: number, mi: number, size: number, text: 
     case miSINGLE:
       return view.setFloat32(p, toFloat(text, className), le);
     case miINT8:
-      return view.setInt8(p, Number(toInteger(text, className)));
+      return view.setInt8(p, toSmallInteger(text, className));
     case miUINT8:
-      return view.setUint8(p, Number(toInteger(text, className)));
+      return view.setUint8(p, toSmallInteger(text, className));
     case miINT16:
-      return view.setInt16(p, Number(toInteger(text, className)), le);
+      return view.setInt16(p, toSmallInteger(text, className), le);
     case miUINT16:
-      return view.setUint16(p, Number(toInteger(text, className)), le);
+      return view.setUint16(p, toSmallInteger(text, className), le);
     case miINT32:
-      return view.setInt32(p, Number(toInteger(text, className)), le);
+      return view.setInt32(p, toSmallInteger(text, className), le);
     case miUINT32:
-      return view.setUint32(p, Number(toInteger(text, className)), le);
+      return view.setUint32(p, toSmallInteger(text, className), le);
     case miINT64:
       return view.setBigInt64(p, toInteger(text, className), le);
     case miUINT64:
