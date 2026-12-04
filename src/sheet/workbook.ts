@@ -1647,10 +1647,13 @@ function formulaResult(v: unknown): FormulaResult {
 
 /**
  * Excel decodes "_xHHHH_" in string values, including the ones SheetJS writes,
- * so a literal "_x0041_" is written as "_x005F_x0041_" to show as typed.
+ * so a literal "_x0041_" is written as "_x005F_x0041_" to show as typed. A
+ * carriage return is written as "_x000D_": as itself, an XML reader turns it
+ * (and CR LF) into a line feed.
  */
 function escapeEncodedUnderscores(text: string): string {
-  return text.replace(/_(?=x[0-9A-Fa-f]{4}_)/g, "_x005F_");
+  const escaped = text.replace(/_(?=x[0-9A-Fa-f]{4}_)/g, "_x005F_");
+  return escaped.includes("\r") ? escaped.replace(/\r/g, "_x000D_") : escaped;
 }
 
 /**

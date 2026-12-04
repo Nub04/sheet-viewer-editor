@@ -828,3 +828,16 @@ test("Save As .csv names cells whose text other programs may run: formula result
   assert.match(notes[0].message, /A1, B1, C1, E1\b/);
   assert.doesNotMatch(notes[0].message, /D1|F1|G1/);
 });
+
+test("Save As .xlsx keeps a carriage return inside a cell", async () => {
+  const s = await h.open(new TextEncoder().encode('"a\r\nb",c\n'), "a.csv");
+  await s.edit(0, 0, 1, "x\ry");
+  const out = await s.saveAs("b.xlsx");
+  assert.equal(sheetOf(out).B1.v, "x\ry");
+  // SheetJS's reader turns CR LF into LF, so the CR LF is checked in the XML, where Excel reads it.
+  const xml = Object.entries(unzipSync(out))
+    .filter(([k]) => /sharedStrings|sheet1\.xml/.test(k))
+    .map(([, v]) => Buffer.from(v).toString("utf8"))
+    .join("");
+  assert.ok(xml.includes("a_x000D_\nb"), xml);
+});
