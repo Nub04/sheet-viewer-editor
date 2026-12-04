@@ -469,3 +469,21 @@ test("the question before a Windows-1252 file turns into UTF-8 says the text is 
   await assert.rejects(s.provider.saveCustomDocument(s.doc), /cancel/i);
   assert.match(h.fake.warnings[0].message, /as the grid shows/);
 });
+
+for (const target of ["out.xlsx", "out.ods"]) {
+  test(`Save As ${target} from a UTF-8 file with a stray byte asks before writing it as U+FFFD`, async () => {
+    const s = await h.open(strayFile(), "f.csv");
+    const out = require("path").join(h.tmp, `${Math.random().toString(36).slice(2)}-${target}`);
+    h.fake.warnings.length = 0;
+    h.fake.answers.push(undefined); // the user closes the question
+    await assert.rejects(s.provider.saveCustomDocumentAs(s.doc, s.doc.uri.constructor.file(out)), /cancel/i);
+    assert.equal(require("fs").existsSync(out), false, "nothing written on No");
+    const asked = h.fake.warnings.filter((w) => w.modal);
+    assert.equal(asked.length, 1);
+    assert.match(asked[0].message, /B3/);
+    assert.match(asked[0].message, /U\+FFFD/);
+    // Yes: the cell is written with U+FFFD, the rest as it was.
+    const bytes = await s.saveAs(target);
+    assert.deepEqual(h.workbook.parseModel(bytes, target.split(".")[1]).sheets[0].cells, [["name", "city"], ["José", "Köln"], ["x", "�"]]);
+  });
+}

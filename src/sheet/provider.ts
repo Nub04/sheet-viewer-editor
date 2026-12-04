@@ -119,6 +119,9 @@ export class SheetDocument implements vscode.CustomDocument {
     // The answer holds for the file it was given for: a Save As copy in UTF-8 does not make this file UTF-8.
     const inPlace = target.toString() === this.uri.toString();
     const encodingKind = inPlace ? "encoding" : `encoding:${target.toString()}`;
+    if (result.charWarning && !(await this.confirmRewrite(`chars:${target.toString()}`, `${result.charWarning} Save anyway?`, "Save anyway"))) {
+      throw new Error("Save cancelled: the file was left unchanged.");
+    }
     if (result.encodingWarning && !(await this.confirmRewrite(encodingKind, `${result.encodingWarning} Save as UTF-8?`, "Save as UTF-8"))) {
       throw new Error("Save cancelled: the file was left unchanged.");
     }
@@ -184,7 +187,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       // Not awaited: the editor should open while the message is up.
       void vscode.window.showWarningMessage(
         `"${path.basename(uri.path)}" is UTF-8 except for ${stray === 1 ? "1 byte that is" : `${stray} bytes that are`} not valid UTF-8. ` +
-          "The grid shows each as \ufffd, and saving writes them back unchanged.",
+          "The grid shows each as \ufffd, and saving as CSV or TSV writes them back unchanged.",
       );
     }
     return doc;

@@ -115,6 +115,12 @@ export interface SerializeResult {
   /** Set when cell text was cut to the length Excel can hold. */
   textWarning?: string;
   /**
+   * Set when cells hold an unpaired surrogate (a stray byte of a UTF-8 file,
+   * or a broken character) that the format cannot store, so `bytes` has
+   * U+FFFD there. The save must ask first.
+   */
+  charWarning?: string;
+  /**
    * Set when edited cells hold characters the file's encoding cannot store, so
    * `bytes` is the file in UTF-8 instead. The save must ask first.
    */
@@ -918,7 +924,12 @@ export function serializeModel(model: Model): SerializeResult {
   // `invalid` collects the cells whose formulas Excel cannot read; they are saved as text.
   const invalid: string[] = [];
   const truncated: string[] = [];
-  const notes = () => ({ formulaWarning: invalidFormulaNote(invalid), textWarning: truncatedNote(truncated) });
+  const broken: string[] = [];
+  const notes = () => ({
+    formulaWarning: invalidFormulaNote(invalid),
+    textWarning: truncatedNote(truncated),
+    charWarning: brokenNote(broken, model.fileType),
+  });
   const source = model.xlsx;
   if (source && source.fileType === model.fileType) {
     try {
@@ -930,10 +941,10 @@ export function serializeModel(model: Model): SerializeResult {
       const warning =
         `Sheet Editor cannot keep the original formatting of this workbook (${err.message}), ` +
         "so saving rewrites it from its cell values: styles, tables, charts, pivot tables, comments and macros are lost.";
-      return { bytes: rewriteWorkbook(model, invalid, truncated), warning, ...notes() };
+      return { bytes: rewriteWorkbook(model, invalid, truncated, broken), warning, ...notes() };
     }
   }
-  const bytes = rewriteWorkbook(model, invalid, truncated);
+  const bytes = rewriteWorkbook(model, invalid, truncated, broken);
   const warning = model.convertedFrom
     ? `Saving the .${model.convertedFrom} workbook as .${model.fileType} rewrites it from its cell values, ` +
       "so styles, tables, charts, pivot tables, comments and macros are not carried over."
@@ -947,6 +958,15 @@ function truncatedNote(refs: string[]): string | undefined {
   const shown = refs.slice(0, 5).join(", ");
   const more = refs.length > 5 ? ` and ${refs.length - 5} more` : "";
   return `Sheet Editor cut ${refs.length} cell(s) to Excel's limit of 32,767 characters: ${shown}${more}.`;
+}
+
+/** Warning text for cells whose unpaired surrogates the format cannot store. */
+function brokenNote(refs: string[], fileType: FileType): string | undefined {
+  if (refs.length === 0) return undefined;
+  return (
+    `Cell(s) ${cellList(refs)} hold bytes that are not valid UTF-8, or a broken character, shown as \ufffd. ` +
+    `A .${fileType} file cannot store them, so saving writes each as U+FFFD (\ufffd) and the original bytes are lost.`
+  );
 }
 
 /** Text cut to the length Excel holds in a cell, without splitting a surrogate pair. */
@@ -1088,11 +1108,13 @@ function escapeEncodedUnderscores(text: string): string {
 }
 
 /** Write the whole workbook from cell values with SheetJS. Loses formatting. */
-function rewriteWorkbook(model: Model, invalid: string[], truncated: string[]): Uint8Array {
+function rewriteWorkbook(model: Model, invalid: string[], truncated: string[], broken: string[]): Uint8Array {
   const wb = XLSX.utils.book_new();
   const used = new Set<string>();
   const engine = Formula.createEngine(model.sheets, { fallback: storedFallback(model) });
   const packaged = model.fileType === "xlsx" || model.fileType === "xlsm";
+  // XML text cannot hold an unpaired surrogate, and SheetJS writes U+FFFD for it; .xls and .xlsb keep it.
+  const xmlText = packaged || model.fileType === "ods";
   model.sheets.forEach((sheet, si) => {
     // Sheet names are limited to 31 characters and must be unique.
     let name = sheet.name.slice(0, 31) || "Sheet";
@@ -1101,6 +1123,7 @@ function rewriteWorkbook(model: Model, invalid: string[], truncated: string[]): 
     const cellValue = (raw: string, r: number, c: number) => {
       // An empty cell is left out, not written as an empty string that formulas would read as text.
       if (raw === "") return null;
+      if (xmlText && !representable(raw, "utf-8")) broken.push(`${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`);
       const v = typedValue(clampText(raw, () => `${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`, truncated));
       return packaged && typeof v === "string" ? escapeEncodedUnderscores(v) : v;
     };
