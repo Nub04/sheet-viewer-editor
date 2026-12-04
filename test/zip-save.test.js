@@ -255,6 +255,26 @@ test("docx save through the rebuild fallback refuses two entries with the same n
   assert.equal(verifyZip(out).filter((n) => n === "docProps/dup.xml").length, 2);
 });
 
+// Two copies of word/document.xml: the panel shows one (fflate reads the last),
+// and the fast path wrote the edited text into both, so the other copy's own
+// text was replaced without a word. Such a save is now refused.
+for (const order of ["shown copy last", "shown copy first"]) {
+  test(`docx save refuses two copies of the document part (${order})`, async () => {
+    const docOf = (text) => require("fflate").unzipSync(buildDocx(para(run(text))))["word/document.xml"];
+    const base = docxEntries();
+    delete base["word/document.xml"];
+    const [first, second] = order === "shown copy last" ? ["Other copy", "Shown copy"] : ["Shown copy", "Other copy"];
+    const bytes = Buffer.from(zipSync({ ...base, "word/document.xml": docOf(first), "word/documenX.xml": docOf(second) }, { level: 6 }));
+    for (let at = bytes.indexOf("word/documenX.xml"); at >= 0; at = bytes.indexOf("word/documenX.xml", at + 1)) bytes.write("word/document.xml", at, "latin1");
+    const good = new Uint8Array(bytes);
+    assert.equal(verifyZip(good).filter((n) => n === "word/document.xml").length, 2);
+    const shown = (await edit.listParas(good))[0].text;
+    await assert.rejects(edit.applyEdits(good, { 0: "Edited" }), /same name.*not saved/s);
+    // An edit that changes nothing still hands back the same bytes.
+    assert.equal(await edit.applyEdits(good, { 0: shown }), good);
+  });
+}
+
 // ------------------------------------------------------------ .xlsx patches (ZipPackage.write)
 
 test("xlsx patch save produces an archive whose every entry checks out, in node and in Python", async () => {
