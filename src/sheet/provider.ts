@@ -147,6 +147,7 @@ export class SheetDocument implements vscode.CustomDocument {
     if (result.formulaWarning) this.warnOnce("formula", result.formulaWarning);
     if (result.textWarning) this.warnOnce("text", result.textWarning);
     if (result.valueWarning) this.warnOnce("value", result.valueWarning);
+    if (result.typeWarning) this.warnOnce(`type:${target.toString()}`, result.typeWarning);
     if (result.formulaTextWarning) this.warnOnce(`formula-text:${target.toString()}`, result.formulaTextWarning);
   }
 

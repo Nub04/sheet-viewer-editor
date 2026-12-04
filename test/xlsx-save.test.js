@@ -841,3 +841,16 @@ test("Save As .xlsx keeps a carriage return inside a cell", async () => {
     .join("");
   assert.ok(xml.includes("a_x000D_\nb"), xml);
 });
+
+test("Save As a workbook from a .csv names the cells whose text is stored as a number or TRUE/FALSE that reads otherwise", async () => {
+  for (const type of ["xlsx", "ods", "xls"]) {
+    h.fake.warnings.length = 0;
+    const s = await h.open(new TextEncoder().encode("007, 9,1e3,true,5,x,1.5,TRUE\n"), "a.csv");
+    const ws = sheetOf(await s.saveAs(`b.${type}`));
+    assert.deepEqual([ws.A1.v, ws.E1.v, ws.F1.v], [7, 5, "x"], type);
+    const notes = h.fake.warnings.filter((w) => !w.modal && /007/.test(w.message));
+    assert.equal(notes.length, 1, `${type}: ${h.fake.warnings.map((w) => w.message).join(" | ")}`);
+    assert.match(notes[0].message, /A1 \("007" as 7\), B1 \(" 9" as 9\), C1 \("1e3" as 1000\), D1 \("true" as TRUE\)/, type);
+    assert.doesNotMatch(notes[0].message, /E1|F1|G1|H1/, type);
+  }
+});

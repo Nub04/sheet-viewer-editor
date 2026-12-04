@@ -172,6 +172,8 @@ export interface SerializeResult {
   formulaWarning?: string;
   /** Set when cell text was cut to the length Excel can hold. */
   textWarning?: string;
+  /** Set when text from a CSV/TSV was saved as numbers or TRUE/FALSE that read back as other text ("007" as 7). Shown for each file. */
+  typeWarning?: string;
   /** Set when cells were saved as text because the format cannot hold their value. */
   valueWarning?: string;
   /** Set when a .csv/.tsv holds workbook text that starts with "=", which other programs may run as a formula. Shown for each file. */
@@ -1408,7 +1410,12 @@ export function serializeModel(model: Model): SerializeResult {
   const broken: string[] = [];
   const textErrors: string[] = [];
   const errorFormulas: string[] = [];
+  const retypedText: string[] = [];
   const notes = () => ({
+    typeWarning: retypedText.length
+      ? `Sheet Editor saved ${retypedText.length} cell(s) of the .${model.delimited?.delimiter === "\t" ? "tsv" : "csv"} text as numbers or TRUE/FALSE, ` +
+        `which do not read back as the text they had: ${cellList(retypedText)}.`
+      : undefined,
     formulaWarning: invalidFormulaNote(invalid),
     textWarning: truncatedNote(truncated),
     charWarning: brokenNote(broken, model.fileType),
@@ -1430,10 +1437,10 @@ export function serializeModel(model: Model): SerializeResult {
         `Sheet Editor cannot keep the original formatting of this workbook (${err.message}), ` +
         `so saving rebuilds it from its cell values. ${rewriteNote(model.fileType)}` +
         lost;
-      return { bytes: rewriteWorkbook(model, invalid, truncated, broken, textErrors, errorFormulas), warning, ...notes() };
+      return { bytes: rewriteWorkbook(model, invalid, truncated, broken, textErrors, errorFormulas, retypedText), warning, ...notes() };
     }
   }
-  const bytes = rewriteWorkbook(model, invalid, truncated, broken, textErrors, errorFormulas);
+  const bytes = rewriteWorkbook(model, invalid, truncated, broken, textErrors, errorFormulas, retypedText);
   // A workbook always loses its formatting here; a file made from a CSV or .mat has none to lose.
   const warning = model.convertedFrom
     ? `Saving the .${model.convertedFrom} workbook as .${model.fileType} rebuilds it from its cell values. ${rewriteNote(model.fileType)}` + lost
@@ -1668,11 +1675,13 @@ function rewriteWorkbook(
   broken: string[],
   textErrors: string[],
   errorFormulas: string[] = [],
+  retypedText: string[] = [],
 ): Uint8Array {
   const wb = XLSX.utils.book_new();
   const used = new Set<string>();
   const engine = engineOf(model);
   const packaged = model.fileType === "xlsx" || model.fileType === "xlsm";
+  const fromText = !!model.delimited;
   model.sheets.forEach((sheet, si) => {
     // Sheet names are limited to 31 characters and must be unique.
     let name = sheet.name.slice(0, 31) || "Sheet";
@@ -1684,6 +1693,10 @@ function rewriteWorkbook(
       // XML text cannot hold an unpaired surrogate, and SheetJS writes U+FFFD for it; .xls and .xlsb store it as it is.
       if (!representable(raw, "utf-8")) broken.push(`${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`);
       const v = typedValue(clampText(raw, () => `${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`, truncated));
+      // Text from a CSV stored as a number or TRUE/FALSE that does not read back as that text ("007", " 9", "1e3", "true").
+      if (fromText && typeof v !== "string" && (typeof v === "number" ? String(v) : v ? "TRUE" : "FALSE") !== raw) {
+        retypedText.push(`${XLSX.utils.encode_cell({ r, c })} ("${raw.length > 20 ? raw.slice(0, 20) + "\u2026" : raw}" as ${typeof v === "number" ? v : v ? "TRUE" : "FALSE"})`);
+      }
       return packaged && typeof v === "string" ? escapeEncodedUnderscores(v) : v;
     };
     const rows: unknown[][] = sheet.cells.map((row, r) => row.map((raw, c) => cellValue(raw, r, c)));
