@@ -1197,6 +1197,7 @@ function applyFormulas(
   fileType: FileType,
   invalid: string[],
   asText: Set<string> | null,
+  errorResults: string[],
 ) {
   const keepsFormula = fileType === "xlsx" || fileType === "xlsm" || fileType === "ods";
   // Formulas read from the file are written back even where the syntax check would doubt them.
@@ -1214,7 +1215,11 @@ function applyFormulas(
       let cell: XLSX.CellObject;
       if (v instanceof Formula.XlErr) {
         const code = Formula.ERRCODES[v.code];
-        cell = code === undefined ? { t: "n", v: 0 } : { t: "e", v: code, w: v.code };
+        if (fileType === "ods") {
+          // SheetJS's .ods writer leaves out an error cell, formula and all: the formula is kept with the error as its text.
+          cell = { t: "s", v: v.code };
+          errorResults.push(`${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`);
+        } else cell = code === undefined ? { t: "n", v: 0 } : { t: "e", v: code, w: v.code };
       } else if (typeof v === "number") cell = { t: "n", v };
       else if (typeof v === "boolean") cell = { t: "b", v };
       else cell = { t: "s", v: String(v) };
@@ -1342,13 +1347,12 @@ export function serializeModel(model: Model): SerializeResult {
   const truncated: string[] = [];
   const broken: string[] = [];
   const textErrors: string[] = [];
+  const errorFormulas: string[] = [];
   const notes = () => ({
     formulaWarning: invalidFormulaNote(invalid),
     textWarning: truncatedNote(truncated),
     charWarning: brokenNote(broken, model.fileType),
-    valueWarning: textErrors.length
-      ? `Sheet Editor saved ${textErrors.length} error value(s) as text, because an .${model.fileType} cell holds an error only as a formula's result: ${cellList(textErrors)}.`
-      : undefined,
+    valueWarning: errorTextNote(model.fileType, textErrors, errorFormulas),
   });
   // A restored backup that lost track of moved cells: their original types are not known (see KeptCells).
   const lost = model.keptLost
@@ -1366,10 +1370,10 @@ export function serializeModel(model: Model): SerializeResult {
         `Sheet Editor cannot keep the original formatting of this workbook (${err.message}), ` +
         `so saving rebuilds it from its cell values. ${rewriteNote(model.fileType)}` +
         lost;
-      return { bytes: rewriteWorkbook(model, invalid, truncated, broken, textErrors), warning, ...notes() };
+      return { bytes: rewriteWorkbook(model, invalid, truncated, broken, textErrors, errorFormulas), warning, ...notes() };
     }
   }
-  const bytes = rewriteWorkbook(model, invalid, truncated, broken, textErrors);
+  const bytes = rewriteWorkbook(model, invalid, truncated, broken, textErrors, errorFormulas);
   // A workbook always loses its formatting here; a file made from a CSV or .mat has none to lose.
   const warning = model.convertedFrom
     ? `Saving the .${model.convertedFrom} workbook as .${model.fileType} rebuilds it from its cell values. ${rewriteNote(model.fileType)}` + lost
@@ -1401,8 +1405,32 @@ export function rewriteNote(fileType: FileType): string {
     (formulas
       ? " Array formulas become ordinary formulas, and the other cells of a multi-cell array keep only their values."
       : " Formulas are saved as their last values.") +
-    (fileType === "ods" ? " Error values without a formula are saved as text." : "")
+    (fileType === "ods" ? " Error values, and the error results of formulas, are saved as text." : "")
   );
+}
+
+/**
+ * Warning text for the error values an .ods rebuild wrote as text: kept error
+ * values (`values`) and formulas whose result is an error (`formulas`, kept
+ * with the error as their text).
+ */
+function errorTextNote(fileType: FileType, values: string[], formulas: string[]): string | undefined {
+  if (values.length === 0 && formulas.length === 0) return undefined;
+  const parts: string[] = [];
+  if (values.length) {
+    parts.push(
+      `Sheet Editor saved ${values.length} error value(s) as text, because an .${fileType} cell holds an error only as a formula's result: ${cellList(values)}.`,
+    );
+  }
+  if (formulas.length) {
+    parts.push(
+      `The formula(s) in cell(s) ${cellList(formulas)} give an error; each is kept, with its error saved as its text.`,
+    );
+  }
+  parts.push(
+    "Formulas that test for errors (ISERROR, IFERROR, ISNA, IFNA) see such text, not an error, once the file is opened again, so their results can change.",
+  );
+  return parts.join(" ");
 }
 
 /** Warning text for cell text that was cut to Excel's limit. */
@@ -1565,7 +1593,14 @@ function escapeEncodedUnderscores(text: string): string {
  * Edited cells are read from their text (typedValue); the cells whose text
  * does not say what they hold (see KeptCells) are written as they were.
  */
-function rewriteWorkbook(model: Model, invalid: string[], truncated: string[], broken: string[], textErrors: string[]): Uint8Array {
+function rewriteWorkbook(
+  model: Model,
+  invalid: string[],
+  truncated: string[],
+  broken: string[],
+  textErrors: string[],
+  errorFormulas: string[] = [],
+): Uint8Array {
   const wb = XLSX.utils.book_new();
   const used = new Set<string>();
   const engine = engineOf(model);
@@ -1599,7 +1634,7 @@ function rewriteWorkbook(model: Model, invalid: string[], truncated: string[], b
       },
     );
     const ws = XLSX.utils.aoa_to_sheet(rows, { dense: true });
-    applyFormulas(ws, sheet, si, engine, model.fileType, invalid, textNotFormulas(sheet));
+    applyFormulas(ws, sheet, si, engine, model.fileType, invalid, textNotFormulas(sheet), errorFormulas);
     // A formula's number result keeps the date format its cell had.
     eachKeptFormula(sheet, (r, c, format) => {
       const cell = ws["!data"]![r]?.[c];

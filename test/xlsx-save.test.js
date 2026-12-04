@@ -761,3 +761,46 @@ test("a formula cell shown as a date is written to Save As .csv as a date, as th
   const s = await h.open(book({ sheet }), "a.xlsx");
   assert.equal(Buffer.from(await s.saveAs("a.csv")).toString("utf8").split("\n")[0], "2023-03-15,2023-03-15,2023-03-15 18:00,45000,x");
 });
+
+test("Save As .ods keeps a formula whose result is an error, with the error as its text", async () => {
+  h.fake.warnings.length = 0;
+  const s = await h.open(book({ second: true }), "a.xlsx");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  // D5 holds the kept #N/A after the insert. G1 reads it; H1 makes its own error; I1 reads another sheet.
+  await s.edit(0, 0, 6, "=D5");
+  await s.edit(0, 0, 7, "=1/0");
+  await s.edit(0, 0, 8, "=Other!A1/0");
+  const out = await s.saveAs("b.ods");
+  const ws = sheetOf(out);
+  assert.equal(ws.I1?.f, "Other!A1/0");
+  assert.ok(ws.G1, "G1 is in the file");
+  assert.ok(ws.H1, "H1 is in the file");
+  assert.equal(ws.G1.f, "D5");
+  assert.equal(ws.H1.f, "1/0");
+  assert.equal(ws.G1.w ?? ws.G1.v, "#N/A");
+  assert.equal(ws.H1.w ?? ws.H1.v, "#DIV/0!");
+  // Reopened, the grid shows the errors again.
+  const back = h.workbook.parseModel(out, "ods").sheets[0].cells;
+  assert.equal(back[0][6], "=D5");
+  assert.equal(back[0][7], "=1/0");
+  // The note names the formula cells apart from the error values, and says error tests read text when reopened.
+  const notes = h.fake.warnings.filter((w) => !w.modal).map((w) => w.message);
+  const note = notes.find((m) => /G1/.test(m));
+  assert.ok(note, `a note names G1: ${notes.join(" | ")}`);
+  assert.match(note, /formula/);
+  assert.match(note, /Data!G1, Data!H1/);
+  assert.match(note, /ISERROR|IFERROR/);
+  assert.doesNotMatch(note, /error value\(s\) as text: [^.]*G1/, "G1 is not counted as an error value");
+});
+
+test("an .ods saved in place after an unrelated edit keeps its formulas that give errors", async () => {
+  const ws0 = XLSX.utils.aoa_to_sheet([[0, { t: "n", v: 0, f: "1/A1" }, { t: "n", v: 0, f: "VLOOKUP(9,A1:A1,1,FALSE)" }, 5]]);
+  const wb0 = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb0, ws0, "S");
+  const s = await h.open(new Uint8Array(XLSX.write(wb0, { type: "array", bookType: "ods" })), "a.ods");
+  await s.edit(0, 0, 3, "6");
+  const ws = sheetOf(await s.save());
+  assert.equal(ws.B1?.f, "1/A1");
+  assert.equal(ws.C1?.f, "VLOOKUP(9,A1:A1,1,FALSE)");
+  assert.equal(ws.D1.v, 6);
+});
