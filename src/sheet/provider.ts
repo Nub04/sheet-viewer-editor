@@ -217,6 +217,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
           editable: s.editable,
           note: s.note,
           fc: s.fc,
+          kv: workbook().keptValues(s)?.kv,
         })),
       });
 

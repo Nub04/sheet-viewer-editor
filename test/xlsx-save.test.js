@@ -582,3 +582,37 @@ test("a rebuilt workbook reads back as the grid it was saved from", async () => 
     if (type === "xlsb" || type === "xls") assert.deepEqual([back[4][1], back[4][2]], ["20", "2023-03-16"], `${name} formula values`);
   }
 });
+
+// ------------------------------------------------------------ formulas over error values
+
+// A1 and B1 hold error values; C1:F1 are formulas over them, with Excel's own results.
+const ERR_SHEET = `${DECL}<worksheet xmlns="${MAIN}"><sheetData><row r="1"><c r="A1" t="e"><v>#N/A</v></c><c r="B1" t="e"><v>#DIV/0!</v></c><c r="C1"><f>IFERROR(B1,0)</f><v>0</v></c><c r="D1" t="b"><f>ISNA(A1)</f><v>1</v></c><c r="E1" t="b"><f>ISERROR(B1)</f><v>1</v></c><c r="F1"><f>IFNA(A1,7)</f><v>7</v></c></row><row r="2"><c r="A2"><v>1</v></c></row></sheetData></worksheet>`;
+
+test("formulas over error values: a rewrite after a row insert saves Excel's results", async () => {
+  const { ws } = await rewritten([{ type: "structural", sheet: 0, op: "addRow", index: 1 }], book({ sheet: ERR_SHEET }));
+  assert.deepEqual([ws.A1.t, ws.A1.v, ws.B1.t, ws.B1.v], ["e", 42, "e", 7]);
+  assert.deepEqual([ws.C1.t, ws.C1.v], ["n", 0], "IFERROR(B1,0)");
+  assert.deepEqual([ws.D1.t, ws.D1.v], ["b", true], "ISNA(A1)");
+  assert.deepEqual([ws.E1.t, ws.E1.v], ["b", true], "ISERROR(B1)");
+  assert.deepEqual([ws.F1.t, ws.F1.v], ["n", 7], "IFNA(A1,7)");
+});
+
+test("formulas over error values: a formula typed in a patched save reads the error, and an edited error cell is its text", async () => {
+  const s = await h.open(book({ sheet: ERR_SHEET }), "a.xlsx");
+  await s.edit(0, 1, 1, "=IFNA(A1,5)");
+  await s.edit(0, 1, 2, "=ISERR(B1)");
+  let ws = sheetOf(await s.save());
+  assert.deepEqual([ws.B2.t, ws.B2.v], ["n", 5]);
+  assert.deepEqual([ws.C2.t, ws.C2.v], ["b", true]);
+  // B1 retyped: the formula reads the new text, not the error B1 was opened with.
+  await s.edit(0, 0, 1, "3");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 1 });
+  ws = sheetOf(await s.save());
+  assert.deepEqual([ws.C1.t, ws.C1.v], ["n", 3], "IFERROR(B1,0) over a retyped B1");
+});
+
+test("formulas over error values: Save As .csv writes Excel's results", async () => {
+  const s = await h.open(book({ sheet: ERR_SHEET }), "a.xlsx");
+  const csv = Buffer.from(await s.saveAs("a.csv")).toString("utf8");
+  assert.equal(csv.split("\n")[0], "#N/A,#DIV/0!,0,TRUE,TRUE,7");
+});

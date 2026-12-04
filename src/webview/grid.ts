@@ -14,6 +14,10 @@ interface Sheet {
   editable: boolean;
   note?: string;
   fc?: Record<string, [string, unknown]>;
+  /** Cells whose text is not what they hold (error values): flat [row, col, value] triples, row-major. */
+  kv?: number[];
+  /** Each kv cell's text when the model arrived; a cell edited since is read as its new text. */
+  kvTexts?: string[];
 }
 interface Pos {
   r: number;
@@ -23,7 +27,13 @@ interface FormulaEngine {
   value(sheet: number, row: number, col: number): unknown;
 }
 interface SheetFormulaGlobal {
-  createEngine(sheets: Sheet[], opts: { fallback: (si: number, r: number, c: number, raw: string) => unknown }): FormulaEngine;
+  createEngine(
+    sheets: Sheet[],
+    opts: {
+      fallback: (si: number, r: number, c: number, raw: string) => unknown;
+      kept: (si: number) => { kv: number[]; texts: string[] } | null;
+    },
+  ): FormulaEngine;
   display(v: unknown): string;
 }
 declare global {
@@ -104,6 +114,10 @@ function displayValue(r: number, c: number, raw: string): string {
       fallback: (si, rr, cc, rw) => {
         const hit = sheets[si]?.fc?.[`${rr}:${cc}`];
         return hit && hit[0] === rw ? hit[1] : undefined;
+      },
+      kept: (si) => {
+        const s = sheets[si];
+        return s?.kv && s.kvTexts ? { kv: s.kv, texts: s.kvTexts } : null;
       },
     });
   }
@@ -934,6 +948,13 @@ window.addEventListener("message", (ev) => {
   const first = sheets.length === 0;
   const want = first ? saved.active ?? 0 : active;
   sheets = msg.sheets;
+  for (const s of sheets) {
+    if (!Array.isArray(s.kv)) continue;
+    const kv = s.kv;
+    // References to the cells' own strings, not copies.
+    s.kvTexts = new Array(kv.length / 3);
+    for (let i = 0; i < kv.length; i += 3) s.kvTexts[i / 3] = s.cells[kv[i]]?.[kv[i + 1]];
+  }
   engine = null;
   fileName = msg.fileName || "";
   fileType = msg.fileType || "";

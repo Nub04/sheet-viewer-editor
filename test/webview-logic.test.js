@@ -508,3 +508,15 @@ test("grid: the sheet on screen is reported on load and on each tab change, for 
     [1, 0],
   );
 });
+
+test("grid: formulas over a workbook's error values show Excel's results, and a retyped error cell is text", async () => {
+  const { dom, $, init } = bootGrid({});
+  window.SheetFormula = require("../media/formula.js");
+  // As the host sends it: A1 and B1 are error values (kv lists them: row, col, value).
+  await init([{ name: "S1", cells: [["#N/A", "#DIV/0!", "=IFERROR(B1,0)", "=IFNA(A1,7)", "=ISNA(A1)", "=ISNA(C2)"], ["", "", "#N/A"]], editable: true, kv: [0, 0, 42, 0, 1, 7] }]);
+  const shown = () => [2, 3, 4, 5].map((c) => $("grid").querySelector(`td[data-row="0"][data-col="${c}"]`).textContent);
+  assert.deepEqual(shown(), ["0", "7", "TRUE", "FALSE"], "C2 holds the text #N/A, not an error");
+  // The host echoes an edit of B1 back as a cell update.
+  await dom.message({ type: "cells", sheet: 0, updates: [[0, 1, "4"]] });
+  assert.deepEqual(shown(), ["4", "7", "TRUE", "FALSE"]);
+});

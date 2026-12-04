@@ -27,8 +27,15 @@ const Formula: FormulaModule = require("./formula.js");
 interface FormulaEngine {
   value(sheet: number, row: number, col: number): unknown;
 }
+/** The cells of one sheet whose text is not what they hold, for the formula engine (see keptValues). */
+export interface KeptValues {
+  /** Flat [row, col, value] triples, in row-major order. */
+  kv: number[];
+  /** The text each triple was listed with. */
+  texts: string[];
+}
 interface FormulaModule {
-  createEngine(sheets: Sheet[], opts: { fallback: Fallback }): FormulaEngine;
+  createEngine(sheets: Sheet[], opts: { fallback: Fallback; kept?: (sheet: number) => KeptValues | null }): FormulaEngine;
   display(v: unknown): string;
   isFormula(s: unknown): s is string;
   XlErr: new (code: string) => { code: string };
@@ -493,6 +500,28 @@ function eachKept(
       visit(kept.valueAt[i], kept.valueText[i], (r, c) => onValue(r, c, kept.value[i], kept.formats[kept.format[i]], kept.valueText[i]));
     }
   }
+}
+
+/**
+ * Where the error values among the kept cells of `sheet` are now, as the
+ * formula engine reads them: its text alone would make "#N/A" a string. Null
+ * for none. Built per engine; the grid gets `kv` with each model it is sent.
+ */
+export function keptValues(sheet: Sheet | undefined): KeptValues | null {
+  if (!sheet?.kept || sheet.kept.valueAt.length === 0) return null;
+  const kv: number[] = [];
+  const texts: string[] = [];
+  eachKept(sheet, null, (r, c, value, format, text) => {
+    if (format !== "") return;
+    kv.push(r, c, value);
+    texts.push(text);
+  });
+  return kv.length ? { kv, texts } : null;
+}
+
+/** A formula engine over the model's cells, with Excel's stored results for functions it does not know. */
+function engineOf(model: Model): FormulaEngine {
+  return Formula.createEngine(model.sheets, { fallback: storedFallback(model), kept: (si) => keptValues(model.sheets[si]) });
 }
 
 /** "row:col" of the kept text cells of `sheet` that read like a formula ("=x") but are text, or null for none. */
@@ -1377,7 +1406,7 @@ function patchPackage(model: Model, source: XlsxSource, invalid: string[], trunc
     throw new XlsxPatchError("rows or columns were inserted or deleted, and the formatting cannot follow them");
   }
 
-  const engine = lazy(() => Formula.createEngine(model.sheets, { fallback: storedFallback(model) }));
+  const engine = lazy(() => engineOf(model));
   const updates: CellUpdate[] = [];
   const sheetCount = Math.max(model.sheets.length, source.snapshot.length);
   for (let si = 0; si < sheetCount; si++) {
@@ -1490,7 +1519,7 @@ function escapeEncodedUnderscores(text: string): string {
 function rewriteWorkbook(model: Model, invalid: string[], truncated: string[], broken: string[], textErrors: string[]): Uint8Array {
   const wb = XLSX.utils.book_new();
   const used = new Set<string>();
-  const engine = Formula.createEngine(model.sheets, { fallback: storedFallback(model) });
+  const engine = engineOf(model);
   const packaged = model.fileType === "xlsx" || model.fileType === "xlsm";
   // XML text cannot hold an unpaired surrogate, and SheetJS writes U+FFFD for it; .xls and .xlsb keep it.
   const xmlText = packaged || model.fileType === "ods";
@@ -1552,7 +1581,7 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
       throw new Error(`Sheet Editor cannot save the ${noun} "${chosen.name}" as .${target}: it is read-only, so the grid does not hold its values.`);
     }
     // Delimited text has no formulas: write the calculated values.
-    const engine = lazy(() => Formula.createEngine(model.sheets, { fallback: storedFallback(model) }));
+    const engine = lazy(() => engineOf(model));
     // Text that reads like a formula ("=x") but was stored as text is written as its text.
     const asText = textNotFormulas(chosen);
     const formulas = model.fileType !== "mat";

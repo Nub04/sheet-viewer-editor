@@ -226,11 +226,36 @@
       return s;
     };
 
+    // opts.kept(si): the cells of sheet si whose text is not what they hold (a workbook's error
+    // values), as { kv, texts }: kv is flat [row, col, value] triples in row-major order and
+    // texts[i] the text triple i was listed with. A cell whose text changed since is read as text.
+    const keptBySheet = [];
+    function keptValue(si, r, c, rw) {
+      let k = keptBySheet[si];
+      if (k === undefined) k = keptBySheet[si] = (opts.kept && opts.kept(si)) || null;
+      if (!k) return undefined;
+      const kv = k.kv;
+      let lo = 0, hi = kv.length / 3 - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1, mr = kv[mid * 3], mc = kv[mid * 3 + 1];
+        if (mr < r || (mr === r && mc < c)) lo = mid + 1;
+        else if (mr > r || mc > c) hi = mid - 1;
+        else return k.texts[mid] === rw && rw[0] === '#' ? E(rw) : undefined;
+      }
+      return undefined;
+    }
+
     function cellValue(si, r, c) {
       const key = si + ':' + r + ':' + c;
       if (cache.has(key)) return cache.get(key);
       const rw = rawAt(si, r, c);
-      if (!isFormula(rw) || opts.formulas === false) return coerceRaw(rw);
+      if (!isFormula(rw) || opts.formulas === false) {
+        if (opts.kept && typeof rw === 'string' && rw !== '') {
+          const v = keptValue(si, r, c, rw);
+          if (v !== undefined) return v;
+        }
+        return coerceRaw(rw);
+      }
       if (busy.has(key)) return E(CIRC);
       busy.add(key);
       let v;
