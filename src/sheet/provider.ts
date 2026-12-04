@@ -203,6 +203,12 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         `"${path.basename(uri.path)}" is UTF-8 except for ${stray === 1 ? "1 byte that is" : `${stray} bytes that are`} not valid UTF-8. ` +
           "The grid shows each as \ufffd, and saving as CSV or TSV writes them back unchanged.",
       );
+    } else if (workbook().mixedEncoding(doc.model)) {
+      void vscode.window.showWarningMessage(
+        `"${path.basename(uri.path)}" is not clearly in one encoding: it holds bytes that are not UTF-8 and also characters that are. ` +
+          "It is shown as Windows-1252, so its UTF-8 characters may show as two or three letters, such as \"Ã©\" for \"é\". " +
+          "Saving as CSV or TSV writes the text you did not edit back as the same bytes.",
+      );
     }
     return doc;
   }

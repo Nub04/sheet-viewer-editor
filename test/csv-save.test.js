@@ -487,3 +487,34 @@ for (const target of ["out.xlsx", "out.ods"]) {
     assert.deepEqual(h.workbook.parseModel(bytes, target.split(".")[1]).sheets[0].cells, [["name", "city"], ["José", "Köln"], ["x", "�"]]);
   });
 }
+
+// ---- files whose encoding is not clear: valid UTF-8 characters and bytes that are not UTF-8
+
+const latin = (s) => Buffer.from(s, "latin1");
+const fsRead = (file) => new Uint8Array(require("fs").readFileSync(file));
+
+// "k,José,Köln\nx,<93>q<94>,<96>\n": two UTF-8 letters, three Windows-1252 bytes, so it reads as Windows-1252.
+const mixedFile = () =>
+  new Uint8Array(Buffer.concat([Buffer.from("k,José,Köln\nx,"), latin("\x93q\x94,\x96\n")]));
+
+test("a file read as Windows-1252 that also holds UTF-8 letters says so on open", async () => {
+  h.fake.warnings.length = 0;
+  const s = await h.open(mixedFile(), "f.csv");
+  assert.equal(s.doc.model.delimited.format.encoding, "windows-1252");
+  const notes = h.fake.warnings.filter((w) => !w.modal);
+  assert.equal(notes.length, 1, notes.map((w) => w.message).join(" | "));
+  assert.match(notes[0].message, /Windows-1252/);
+  assert.match(notes[0].message, /UTF-8/);
+});
+
+test("a backup of such a file, restored and saved, writes the same bytes as a direct save", async () => {
+  const s = await h.open(mixedFile(), "f.csv");
+  await s.edit(0, 0, 0, "日本\u{1F600}");
+  const direct = h.workbook.serializeModel(s.doc.model).bytes;
+  const restored = h.workbook.parseModel(h.workbook.backupBytes(s.doc.model), "csv");
+  assert.deepEqual(restored.sheets[0].cells, s.doc.model.sheets[0].cells);
+  assert.equal(Buffer.from(h.workbook.serializeModel(restored).bytes).toString("hex"), Buffer.from(direct).toString("hex"));
+  const want = Buffer.concat([Buffer.from("日本\u{1F600},José,Köln\nx,"), latin("\x93q\x94,\x96\n")]);
+  assert.equal(Buffer.from(direct).toString("hex"), want.toString("hex"));
+});
+

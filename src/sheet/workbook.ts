@@ -537,13 +537,14 @@ export function parseModel(bytes: Uint8Array, fileType: FileType): Model {
   if ((fileType === "csv" || fileType === "tsv") && startsWith(bytes, CSV_BACKUP_MAGIC)) {
     const eol = bytes.indexOf(0x0a, CSV_BACKUP_MAGIC.length);
     const [name, ...flags] = new TextDecoder().decode(bytes.subarray(CSV_BACKUP_MAGIC.length, eol)).split(" ");
-    const known = ["utf-16le", "stray-bytes"];
+    const known = ["utf-16le", "stray-bytes", "mixed-utf8"];
     if (eol < 0 || !["utf-8", "windows-1252", "utf-16le", "utf-16be"].includes(name) || flags.some((f) => !known.includes(f))) {
       throw new Error("This Sheet Editor backup is damaged and cannot be restored.");
     }
     const model = parseDelimitedModel(bytes.subarray(eol + 1), fileType, flags.includes("utf-16le") ? "utf-16le" : "utf-8");
     model.delimited!.format.encoding = name as TextEncodingName;
     if (flags.includes("stray-bytes")) model.delimited!.format.strayBytes = true;
+    if (flags.includes("mixed-utf8")) model.delimited!.format.mixedUtf8 = true;
     return model;
   }
   return withPrototypeGuard(() => parse(bytes, fileType));
@@ -585,6 +586,7 @@ function parseDelimitedModel(bytes: Uint8Array, fileType: "csv" | "tsv", backup?
         trailingNewline: parsed.trailingNewline,
         encoding: parsed.encoding,
         ...(parsed.strayBytes && { strayBytes: true }),
+        ...(parsed.mixedUtf8 && { mixedUtf8: true }),
       },
       source: parsed.source,
     },
@@ -714,7 +716,7 @@ export function backupBytes(model: Model): Uint8Array {
     const utf8 = encodeText(text, "utf-8", format.bom);
     if (utf8 && format.encoding === "utf-8") return utf8;
     const body = utf8 ?? new Uint8Array(Buffer.from(format.bom ? "\ufeff" + text : text, "utf16le"));
-    const flags = (utf8 ? "" : " utf-16le") + (format.strayBytes ? " stray-bytes" : "");
+    const flags = (utf8 ? "" : " utf-16le") + (format.strayBytes ? " stray-bytes" : "") + (format.mixedUtf8 ? " mixed-utf8" : "");
     const head = new TextEncoder().encode(`${format.encoding}${flags}\n`);
     const out = new Uint8Array(CSV_BACKUP_MAGIC.length + head.length + body.length);
     out.set(CSV_BACKUP_MAGIC, 0);
@@ -1262,6 +1264,11 @@ const ENCODING_NAMES: Record<TextEncodingName, string> = {
   "utf-16be": "UTF-16BE",
 };
 
+/** True for a CSV/TSV read as Windows-1252 that also holds UTF-8 characters (see DelimitedFormat.mixedUtf8). */
+export function mixedEncoding(model: Model): boolean {
+  return !!model.delimited?.format.mixedUtf8;
+}
+
 /** Bytes a CSV/TSV read as UTF-8 had that are not UTF-8 (see DelimitedFormat.strayBytes); 0 for other files. */
 export function strayByteCount(model: Model): number {
   const delimited = model.delimited;
@@ -1295,7 +1302,7 @@ function serializeDelimitedModel(model: Model): SerializeResult {
       `hold text that starts with "=", and the .${model.fileType} file holds that text as it is. ` +
       "Excel and other spreadsheet programs that open it may run them as formulas."
     : undefined;
-  const bytes = encodeText(text, encoding, format.bom, format.strayBytes);
+  const bytes = encodeText(text, encoding, format.bom, format.strayBytes, format.mixedUtf8);
   if (bytes) return { bytes, sheetWarning, formulaTextWarning };
   const utf8 = encodeText(text, "utf-8", format.bom);
   if (!utf8) {
