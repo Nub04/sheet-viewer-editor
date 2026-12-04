@@ -450,10 +450,20 @@ function openParts(bytes: Uint8Array): Parts {
       finish: () => pkg.write(changed, DEFLATE_LEVEL),
     };
   }
+  // fflate keys the parts by name on a plain object, where a part named __proto__ would
+  // become the prototype and be lost, with junk written in its place: such a package
+  // is not patched.
+  const reserved = () => new XlsxPatchError('the package has a part named "__proto__", which its zip layout cannot keep');
   let unzipped: Record<string, Uint8Array>;
   try {
-    unzipped = unzipSync(bytes);
-  } catch {
+    unzipped = unzipSync(bytes, {
+      filter: (f) => {
+        if (f.name === "__proto__") throw reserved();
+        return true;
+      },
+    });
+  } catch (err) {
+    if (err instanceof XlsxPatchError) throw err;
     throw unreadable();
   }
   // A Map of the same arrays, so a part name taken from a relationship ("constructor",

@@ -288,6 +288,22 @@ for (const target of ["/constructor", "/toString"]) {
   });
 }
 
+// fflate keys the parts by name on a plain object, where a part named __proto__
+// became the prototype: a patch through fflate dropped it and wrote junk folders
+// "0/", "1/", ... in its place. The patch now gives up, and the save rebuilds the
+// workbook with the usual warning, which the user confirms.
+test("xlsx patch through fflate does not lose a part named __proto__ without a word", { skip: !HAVE_PY && "python3 not found" }, () => {
+  const entries = Object.assign(Object.create(null), fx.entriesOf(fx.buildWorkbook()), { ["__proto__"]: strToU8("odd part") });
+  const good = pythonZip(entries);
+  assert.ok(verifyZip(good).includes("__proto__"));
+  const model = wb.parseModel(withZip64Locator(good), "xlsx");
+  model.sheets[0].cells[1][0] = "42";
+  const { bytes: out, warning } = wb.serializeModel(model);
+  assert.match(warning ?? "", /cannot keep the original formatting.*__proto__/s);
+  assert.ok(!verifyZip(out).some((n) => /^\d+\/$/.test(n)), "no junk folder entries");
+  assert.equal(wb.parseModel(out, "xlsx").sheets[0].cells[1][0], "42");
+});
+
 // ------------------------------------------------------------ CRC without zlib.crc32
 
 test("the table CRC used when zlib.crc32 is missing matches the native one and a bitwise one", () => {
