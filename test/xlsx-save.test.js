@@ -919,3 +919,25 @@ test("the note about CSV text saved as numbers names a new cell on a later save 
   assert.equal(notes.length, 1);
   assert.match(notes[0].message, /B1/);
 });
+
+test("a date format with conditions shows the same text in the grid, in a .csv and in an .ods read back", async () => {
+  const cases = [
+    ["[>=45000]yyyy-mm-dd;\"early\"", [44000, 46000]],
+    ["[=0]\"none\";yyyy-mm-dd", [0, 45000]],
+    ["[<1]h:mm;m/d/yyyy", [0.25, 45000]],
+  ];
+  const rows = cases.map(([z, values]) => values.map((v) => ({ t: "n", v, z })));
+  const src = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(src, XLSX.utils.aoa_to_sheet(rows), "S");
+  const s = await h.open(new Uint8Array(XLSX.write(src, { type: "array", bookType: "xlsx" })), "a.xlsx");
+  const grid = s.doc.model.sheets[0].cells;
+  const csv = Buffer.from(await s.saveAs("a.csv")).toString().trimEnd().split("\n").map((l) => l.split(","));
+  const ods = h.workbook.parseModel(await s.saveAs("a.ods"), "ods").sheets[0].cells;
+  cases.forEach(([z, values], r) =>
+    values.forEach((v, c) => {
+      assert.equal(csv[r][c], grid[r][c], `${z} ${v}: .csv`);
+      assert.equal(ods[r][c], grid[r][c], `${z} ${v}: .ods`);
+      assert.ok(/^\d{4}-\d\d-\d\d|^\d\d:\d\d/.test(grid[r][c]), `${z} ${v} shows ${grid[r][c]}, a date or time`);
+    }),
+  );
+});

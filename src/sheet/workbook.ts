@@ -362,11 +362,12 @@ function cellText(cell: XLSX.CellObject, dates: DateTexts): string {
     case "n": {
       const kind = dateKind(cell.z as string | undefined);
       if (!kind) return String(v);
-      // A format with conditions ("[<1]h:mm;m/d/yyyy") shows the value by the section its condition picks.
+      // A format with conditions ("[<1]h:mm;m/d/yyyy") shows the value by the section its condition picks,
+      // when that is a date or time section. A text or number section ("early") is not shown, since the .ods
+      // writer keeps one section only: the value shows as the whole format's date, in the grid, a .csv and an .ods alike.
       const section = conditionalSection(cell.z as string, v as number);
-      if (section === undefined) return dates.text(v as number, cell.z as string, kind);
-      const own = dateKind(section);
-      return own ? dates.text(v as number, section, own) : String(v);
+      const own = section === undefined ? 0 : dateKind(section);
+      return own ? dates.text(v as number, section!, own) : dates.text(v as number, cell.z as string, kind);
     }
     case "b":
       return v ? "TRUE" : "FALSE";
