@@ -450,30 +450,33 @@ function openParts(bytes: Uint8Array): Parts {
       finish: () => pkg.write(changed, DEFLATE_LEVEL),
     };
   }
-  let files: Record<string, Uint8Array>;
+  let unzipped: Record<string, Uint8Array>;
   try {
-    files = unzipSync(bytes);
+    unzipped = unzipSync(bytes);
   } catch {
     throw unreadable();
   }
+  // A Map of the same arrays, so a part name taken from a relationship ("constructor",
+  // "toString") finds only an entry of that name, never an Object.prototype member.
+  const files = new Map(Object.entries(unzipped));
   return {
-    read: (name) => files[name],
+    read: (name) => files.get(name),
     set(name, data) {
-      if (data === null) delete files[name];
-      else files[name] = data;
+      if (data === null) files.delete(name);
+      else files.set(name, data);
     },
-    finish: () => zipSync(files, { level: 6 }),
+    finish: () => zipSync(Object.fromEntries(files), { level: 6 }),
   };
 }
 
-/** Inflate just the named parts. */
-function readSome(bytes: Uint8Array, names: string[]): Record<string, Uint8Array> {
+/** Inflate just the named parts, keyed by name. */
+function readSome(bytes: Uint8Array, names: string[]): Map<string, Uint8Array> {
   try {
     const zip = ZipPackage.open(bytes);
-    const out: Record<string, Uint8Array> = {};
+    const out = new Map<string, Uint8Array>();
     for (const name of names) {
       const data = zip.read(name);
-      if (data) out[name] = data;
+      if (data) out.set(name, data);
     }
     return out;
   } catch (err) {
@@ -481,7 +484,7 @@ function readSome(bytes: Uint8Array, names: string[]): Record<string, Uint8Array
   }
   const wanted = new Set(names);
   try {
-    return unzipSync(bytes, { filter: (f) => wanted.has(f.name) });
+    return new Map(Object.entries(unzipSync(bytes, { filter: (f) => wanted.has(f.name) })));
   } catch {
     throw unreadable();
   }
@@ -506,11 +509,11 @@ function relationshipsOf(read: (name: string) => Uint8Array | undefined, part: s
 export function readSheetLayout(bytes: Uint8Array): SheetLayout {
   const relsName = relsPartFor(WORKBOOK_PART).rels;
   const files = readSome(bytes, [WORKBOOK_PART, relsName]);
-  const workbookXml = files[WORKBOOK_PART];
-  if (!workbookXml || !files[relsName]) throw new XlsxPatchError("the package has no workbook relationships");
+  const workbookXml = files.get(WORKBOOK_PART);
+  if (!workbookXml || !files.has(relsName)) throw new XlsxPatchError("the package has no workbook relationships");
 
   const relationships = new Map<string, Attr[]>();
-  for (const rel of relationshipsOf((n) => files[n], WORKBOOK_PART).rels) relationships.set(attrIn(rel, "Id") ?? "", rel);
+  for (const rel of relationshipsOf((n) => files.get(n), WORKBOOK_PART).rels) relationships.set(attrIn(rel, "Id") ?? "", rel);
 
   const sheetsEl = child(parseTree(decodeXml(workbookXml, WORKBOOK_PART)).root, "sheets");
   if (!sheetsEl) throw new XlsxPatchError("the workbook lists no sheets");
@@ -540,7 +543,7 @@ export function readSheetLayout(bytes: Uint8Array): SheetLayout {
  * depend on how SheetJS reads shared formulas.
  */
 export function sharedFormulaTexts(bytes: Uint8Array, parts: (string | null)[]): Map<string, string>[] {
-  let files: Record<string, Uint8Array>;
+  let files: Map<string, Uint8Array>;
   try {
     files = readSome(bytes, parts.filter((p): p is string => p !== null));
   } catch {
@@ -548,7 +551,7 @@ export function sharedFormulaTexts(bytes: Uint8Array, parts: (string | null)[]):
   }
   return parts.map((part) => {
     const out = new Map<string, string>();
-    const data = part === null ? undefined : files[part];
+    const data = part === null ? undefined : files.get(part);
     if (!data) return out;
     try {
       // Most sheets have no shared formulas: look at the bytes first, so their XML is

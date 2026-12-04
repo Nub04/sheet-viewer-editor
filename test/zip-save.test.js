@@ -258,6 +258,36 @@ test("xlsx patch save produces an archive whose every entry checks out, in node 
   }
 });
 
+/**
+ * The same archive with a zip64 end locator before its end record. The fast
+ * reader (ZipPackage) refuses zip64, so the patch goes through fflate; fflate
+ * finds no zip64 record where the locator points and reads the archive as usual.
+ */
+function withZip64Locator(good) {
+  const v = new DataView(good.buffer, good.byteOffset, good.byteLength);
+  let eocd = good.length - 22;
+  while (v.getUint32(eocd, true) !== 0x06054b50) eocd--;
+  const locator = Buffer.alloc(20);
+  locator.writeUInt32LE(0x07064b50, 0);
+  return new Uint8Array(Buffer.concat([Buffer.from(good.subarray(0, eocd)), locator, Buffer.from(good.subarray(eocd))]));
+}
+
+for (const target of ["/constructor", "/toString"]) {
+  test(`xlsx patch through fflate does not take a missing part ${target} for an inherited member`, () => {
+    const entries = fx.entriesOf(fx.buildWorkbook());
+    const rels = "xl/_rels/workbook.xml.rels";
+    entries[rels] = strToU8(Buffer.from(entries[rels]).toString().replace('Target="styles.xml"', `Target="${target}"`));
+    const bytes = withZip64Locator(zipSync(entries, { level: 6 }));
+    const model = wb.parseModel(bytes, "xlsx");
+    model.sheets[0].cells[1][0] = "42";
+    const { bytes: out, warning } = wb.serializeModel(model);
+    // A styles part that is not there is no reason to rebuild the workbook from its values.
+    assert.equal(warning, undefined);
+    assert.deepEqual(verifyZip(out), Object.keys(entries));
+    assert.equal(wb.parseModel(out, "xlsx").sheets[0].cells[1][0], "42");
+  });
+}
+
 // ------------------------------------------------------------ CRC without zlib.crc32
 
 test("the table CRC used when zlib.crc32 is missing matches the native one and a bitwise one", () => {
