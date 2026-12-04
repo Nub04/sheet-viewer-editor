@@ -236,6 +236,13 @@ const LF = 0x0a;
  * Where each row of a delimited file sits in its text, so a save writes the
  * rows that were not edited exactly as they were: their quotes, line endings
  * and all. Offsets into the text the parse already made, not copies of it.
+ *
+ * What it costs: the decoded text stays alive as long as the document is
+ * open, plus 16 bytes per row (two offsets and one slot in `rows`). When
+ * fields are 13 or more characters, V8 cuts them as slices that keep the
+ * text alive anyway, so only the 16 bytes per row are extra. Shorter fields
+ * are copies, so the text is one more copy of the file: 50,000 rows of short
+ * fields (5.2 MB) keep 29.2 MB instead of 23.2 MB.
  */
 export interface DelimitedSource {
   text: string;
