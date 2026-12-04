@@ -507,6 +507,23 @@ test("a file read as Windows-1252 that also holds UTF-8 letters says so on open"
   assert.match(notes[0].message, /UTF-8/);
 });
 
+test("an edit Windows-1252 cannot hold, in a file that also holds UTF-8, keeps every other byte", async () => {
+  const s = await h.open(mixedFile(), "f.csv");
+  await s.edit(0, 0, 0, "日本");
+  h.fake.warnings.length = 0;
+  // The file would read differently when opened again: the save asks, and No writes nothing.
+  h.fake.answers.push(undefined);
+  await assert.rejects(s.provider.saveCustomDocument(s.doc), /cancel/i);
+  assert.deepEqual([...fsRead(s.file)], [...mixedFile()], "nothing written on No");
+  const asked = h.fake.warnings.filter((w) => w.modal);
+  assert.equal(asked.length, 1);
+  assert.match(asked[0].message, /opened again/);
+  // Yes: only the edited field changes; José stays C3 A9, not C3 83 C2 A9.
+  const out = Buffer.from(await s.save());
+  const want = Buffer.concat([Buffer.from("日本,José,Köln\nx,"), latin("\x93q\x94,\x96\n")]);
+  assert.equal(out.toString("hex"), want.toString("hex"));
+});
+
 test("a backup of such a file, restored and saved, writes the same bytes as a direct save", async () => {
   const s = await h.open(mixedFile(), "f.csv");
   await s.edit(0, 0, 0, "日本\u{1F600}");
@@ -516,5 +533,49 @@ test("a backup of such a file, restored and saved, writes the same bytes as a di
   assert.equal(Buffer.from(h.workbook.serializeModel(restored).bytes).toString("hex"), Buffer.from(direct).toString("hex"));
   const want = Buffer.concat([Buffer.from("日本\u{1F600},José,Köln\nx,"), latin("\x93q\x94,\x96\n")]);
   assert.equal(Buffer.from(direct).toString("hex"), want.toString("hex"));
+});
+
+test("a save after which the file would be read in another encoding asks first", async () => {
+  // Two UTF-8 letters and two stray bytes: read as UTF-8 with stray bytes.
+  const bytes = new Uint8Array(Buffer.concat([Buffer.from("a,José\nb,Köln\nc,"), latin("\x93\x94\n")]));
+  const s = await h.open(bytes, "f.csv");
+  assert.equal(s.doc.model.delimited.format.strayBytes, true);
+  // Without the José row the file has one UTF-8 letter and two stray bytes, and would read as Windows-1252.
+  await s.send({ type: "structural", sheet: 0, op: "delRow", index: 0 });
+  h.fake.warnings.length = 0;
+  h.fake.answers.push(undefined);
+  await assert.rejects(s.provider.saveCustomDocument(s.doc), /cancel/i);
+  assert.deepEqual([...fsRead(s.file)], [...bytes], "nothing written on No");
+  const asked = h.fake.warnings.filter((w) => w.modal);
+  assert.equal(asked.length, 1);
+  assert.match(asked[0].message, /Windows-1252/);
+  assert.match(asked[0].message, /B1/);
+  assert.match(asked[0].message, /KÃ¶ln/);
+});
+
+test("stray bytes an edit puts side by side are not saved silently as another character", async () => {
+  // é and ü are UTF-8; C3 and A9 are stray bytes with an x between them.
+  const bytes = new Uint8Array(Buffer.concat([Buffer.from("k,é,ü,"), latin("\xc3x\xa9\n")]));
+  const s = await h.open(bytes, "f.csv");
+  assert.equal(s.doc.model.sheets[0].cells[0][3], "\uDCC3x\uDCA9");
+  await s.edit(0, 0, 3, "\uDCC3\uDCA9");
+  h.fake.warnings.length = 0;
+  h.fake.answers.push(undefined);
+  await assert.rejects(s.provider.saveCustomDocument(s.doc), /cancel/i);
+  assert.deepEqual([...fsRead(s.file)], [...bytes], "nothing written on No");
+  const asked = h.fake.warnings.filter((w) => w.modal);
+  assert.equal(asked.length, 1);
+  assert.match(asked[0].message, /D1/);
+  assert.match(asked[0].message, /"é"/);
+});
+
+test("a save that reads back the same does not ask", async () => {
+  for (const bytes of [mixedFile(), new Uint8Array(Buffer.concat([Buffer.from("k,é,ü,"), latin("\x96\n")]))]) {
+    const s = await h.open(bytes, "f.csv");
+    await s.edit(0, 1, 0, "y");
+    h.fake.warnings.length = 0;
+    await s.save();
+    assert.equal(h.fake.warnings.filter((w) => w.modal).length, 0);
+  }
 });
 

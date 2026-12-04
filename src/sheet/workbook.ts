@@ -3,7 +3,7 @@
 // and loaded the first time a spreadsheet opens, so previews never load
 // SheetJS.
 import * as XLSX from "xlsx";
-import { parseDelimited, serializeDelimited, encodeText, representable, countStrayBytes, DelimitedFormat, DelimitedSource, TextEncodingName } from "./csv";
+import { parseDelimited, serializeDelimited, encodeText, decodeText, representable, countStrayBytes, DelimitedFormat, DelimitedSource, TextEncodingName } from "./csv";
 import { MatEdit, MatFile, MatVariable, matValueProblem, parseMat, writeMat } from "./mat";
 import { SheetMove, movedFormula } from "./formulaText";
 import {
@@ -183,6 +183,12 @@ export interface SerializeResult {
    * `bytes` is the file in UTF-8 instead. The save must ask first.
    */
   encodingWarning?: string;
+  /**
+   * Set when a CSV/TSV's `bytes` would not read back as the text that was
+   * saved: opened again, the file would be read in another encoding, or
+   * stray bytes would join into a character. The save must ask first.
+   */
+  rereadWarning?: string;
   /** The encoding `bytes` is in, when it is not the one the file was read in. */
   encoding?: TextEncodingName;
 }
@@ -1303,7 +1309,11 @@ function serializeDelimitedModel(model: Model): SerializeResult {
       "Excel and other spreadsheet programs that open it may run them as formulas."
     : undefined;
   const bytes = encodeText(text, encoding, format.bom, format.strayBytes, format.mixedUtf8);
-  if (bytes) return { bytes, sheetWarning, formulaTextWarning };
+  // Only a file whose encoding was a guess can read back otherwise; UTF-8 and UTF-16 files always read the same.
+  if (bytes) {
+    const rereadWarning = encoding === "windows-1252" || format.strayBytes ? rereadNote(bytes, text, format.bom, model) : undefined;
+    return { bytes, sheetWarning, formulaTextWarning, rereadWarning };
+  }
   const utf8 = encodeText(text, "utf-8", format.bom);
   if (!utf8) {
     const refs = unrepresentableCells(cells, "utf-8", format.strayBytes);
@@ -1323,6 +1333,45 @@ function serializeDelimitedModel(model: Model): SerializeResult {
       `Saving will write the whole file as UTF-8 instead, every character as the grid shows it, so check that its accented letters look right there; ` +
       `programs that expect ${ENCODING_NAMES[encoding]} may then show them wrongly.`,
   };
+}
+
+/** Text for the question to show, with each unpaired surrogate (a stray byte) as U+FFFD, the way the grid shows it. */
+function shown(text: string): string {
+  const short = text.length > 40 ? text.slice(0, 40) + "\u2026" : text;
+  return short.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "\ufffd");
+}
+
+/**
+ * Says how a CSV/TSV whose encoding was guessed would read when opened again,
+ * when that is not as `text` (with `bom`): the guess would come out another
+ * way, or stray bytes would join into a character. Undefined when it reads back the same.
+ */
+function rereadNote(bytes: Uint8Array, text: string, bom: boolean, model: Model): string | undefined {
+  const back = decodeText(bytes);
+  if (back.text === text && back.bom === bom) return undefined;
+  const delimiter = model.fileType === "tsv" ? "\t" : ",";
+  const rows = parseDelimited(bytes, delimiter).rows;
+  const cells = model.sheets[0]?.cells ?? [];
+  const refs: string[] = [];
+  let example = "";
+  for (let r = 0; r < Math.max(rows.length, cells.length); r++) {
+    const a = cells[r] ?? [];
+    const b = rows[r] ?? [];
+    for (let c = 0; c < Math.max(a.length, b.length); c++) {
+      if ((a[c] ?? "") === (b[c] ?? "")) continue;
+      const ref = XLSX.utils.encode_cell({ r, c });
+      if (!example) example = `, so ${ref} will show "${shown(b[c] ?? "")}" instead of "${shown(a[c] ?? "")}"`;
+      refs.push(ref);
+    }
+  }
+  const how = back.strayBytes
+    ? "UTF-8 with bytes that are not UTF-8"
+    : back.mixedUtf8
+      ? "Windows-1252 (it holds UTF-8 characters too)"
+      : ENCODING_NAMES[back.encoding];
+  const mark = back.bom && !bom ? ", and its first character will be taken for a byte order mark and dropped" : "";
+  const where = refs.length ? ` Cell(s) ${cellList(refs)} will read differently${example}.` : "";
+  return `When this file is opened again, it will not read as it does now: it will be read as ${how}${mark}.${where}`;
 }
 
 export function serializeModel(model: Model): SerializeResult {
