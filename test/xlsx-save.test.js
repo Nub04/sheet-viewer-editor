@@ -491,9 +491,9 @@ test("the row-insert question says what a rewrite keeps and what it drops", asyn
   const [asked] = h.fake.warnings.filter((w) => w.modal);
   // Each was checked by rewriting a workbook that had it.
   for (const kept of [/values/, /dates/, /formulas/, /defined names/]) assert.match(asked.message, kept);
-  for (const lost of [/number formats/, /column widths/, /merged cells/, /hidden .*sheets/, /comments/, /hyperlinks/, /charts/, /macros/]) {
-    assert.match(asked.message, lost);
-  }
+  const lost = [/number formats/, /column widths/, /merged cells/, /hidden .*sheets/, /autofilters/, /comments/, /hyperlinks/, /charts/, /macros/, /Array formulas/];
+  for (const what of lost) assert.match(asked.message, what);
+  assert.match(asked.message, /keeps only/);
   assert.doesNotMatch(asked.message, /drop its formatting, tables/);
 });
 

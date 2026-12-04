@@ -1308,12 +1308,16 @@ export function rewriteNote(fileType: FileType): string {
   if (formulas) kept.push("formulas");
   if (pkg) kept.push("defined names");
   const keptText = kept.length === 1 ? kept[0] : `${kept.slice(0, -1).join(", ")} and ${kept[kept.length - 1]}`;
+  // The rewrite writes cells, defined names and the 1904 date flag, nothing else.
   return (
-    `It keeps the sheets, their ${keptText}. ` +
-    "It drops other number formats, fonts, colours, borders, rich text, column widths, row heights, merged cells, " +
-    "hidden rows, columns and sheets (they become visible), frozen panes, comments, hyperlinks, data validation, " +
-    `conditional formatting, images, charts, tables, pivot tables${pkg ? "" : ", defined names"} and macros.` +
-    (formulas ? "" : " Formulas are saved as their last values.") +
+    `It keeps only the sheets, their ${keptText}. ` +
+    "Everything else is dropped, including other number formats, fonts, colours, borders, rich text, column widths, " +
+    "row heights, merged cells, hidden rows, columns and sheets (they become visible), frozen panes, autofilters, " +
+    "comments, hyperlinks, data validation, conditional formatting, sheet protection, print settings, outline groups, " +
+    `images, charts, tables, pivot tables${pkg ? "" : ", defined names"} and macros.` +
+    (formulas
+      ? " Array formulas become ordinary formulas, and the other cells of a multi-cell array keep only their values."
+      : " Formulas are saved as their last values.") +
     (fileType === "ods" ? " Error values without a formula are saved as text." : "")
   );
 }
