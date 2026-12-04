@@ -296,3 +296,23 @@ test(".mat: a long variable name survives a re-encode", async () => {
   assert.equal(readMat(await s.save())[0].name, name);
 });
 
+
+test(".mat: bytes after the last element (shorter than a tag) survive a no-edit save", async () => {
+  const bytes = concat([file(matrix("A", "double", [[1]])), new Uint8Array([1, 2, 3, 4, 5])]);
+  const s = await h.open(bytes, "a.mat");
+  await s.edit(0, 0, 0, "2");
+  await s.edit(0, 0, 0, "1");
+  const out = await s.save();
+  assert.equal(out.length, bytes.length, `${bytes.length - out.length} trailing bytes dropped`);
+  assert.ok(same(out, bytes));
+});
+
+test(".mat: bytes after the last element survive an edit of that element", async () => {
+  const tail = new Uint8Array([9, 8, 7]);
+  const bytes = concat([file(matrix("A", "double", [[1]])), tail]);
+  const s = await h.open(bytes, "a.mat");
+  await s.edit(0, 0, 0, "2");
+  const out = await s.save();
+  assert.ok(same(out.subarray(out.length - 3), tail));
+  assert.equal(readMat(out.subarray(0, out.length - 3))[0].values[0], 2);
+});

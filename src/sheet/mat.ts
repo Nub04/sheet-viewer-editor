@@ -95,6 +95,8 @@ export interface MatFile {
   header: Uint8Array;
   littleEndian: boolean;
   variables: MatVariable[];
+  /** Bytes after the last element, too few to hold a tag (MATLAB writes none). Written back as they were. */
+  tail: Uint8Array;
 }
 
 interface Tag {
@@ -322,7 +324,8 @@ export function parseMat(bytes: Uint8Array): MatFile {
     if (end <= off) break;
     off = end;
   }
-  return { header, littleEndian, variables };
+  const tail = off < bytes.length ? bytes.slice(off) : new Uint8Array(0);
+  return { header, littleEndian, variables, tail };
 }
 
 function unreadable(raw: Uint8Array, why: string): MatVariable {
@@ -547,5 +550,6 @@ function concat(parts: Uint8Array[]): Uint8Array {
 export function writeMat(file: MatFile, edited: Set<MatVariable>): Uint8Array {
   const parts = [file.header];
   for (const v of file.variables) parts.push(v.editable && edited.has(v) ? writeMatrix(file.littleEndian, v) : v.raw);
+  parts.push(file.tail);
   return concat(parts);
 }
