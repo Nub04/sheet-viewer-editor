@@ -211,6 +211,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         type: "init",
         fileType: doc.model.fileType,
         fileName: doc.uri.path.split("/").pop(),
+        date1904: doc.model.date1904,
         sheets: doc.model.sheets.map((s) => ({
           name: s.name,
           cells: s.cells,

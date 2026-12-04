@@ -657,3 +657,39 @@ test("formulas over error values: Save As .csv writes Excel's results", async ()
   const csv = Buffer.from(await s.saveAs("a.csv")).toString("utf8");
   assert.equal(csv.split("\n")[0], "#N/A,#DIV/0!,0,TRUE,TRUE,7");
 });
+
+// ------------------------------------------------------------ formulas over dates
+
+// In book(): D2 is 45000.99 shown as m/d/yyyy (a time the format hides), C3 45000.75 as m/d/yy h:mm, D3 0.75 as h:mm, C4 45000 as m/d/yyyy.
+async function datesWithFormulas(bytes = book()) {
+  const s = await h.open(bytes, "a.xlsx");
+  await s.edit(0, 6, 0, "=C4+1");
+  await s.edit(0, 6, 1, "=D2+1");
+  await s.edit(0, 6, 2, "=C3*24");
+  await s.edit(0, 6, 3, "=D3*24");
+  await s.edit(0, 6, 4, "=YEAR(C4)*10000+MONTH(C4)*100+DAY(C4)");
+  await s.edit(0, 6, 5, '=TEXT(C4,"yyyy-mm-dd")');
+  await s.edit(0, 6, 6, "=C4-DATE(2023,3,14)");
+  return s;
+}
+
+test("formulas over dates read the date's serial number: patched save, rewrite and Save As", async () => {
+  const s = await datesWithFormulas();
+  const want = [45001, 45001.99, 45000.75 * 24, 18, 20230315, "2023-03-15", 1];
+  const row = (ws) => want.map((_, c) => ws[XLSX.utils.encode_cell({ r: 6, c })]?.v);
+  const close = (got, label) => got.forEach((v, c) => (typeof want[c] === "number" ? assert.ok(Math.abs(v - want[c]) < 1e-6, `${label} col ${c}: ${v}`) : assert.equal(v, want[c], `${label} col ${c}`)));
+  close(row(sheetOf(await s.save())), "patch");
+  for (const type of ["xls", "xlsb", "ods"]) close(row(sheetOf(await s.saveAs(`b.${type}`))), type);
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  const ws = sheetOf(await s.save());
+  close(want.map((_, c) => ws[XLSX.utils.encode_cell({ r: 7, c })]?.v), "rewrite");
+  const csv = Buffer.from(await s.saveAs("c.csv")).toString("utf8").split("\n")[7];
+  assert.equal(csv, "45001,45001.99,1080018,18,20230315,2023-03-15,1");
+});
+
+test("formulas over dates in a 1904-based workbook count days from 1904", async () => {
+  // 43538 in the 1904 date system is 2023-03-15.
+  const s = await datesWithFormulas(book({ date1904: true, sheet: SHEET.replace("<v>45000</v>", "<v>43538</v>") }));
+  const ws = sheetOf(await s.save());
+  assert.deepEqual([ws.A7.v, ws.E7.v, ws.F7.v, ws.G7.v], [43539, 20230315, "2023-03-15", 1]);
+});

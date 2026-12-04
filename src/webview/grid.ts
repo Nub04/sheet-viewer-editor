@@ -14,7 +14,7 @@ interface Sheet {
   editable: boolean;
   note?: string;
   fc?: Record<string, [string, unknown]>;
-  /** Cells whose text is not what they hold (error values): flat [row, col, value] triples, row-major. */
+  /** Cells whose text is not what they hold (dates and error values): flat [row, col, value] triples, row-major. */
   kv?: number[];
   /** Each kv cell's text when the model arrived; a cell edited since is read as its new text. */
   kvTexts?: string[];
@@ -32,6 +32,7 @@ interface SheetFormulaGlobal {
     opts: {
       fallback: (si: number, r: number, c: number, raw: string) => unknown;
       kept: (si: number) => { kv: number[]; texts: string[] } | null;
+      date1904: boolean;
     },
   ): FormulaEngine;
   display(v: unknown): string;
@@ -69,6 +70,8 @@ let sheets: Sheet[] = [];
 let active = 0;
 let fileName = "";
 let fileType = "";
+/** Workbook dates count days from 1904-01-01, not 1900. */
+let date1904 = false;
 /** Selection anchor and active cell; the range spans both. */
 let anchor: Pos = { r: 0, c: 0 };
 let cursor: Pos = { r: 0, c: 0 };
@@ -119,6 +122,7 @@ function displayValue(r: number, c: number, raw: string): string {
         const s = sheets[si];
         return s?.kv && s.kvTexts ? { kv: s.kv, texts: s.kvTexts } : null;
       },
+      date1904,
     });
   }
   return window.SheetFormula!.display(engine.value(active, r, c));
@@ -958,6 +962,7 @@ window.addEventListener("message", (ev) => {
   engine = null;
   fileName = msg.fileName || "";
   fileType = msg.fileType || "";
+  date1904 = msg.date1904 === true;
   // CSV, TSV and .mat keep "=" as plain text.
   formulas = !["csv", "tsv", "mat"].includes(fileType) && !!window.SheetFormula;
   active = Math.max(0, Math.min(want, sheets.length - 1));

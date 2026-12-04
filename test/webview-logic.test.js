@@ -520,3 +520,14 @@ test("grid: formulas over a workbook's error values show Excel's results, and a 
   await dom.message({ type: "cells", sheet: 0, updates: [[0, 1, "4"]] });
   assert.deepEqual(shown(), ["4", "7", "TRUE", "FALSE"]);
 });
+
+test("grid: formulas over a workbook's dates read their serial numbers, in the 1904 date system too", async () => {
+  const { $, init, dom } = bootGrid({});
+  window.SheetFormula = require("../media/formula.js");
+  const cells = [["2023-03-15", "=A1+1", "=YEAR(A1)"]];
+  await init([{ name: "S1", cells, editable: true, kv: [0, 0, 45000] }]);
+  const shown = () => [1, 2].map((c) => $("grid").querySelector(`td[data-row="0"][data-col="${c}"]`).textContent);
+  assert.deepEqual(shown(), ["45001", "2023"]);
+  await dom.message({ type: "init", sheets: [{ name: "S1", cells, editable: true, kv: [0, 0, 43538] }], fileName: "f.xlsx", fileType: "xlsx", date1904: true });
+  assert.deepEqual(shown(), ["43539", "2023"]);
+});

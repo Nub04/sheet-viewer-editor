@@ -35,7 +35,7 @@ export interface KeptValues {
   texts: string[];
 }
 interface FormulaModule {
-  createEngine(sheets: Sheet[], opts: { fallback: Fallback; kept?: (sheet: number) => KeptValues | null }): FormulaEngine;
+  createEngine(sheets: Sheet[], opts: { fallback: Fallback; kept?: (sheet: number) => KeptValues | null; date1904?: boolean }): FormulaEngine;
   display(v: unknown): string;
   isFormula(s: unknown): s is string;
   XlErr: new (code: string) => { code: string };
@@ -503,16 +503,16 @@ function eachKept(
 }
 
 /**
- * Where the error values among the kept cells of `sheet` are now, as the
- * formula engine reads them: its text alone would make "#N/A" a string. Null
+ * Where the dates and error values among the kept cells of `sheet` are now,
+ * with their serial numbers and error codes, as the formula engine reads
+ * them: their text alone would make "2023-03-15" and "#N/A" strings. Null
  * for none. Built per engine; the grid gets `kv` with each model it is sent.
  */
 export function keptValues(sheet: Sheet | undefined): KeptValues | null {
   if (!sheet?.kept || sheet.kept.valueAt.length === 0) return null;
   const kv: number[] = [];
   const texts: string[] = [];
-  eachKept(sheet, null, (r, c, value, format, text) => {
-    if (format !== "") return;
+  eachKept(sheet, null, (r, c, value, _format, text) => {
     kv.push(r, c, value);
     texts.push(text);
   });
@@ -521,7 +521,7 @@ export function keptValues(sheet: Sheet | undefined): KeptValues | null {
 
 /** A formula engine over the model's cells, with Excel's stored results for functions it does not know. */
 function engineOf(model: Model): FormulaEngine {
-  return Formula.createEngine(model.sheets, { fallback: storedFallback(model), kept: (si) => keptValues(model.sheets[si]) });
+  return Formula.createEngine(model.sheets, { fallback: storedFallback(model), kept: (si) => keptValues(model.sheets[si]), date1904: model.date1904 });
 }
 
 /** "row:col" of the kept text cells of `sheet` that read like a formula ("=x") but are text, or null for none. */
