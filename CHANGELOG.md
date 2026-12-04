@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.3
+
+- The publisher is now `Nub04`, matching the GitHub account, instead of `Nub-04`. This changes the extension id to `Nub04.sheet-viewer-editor`, so VS Code treats it as a new extension: install this version, then uninstall the old copy listed under `Nub-04`. Settings are kept, since they are stored under the extension's setting names, not under the id.
+
 ## 0.5.2
 
 - Find marks matches that are already on screen as soon as you type. Before, the first match was selected but the highlights only appeared after scrolling. Found while testing on Windows.
