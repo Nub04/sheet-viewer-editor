@@ -1283,18 +1283,39 @@ export function serializeModel(model: Model): SerializeResult {
       truncated.length = 0;
       const warning =
         `Sheet Editor cannot keep the original formatting of this workbook (${err.message}), ` +
-        "so saving rewrites it from its cell values: styles, tables, charts, pivot tables, comments and macros are lost." +
+        `so saving rebuilds it from its cell values. ${rewriteNote(model.fileType)}` +
         lost;
       return { bytes: rewriteWorkbook(model, invalid, truncated, broken, textErrors), warning, ...notes() };
     }
   }
   const bytes = rewriteWorkbook(model, invalid, truncated, broken, textErrors);
   const warning = model.convertedFrom
-    ? `Saving the .${model.convertedFrom} workbook as .${model.fileType} rewrites it from its cell values, ` +
-      "so styles, tables, charts, pivot tables, comments and macros are not carried over." +
+    ? `Saving the .${model.convertedFrom} workbook as .${model.fileType} rebuilds it from its cell values. ${rewriteNote(model.fileType)}` +
       lost
     : undefined;
   return { bytes, warning, ...notes() };
+}
+
+/**
+ * What a rewrite from cell values (rewriteWorkbook) keeps and drops in a
+ * file of `fileType`, as checked by rewriting workbooks that had each.
+ */
+export function rewriteNote(fileType: FileType): string {
+  const pkg = fileType === "xlsx" || fileType === "xlsm";
+  // SheetJS writes formulas into .xlsx, .xlsm and .ods only, and defined names go into .xlsx and .xlsm only.
+  const formulas = pkg || fileType === "ods";
+  const kept = [`cell values (text, numbers, true/false, dates as dates${fileType === "ods" ? "" : " and error values"})`];
+  if (formulas) kept.push("formulas");
+  if (pkg) kept.push("defined names");
+  const keptText = kept.length === 1 ? kept[0] : `${kept.slice(0, -1).join(", ")} and ${kept[kept.length - 1]}`;
+  return (
+    `It keeps the sheets, their ${keptText}. ` +
+    "It drops other number formats, fonts, colours, borders, rich text, column widths, row heights, merged cells, " +
+    "hidden rows, columns and sheets (they become visible), frozen panes, comments, hyperlinks, data validation, " +
+    `conditional formatting, images, charts, tables, pivot tables${pkg ? "" : ", defined names"} and macros.` +
+    (formulas ? "" : " Formulas are saved as their last values.") +
+    (fileType === "ods" ? " Error values without a formula are saved as text." : "")
+  );
 }
 
 /** Warning text for cell text that was cut to Excel's limit. */

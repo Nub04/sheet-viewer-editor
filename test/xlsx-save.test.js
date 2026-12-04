@@ -436,3 +436,28 @@ test(".mat Save As .csv of a read-only variable is refused, not written as its n
   await assert.rejects(s.saveAs("ro.csv"), /"C"/);
   assert.equal(fs.readdirSync(h.tmp).some((f) => f.endsWith("-ro.csv")), false);
 });
+
+// ------------------------------------------------------------ what the rewrite warning says
+
+test("the row-insert question says what a rewrite keeps and what it drops", async () => {
+  h.fake.warnings.length = 0;
+  const s = await h.open(book(), "a.xlsx");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  const [asked] = h.fake.warnings.filter((w) => w.modal);
+  // Each was checked by rewriting a workbook that had it.
+  for (const kept of [/values/, /dates/, /formulas/, /defined names/]) assert.match(asked.message, kept);
+  for (const lost of [/number formats/, /column widths/, /merged cells/, /hidden .*sheets/, /comments/, /hyperlinks/, /charts/, /macros/]) {
+    assert.match(asked.message, lost);
+  }
+  assert.doesNotMatch(asked.message, /drop its formatting, tables/);
+});
+
+test("Save As .ods does not say defined names are kept, since only .xlsx and .xlsm get them", async () => {
+  h.fake.warnings.length = 0;
+  const s = await h.open(book(), "a.xlsx");
+  await s.saveAs("b.ods");
+  const [asked] = h.fake.warnings.filter((w) => w.modal);
+  assert.match(asked.message, /\.ods/);
+  assert.match(asked.message, /defined names/);
+  assert.doesNotMatch(asked.message, /keeps[^.]*defined names/);
+});

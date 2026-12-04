@@ -357,9 +357,8 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     if (probe.movesCells && doc.keepsPackage) {
       const what = op === "addRow" ? "Inserting a row" : op === "addCol" ? "Inserting a column" : op === "delRow" ? "Deleting a row" : "Deleting a column";
       const message =
-        `${what} here moves cells that the original workbook cannot follow. Saving will then rebuild ` +
-        `"${path.basename(doc.uri.path)}" from its cell values and drop its formatting, tables, charts, ` +
-        "pivot tables, comments and macros. Continue?";
+        `${what} here moves cells that the original workbook cannot follow, so saving will rebuild ` +
+        `"${path.basename(doc.uri.path)}" from its cell values. ${workbook().rewriteNote(doc.model.fileType)} Continue?`;
       if (!(await doc.confirmRewrite("rewrite", message, "Continue"))) return;
     }
     // The sheet may have changed while the question was open; plan the step on what is there now.
