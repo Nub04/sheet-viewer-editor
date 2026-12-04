@@ -1543,7 +1543,7 @@ function rewriteWorkbook(model: Model, invalid: string[], truncated: string[], b
         if (typeof v !== "string") rows[r][c] = { t: "s", v: packaged ? escapeEncodedUnderscores(text) : text };
       },
       (r, c, value, format) => {
-        if (format !== "") rows[r][c] = { t: "n", v: value, z: format };
+        if (format !== "") rows[r][c] = { t: "n", v: value, z: model.fileType === "ods" ? odsDateFormat(format) : format };
         // An .ods cell holds an error only as a formula's result: the error stays its text, and the save says so.
         else if (model.fileType === "ods") textErrors.push(`${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`);
         else rows[r][c] = { t: "e", v: value };
@@ -1562,6 +1562,41 @@ function rewriteWorkbook(model: Model, invalid: string[], truncated: string[], b
   const out = XLSX.write(wb, { type: "array", bookType: model.fileType as XLSX.BookType });
   return new Uint8Array(out);
 }
+
+/**
+ * A number format for a date or time that SheetJS's .ods writer still
+ * writes as a date or time. It does so only for a format that starts with
+ * y, m or d (lower case) or with h, m or s (optionally in brackets), after
+ * an optional quoted text, it reads only the first section, and it drops
+ * characters it does not know. Excel's locale tags ("[$-409]"), colours and
+ * conditions are dropped, the date codes lower-cased and other characters
+ * quoted; a format that then shows another kind of value, or
+ * that the writer still cannot read (such as an era year), becomes a plain
+ * date, time or date and time of the same kind, so the cell stays a date.
+ */
+function odsDateFormat(format: string): string {
+  let out = odsFormats.get(format);
+  if (out !== undefined) return out;
+  const kind = dateKind(format);
+  const first = /^(?:"[^"]*"|\\.|[^";\\])*/.exec(format)![0];
+  // Date codes and the characters the writer reads stay; other characters (spaces, commas, dashes) are
+  // quoted, since it drops them otherwise.
+  out = first
+    .replace(/\[(?![hms]+\])[^\]]*\]/gi, "")
+    .replace(/"[^"]*"|\\(.)|am\/pm|a\/p|\[[hms]+\]|s+\.0+|[ymdhs]+|[/:]|([^"])/gi, (t, escaped?: string, other?: string) =>
+      t[0] === '"' ? t : escaped !== undefined || other !== undefined ? (t.endsWith('"') ? "" : `"${escaped ?? other}"`) : t.toLowerCase(),
+    )
+    // One quoted run, not adjacent ones: the writer reads "" inside quotes as a quote mark.
+    .replace(/""/g, "");
+  if (dateKind(out) !== kind || !/^(?:"[^"]*")?(?:[ymd]|\[?[hms])/.test(out)) {
+    const time = kind & SECONDS ? "hh:mm:ss" : "hh:mm";
+    out = kind & ELAPSED ? "[h]:mm:ss" : kind & DATE_PART ? (kind & TIME_PART ? `yyyy/mm/dd" "${time}` : "yyyy/mm/dd") : time;
+  }
+  if (odsFormats.size > 1000) odsFormats.clear();
+  odsFormats.set(format, out);
+  return out;
+}
+const odsFormats = new Map<string, string>();
 
 /**
  * Convert a model for "Save As" to another format. A .csv or .tsv holds one

@@ -169,7 +169,9 @@ code --install-extension sheet-viewer-editor-0.5.2.vsix
   drops formatting, and in `.xls` and `.xlsb` saves formulas as their values; the
   extension asks once per file before such a save and says what is lost.
   A rebuild keeps each cell you did not edit as it was: text such as `007` stays
-  text, and dates stay dates with their date format. A cell you type
+  text, and dates stay dates with their date format (in `.ods`, the nearest
+  one it can hold: no locale tag, and a plain date or time where it has no
+  equivalent). A cell you type
   numeric-looking text into is stored as a number. Dates show as `2023-03-15`,
   `2023-03-15 18:00` or `18:00`, by their format, on the same day in every time
   zone. Save As `.csv` or `.tsv` writes the sheet on screen, and asks first when

@@ -355,6 +355,47 @@ test("Save As .xlsb, .xls and .ods keeps text that looks like a number, dates an
   }
 });
 
+test("Save As .ods keeps every date and time a date or time, whatever its number format", async () => {
+  // Excel's long and locale date styles start with a locale tag, which SheetJS's .ods writer cannot read.
+  const formats = [
+    "m/d/yyyy;@", "[$-409]m/d/yyyy", "[$-409]mmmm d, yyyy;@", "[$-F800]dddd\\,\\ mmmm\\ dd\\,\\ yyyy", "[$-x-sysdate]dddd, mmmm dd, yyyy",
+    "[$-F400]h:mm:ss\\ AM/PM", "[$-409]h:mm AM/PM;@", "[$-x-systime]h:mm:ss AM/PM", "[Red]m/d/yyyy", "MM/DD/YYYY", "YYYY-MM-DD",
+    "\\Q\\1 yyyy", "e/m/d", '[$-411]ggge"年"m"月"d"日"', '[DBNum1][$-804]yyyy"年"m"月"d"日"', "[<1]h:mm;d",
+    "d-mmm-yy", "yyyy-mm-dd hh:mm:ss", "[h]:mm:ss", "h:mm", '"Day "d',
+  ];
+  const values = [45001, 45001.75, 0.5];
+  const rows = formats.map((z) => values.map((v) => ({ t: "n", v, z })));
+  const src = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(src, XLSX.utils.aoa_to_sheet(rows), "S");
+  const s = await h.open(new Uint8Array(XLSX.write(src, { type: "array", bookType: "xlsx" })), "a.xlsx");
+  const out = await s.saveAs("b.ods");
+  const grid = s.doc.model.sheets[0].cells;
+  const back = h.workbook.parseModel(out, "ods").sheets[0].cells;
+  const ws = sheetOf(out);
+  formats.forEach((z, r) =>
+    values.forEach((v, c) => {
+      const cell = ws[XLSX.utils.encode_cell({ r, c })];
+      assert.equal(back[r][c], grid[r][c], `${z} ${v}: the grid text`);
+      assert.ok(XLSX.SSF.is_date(cell.z), `${z} ${v} is written with ${cell.z}, not a date format`);
+      assert.ok(Math.abs(cell.v - v) < 1e-9, `${z} ${v} reads back as ${cell.v}`);
+    }),
+  );
+  // The .ods reopened, edited and saved in place: its formats are now as SheetJS reads them from .ods.
+  const again = await h.open(out, "b.ods");
+  await again.edit(0, formats.length, 0, "1");
+  const out2 = await again.save();
+  const back2 = h.workbook.parseModel(out2, "ods").sheets[0].cells;
+  const ws2 = sheetOf(out2);
+  formats.forEach((z, r) =>
+    values.forEach((v, c) => {
+      const cell = ws2[XLSX.utils.encode_cell({ r, c })];
+      assert.equal(back2[r][c], grid[r][c], `${z} ${v}: the grid text after a second save`);
+      assert.ok(XLSX.SSF.is_date(cell.z), `${z} ${v} is written with ${cell.z} after a second save`);
+      assert.ok(Math.abs(cell.v - v) < 1e-9, `${z} ${v} reads back as ${cell.v} after a second save`);
+    }),
+  );
+});
+
 test("an .ods saved after an edit keeps its other cells' types", async () => {
   const src = XLSX.utils.aoa_to_sheet([[{ t: "s", v: "007" }, { t: "s", v: "TRUE" }, { t: "n", v: 45000, z: "yyyy-mm-dd" }, { t: "n", v: 1 }]]);
   const book2 = XLSX.utils.book_new();
