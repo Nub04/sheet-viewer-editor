@@ -30,12 +30,13 @@ const SST = [
   "<si><t>=not a formula</t></si>",
   "<si><t>TRUE</t></si>",
   "<si><t>1e5</t></si>",
+  "<si><t>=A1 note</t></si>",
 ];
 
 // Styles: 1 = m/d/yy h:mm (22), 2 = text (49), 3 = m/d/yyyy (14), 4 = h:mm (20), 5 = [h]:mm:ss (46), 6 = h:mm:ss (21).
-const SHEET = `${DECL}<worksheet xmlns="${MAIN}" xmlns:r="${RELS}"><dimension ref="A1:D6"/><sheetData>
+const SHEET = `${DECL}<worksheet xmlns="${MAIN}" xmlns:r="${RELS}"><dimension ref="A1:E6"/><sheetData>
 <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c></row>
-<row r="2"><c r="A2" t="s" s="2"><v>3</v></c><c r="B2" t="s" s="2"><v>4</v></c><c r="C2" t="s"><v>5</v></c><c r="D2" s="3"><v>45000.99</v></c></row>
+<row r="2"><c r="A2" t="s" s="2"><v>3</v></c><c r="B2" t="s" s="2"><v>4</v></c><c r="C2" t="s"><v>5</v></c><c r="D2" s="3"><v>45000.99</v></c><c r="E2" t="s"><v>8</v></c></row>
 <row r="3"><c r="A3" t="s"><v>6</v></c><c r="B3" t="s"><v>7</v></c><c r="C3" s="1"><v>45000.75</v></c><c r="D3" s="4"><v>0.75</v></c></row>
 <row r="4"><c r="A4"><v>1</v></c><c r="B4"><f t="shared" ref="B4:B6" si="0">A4*10</f><v>10</v></c><c r="C4" s="3"><v>45000</v></c><c r="D4" t="e"><v>#N/A</v></c></row>
 <row r="5"><c r="A5"><v>2</v></c><c r="B5"><f t="shared" si="0"/><v>20</v></c><c r="C5" s="3"><f>FAKEFN(A5)</f><v>45001</v></c></row>
@@ -162,5 +163,187 @@ test("text in a date-formatted cell reads as its text", () => {
 test("xlsx Save As .csv keeps the time of a date-time", async () => {
   const s = await h.open(book(), "a.xlsx");
   const csv = Buffer.from(await s.saveAs("a.csv")).toString("utf8");
-  assert.equal(csv.split("\n")[2], "TRUE,1e5,2023-03-15 18:00,18:00", `the date-time row was written as: ${csv.split("\n")[2]}`);
+  assert.equal(csv.split("\n")[2], "TRUE,1e5,2023-03-15 18:00,18:00,", `the date-time row was written as: ${csv.split("\n")[2]}`);
+});
+
+// ------------------------------------------------------------ the rewrite path (after a row insert)
+
+/** Open `bytes`, run `ops` (webview messages) and save; returns the saved first sheet and the session. */
+async function rewritten(ops = [{ type: "structural", sheet: 0, op: "addRow", index: 0 }], bytes = book(), name = "a.xlsx") {
+  const s = await h.open(bytes, name);
+  // The stub answers "Continue" to the formatting question.
+  for (const op of ops) await s.send(op);
+  return { ws: sheetOf(await s.save()), s };
+}
+
+test("xlsx rewrite after a row insert: text that looks like a number keeps its leading zeros", async () => {
+  const { ws } = await rewritten();
+  assert.equal(ws.A3.t, "s", `A3 ("007") was written as type ${ws.A3.t} value ${ws.A3.v}`);
+  assert.equal(ws.A3.v, "007");
+});
+
+test("xlsx rewrite after a row insert: a 20-digit ID stored as text keeps every digit", async () => {
+  const { ws } = await rewritten();
+  assert.equal(ws.B3.t, "s");
+  assert.equal(ws.B3.v, "12345678901234567890", `B3 became ${ws.B3.t}:${ws.B3.v}`);
+});
+
+test("xlsx rewrite after a row insert: text that starts with = stays text, not a formula", async () => {
+  const { ws } = await rewritten();
+  assert.equal(ws.C3.f, undefined, `C3 became the formula =${ws.C3.f} with value ${ws.C3.v}`);
+  assert.equal(ws.C3.v, "=not a formula");
+  // Text that reads like a reference is not moved with the rows either.
+  assert.equal(ws.E3.f, undefined);
+  assert.equal(ws.E3.v, "=A1 note");
+});
+
+test("xlsx rewrite after a row insert: the text TRUE and 1e5 stay text", async () => {
+  const { ws } = await rewritten();
+  assert.equal(ws.A4.t, "s", `A4 ("TRUE") became ${ws.A4.t}:${ws.A4.v}`);
+  assert.equal(ws.A4.v, "TRUE");
+  assert.equal(ws.B4.t, "s", `B4 ("1e5") became ${ws.B4.t}:${ws.B4.v}`);
+  assert.equal(ws.B4.v, "1e5");
+});
+
+test("xlsx rewrite after a row insert: dates, date-times and times stay serial numbers with their number format", async () => {
+  const { ws } = await rewritten();
+  const before = sheetOf(book());
+  // Each cell one row down from where it was: numFmt 22, 14, 20 and 14.
+  const cells = { C4: ["C3", 45000.75], D3: ["D2", 45000.99], D4: ["D3", 0.75], C5: ["C4", 45000] };
+  for (const [ref, [was, v]] of Object.entries(cells)) {
+    assert.equal(ws[ref].t, "n", `${ref} became ${ws[ref].t}:${ws[ref].v}`);
+    assert.equal(ws[ref].v, v, ref);
+    assert.equal(ws[ref].z, before[was].z, ref);
+  }
+});
+
+test("xlsx rewrite after a row insert: an error value stays an error", async () => {
+  const { ws, s } = await rewritten();
+  assert.equal(s.doc.model.sheets[0].cells[4][3], "#N/A", "the grid shows the error");
+  assert.equal(ws.D5.t, "e", `D5 became ${ws.D5.t}:${ws.D5.v}`);
+  assert.equal(ws.D5.w, "#N/A");
+});
+
+test("xlsx rewrite after a row insert: text with leading and trailing spaces and rich text keep their text", async () => {
+  const { ws } = await rewritten();
+  assert.equal(ws.C2.v, "  padded  ");
+  assert.equal(ws.B2.v, "Bold and plain");
+  assert.equal(ws.B7.f, "A7*10", "shared formula dependent moved with its row");
+});
+
+test("xlsx rewrite: cells the user edited are read as typed, cells cleared stay cleared", async () => {
+  const { ws } = await rewritten([
+    { type: "structural", sheet: 0, op: "addRow", index: 0 },
+    { type: "editCell", sheet: 0, row: 2, col: 0, value: "008" }, // was "007"
+    { type: "editCell", sheet: 0, row: 3, col: 0, value: "FALSE" }, // was the text TRUE
+    { type: "editCell", sheet: 0, row: 4, col: 3, value: "" }, // was #N/A
+    { type: "editCell", sheet: 0, row: 3, col: 2, value: "2023-03-15" }, // was a date-time
+  ]);
+  assert.deepEqual([ws.A3.t, ws.A3.v], ["n", 8]);
+  assert.deepEqual([ws.A4.t, ws.A4.v], ["b", false]);
+  assert.equal(ws.D5, undefined);
+  assert.deepEqual([ws.C4.t, ws.C4.v], ["s", "2023-03-15"]);
+});
+
+test("xlsx rewrite after column and row moves, undo included: each kept cell follows its column and row", async () => {
+  const { ws } = await rewritten([
+    { type: "structural", sheet: 0, op: "delCol", index: 0 }, // A goes; B -> A
+    { type: "structural", sheet: 0, op: "addRow", index: 1 }, // a row above row 2
+    { type: "structural", sheet: 0, op: "addCol", index: 1 }, // a column before B
+    { type: "structural", sheet: 0, op: "delRow", index: 0 }, // row 1 goes
+  ]);
+  // "12345678901234567890" was B2: column A deleted -> A2, a row inserted above -> A3, row 1 deleted -> A2.
+  assert.deepEqual([ws.A2.t, ws.A2.v], ["s", "12345678901234567890"]);
+  // "1e5" was B3 -> A3 -> A4 -> A3. "=not a formula" was C2 -> B2 -> B3 -> C3 -> C2.
+  assert.deepEqual([ws.A3.t, ws.A3.v], ["s", "1e5"]);
+  assert.deepEqual([ws.C2.t, ws.C2.v, ws.C2.f], ["s", "=not a formula", undefined]);
+  // The date-time was C3 -> B3 -> B4 -> C4 -> C3.
+  assert.deepEqual([ws.C3.t, ws.C3.v, ws.C3.z], ["n", 45000.75, "m/d/yy h:mm"]);
+});
+
+test("xlsx rewrite: an insert and its undo, then another insert, keep every cell's type", async () => {
+  const s = await h.open(book(), "a.xlsx");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  s.undo();
+  await s.send({ type: "structural", sheet: 0, op: "addCol", index: 0 });
+  const ws = sheetOf(await s.save());
+  assert.deepEqual([ws.B2.t, ws.B2.v], ["s", "007"]);
+  assert.deepEqual([ws.D3.t, ws.D3.v], ["n", 45000.75]);
+});
+
+test("xlsx rewrite of a hot-exit backup taken after a row insert keeps every cell's type", async () => {
+  const s = await h.open(book(), "a.xlsx");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  const restored = h.workbook.parseModel(h.workbook.backupBytes(s.doc.model), "xlsx");
+  const ws = sheetOf(h.workbook.serializeModel(restored).bytes);
+  assert.deepEqual([ws.A3.t, ws.A3.v], ["s", "007"]);
+  assert.deepEqual([ws.C4.t, ws.C4.v], ["n", 45000.75]);
+  assert.deepEqual([ws.D5.t, ws.D5.w], ["e", "#N/A"]);
+});
+
+test("a 1904-based workbook rewritten after a row insert keeps its dates", async () => {
+  const bytes = book({ date1904: true, sheet: SHEET.replace("<v>45000</v>", "<v>43538</v>") });
+  const s = await h.open(bytes, "a.xlsx");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  const out = await s.save();
+  const wb = XLSX.read(out, { type: "array", cellNF: true });
+  assert.equal(wb.Workbook?.WBProps?.date1904, true);
+  assert.equal(XLSX.SSF.format("yyyy-mm-dd", wb.Sheets.Data.C5.v, { date1904: true }), "2023-03-15");
+});
+
+test("Save As .xlsb, .xls and .ods keeps text that looks like a number, dates and errors", async () => {
+  for (const type of ["xlsb", "xls", "ods"]) {
+    h.fake.warnings.length = 0;
+    const s = await h.open(book(), "a.xlsx");
+    const ws = sheetOf(await s.saveAs(`b.${type}`));
+    assert.deepEqual([ws.A2.t, ws.A2.v], ["s", "007"], type);
+    assert.deepEqual([ws.B3.t, ws.B3.v], ["s", "1e5"], type);
+    assert.deepEqual([ws.C3.t, ws.C3.v], ["n", 45000.75], type);
+    if (type === "ods") {
+      // .ods cannot hold an error value without a formula: it is written as its text, and the save says so.
+      assert.deepEqual([ws.D4.t, ws.D4.v], ["s", "#N/A"], type);
+      assert.ok(h.fake.warnings.some((w) => /D4/.test(w.message) && /error/.test(w.message)), "the save names the error cell");
+    } else {
+      assert.deepEqual([ws.D4.t, ws.D4.w], ["e", "#N/A"], type);
+    }
+  }
+});
+
+test("an .ods saved after an edit keeps its other cells' types", async () => {
+  const src = XLSX.utils.aoa_to_sheet([[{ t: "s", v: "007" }, { t: "s", v: "TRUE" }, { t: "n", v: 45000, z: "yyyy-mm-dd" }, { t: "n", v: 1 }]]);
+  const book2 = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book2, src, "S");
+  const s = await h.open(new Uint8Array(XLSX.write(book2, { type: "array", bookType: "ods" })), "a.ods");
+  await s.edit(0, 0, 3, "2");
+  const ws = sheetOf(await s.save());
+  assert.deepEqual([ws.A1.t, ws.A1.v], ["s", "007"]);
+  assert.deepEqual([ws.B1.t, ws.B1.v], ["s", "TRUE"]);
+  assert.deepEqual([ws.C1.t, ws.C1.v], ["n", 45000]);
+  assert.deepEqual([ws.D1.t, ws.D1.v], ["n", 2]);
+});
+
+test("Save As .csv writes text that starts with = as its text, not as a formula result", async () => {
+  const s = await h.open(book(), "a.xlsx");
+  const csv = Buffer.from(await s.saveAs("a.csv")).toString("utf8");
+  assert.equal(csv.split("\n")[1], "007,12345678901234567890,=not a formula,2023-03-15,=A1 note");
+});
+
+test("a backup that does not say where rows moved is restored, and its rewrite says text may be saved as numbers", async () => {
+  const s = await h.open(book(), "a.xlsx");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  // A backup as an older version wrote it: no "moves".
+  const backup = h.workbook.backupBytes(s.doc.model);
+  const view = new DataView(backup.buffer, backup.byteOffset, backup.byteLength);
+  const length = view.getUint32(8, true);
+  const json = JSON.parse(Buffer.from(backup.subarray(12, 12 + length)).toString("utf8"));
+  for (const sheet of json.sheets) delete sheet.moves;
+  const text = Buffer.from(JSON.stringify(json));
+  const old = new Uint8Array(12 + text.length + backup.length - 12 - length);
+  old.set(backup.subarray(0, 8));
+  new DataView(old.buffer).setUint32(8, text.length, true);
+  old.set(text, 12);
+  old.set(backup.subarray(12 + length), 12 + text.length);
+  const result = h.workbook.serializeModel(h.workbook.parseModel(old, "xlsx"));
+  assert.match(result.warning, /restored/);
+  assert.equal(sheetOf(result.bytes).A1, undefined, "the inserted row is still there");
 });

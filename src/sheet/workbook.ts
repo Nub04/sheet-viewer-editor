@@ -61,6 +61,35 @@ export interface Sheet {
    * insert or delete the user made.
    */
   moves?: SheetMove[];
+  /**
+   * The cells a rewrite cannot write back from their text alone (see
+   * KeptCells), so it writes them as they were while their text is unchanged.
+   */
+  kept?: KeptCells;
+}
+
+/**
+ * The cells of a workbook sheet whose text does not say what they hold: text
+ * that a rewrite would read as a number, TRUE/FALSE or a formula ("007",
+ * "1e5", "=x"), dates, which the grid shows as text, and error values. Only
+ * these few are listed, by where they were when the file was opened; every
+ * other cell is written back from its text. The texts are the grid's own
+ * strings, not copies.
+ */
+export interface KeptCells {
+  /** Width of the sheet as opened: a cell's position is row * width + col. */
+  width: number;
+  /** Text cells: position and text. */
+  textAt: Uint32Array | Float64Array;
+  text: string[];
+  /** Dates and error values: position and grid text. */
+  valueAt: Uint32Array | Float64Array;
+  valueText: string[];
+  /** The serial number of a date, or an error's code. */
+  value: Float64Array;
+  /** Index into `formats` of a date's number format; 0 ("") for an error. */
+  format: Uint16Array | Uint32Array;
+  formats: string[];
 }
 
 /** A defined name as SheetJS reads and writes it. */
@@ -103,6 +132,10 @@ export interface Model {
   convertedFrom?: FileType;
   /** The workbook's defined names, carried into a rewrite and adjusted by row and column moves. */
   names?: DefinedName[];
+  /** Dates count from 1904, not 1900; a rewrite says so too, so its date serials mean the same days. */
+  date1904?: boolean;
+  /** Set when a restored backup did not say where rows and columns moved, so cells kept as they were (see KeptCells) are not known. */
+  keptLost?: boolean;
 }
 
 /** The bytes to write, plus warnings for formatting that was dropped and formulas saved as text. */
@@ -114,6 +147,8 @@ export interface SerializeResult {
   formulaWarning?: string;
   /** Set when cell text was cut to the length Excel can hold. */
   textWarning?: string;
+  /** Set when cells were saved as text because the format cannot hold their value. */
+  valueWarning?: string;
   /**
    * Set when cells hold an unpaired surrogate (a stray byte of a UTF-8 file,
    * or a broken character) that the format cannot store, so `bytes` has
@@ -308,35 +343,154 @@ function cellText(cell: XLSX.CellObject, dates: DateTexts): string {
     case "d":
       // Not made with cellDates off; the UTC day is the stored one.
       return v instanceof Date ? (isNaN(v.getTime()) ? "" : v.toISOString().slice(0, 10)) : String(v ?? "");
+    case "e":
+      return cell.w || errorName(v as number);
     default:
-      // Error values and empty (styled) cells read as blank.
+      // Empty (styled) cells read as blank.
       return "";
   }
+}
+
+let errorNames: Map<number, string> | undefined;
+/** Excel's text for an error code, such as "#N/A" for 42. */
+function errorName(code: number): string {
+  errorNames ??= new Map(Object.entries(Formula.ERRCODES).map(([name, n]) => [n, name]));
+  return errorNames.get(code) ?? "#VALUE!";
+}
+
+/** True for the characters String.prototype.trim() removes, and other control characters. */
+function isSpace(ch: number): boolean {
+  return ch <= 32 || ch === 0xa0 || ch === 0x1680 || (ch >= 0x2000 && ch <= 0x200a) || ch === 0x2028 || ch === 0x2029 || ch === 0x202f || ch === 0x205f || ch === 0x3000 || ch === 0xfeff;
+}
+
+/** True when a rewrite would not write `text` back as text: typedValue() reads it as a number or TRUE/FALSE, or it reads as a formula. */
+function retyped(text: string): boolean {
+  const n = text.length;
+  if (n === 0) return false;
+  const a = text.charCodeAt(0);
+  // Only text that starts with a digit, "-", T, t, F, f or "=", or starts or ends with a space, can be.
+  const maybe = (a >= 48 && a <= 57) || a === 45 || a === 61 || a === 84 || a === 116 || a === 70 || a === 102 || isSpace(a) || isSpace(text.charCodeAt(n - 1));
+  return maybe && (Formula.isFormula(text) || typeof typedValue(text) !== "string");
 }
 
 /**
  * The grid of a sheet read with `dense: true`: every row from row 1 to the
  * end of the used range, each as wide as the range from column A. Built from
  * the cells directly (not sheet_to_json, which turns date-formatted numbers
- * into local-time Dates).
+ * into local-time Dates). Also lists the cells a rewrite must keep (see
+ * KeptCells), or none.
  */
-function gridOf(ws: XLSX.WorkSheet, data: (XLSX.CellObject | undefined)[][], dates: DateTexts): string[][] {
+function gridOf(ws: XLSX.WorkSheet, data: (XLSX.CellObject | undefined)[][], dates: DateTexts): { cells: string[][]; kept?: KeptCells } {
   const ref = ws["!ref"];
-  if (!ref) return [];
+  if (!ref) return { cells: [] };
   const end = XLSX.utils.decode_range(ref).e;
   const width = Math.max(1, end.c + 1);
   const cells: string[][] = new Array(end.r + 1);
+  // Gathered in plain arrays, then kept in exact-size typed arrays.
+  const textAt: number[] = [];
+  const text: string[] = [];
+  const valueAt: number[] = [];
+  const valueText: string[] = [];
+  const value: number[] = [];
+  const format: number[] = [];
+  const formats = new Map<string, number>([["", 0]]);
   for (let r = 0; r <= end.r; r++) {
     // Sized up front: a pushed row keeps spare capacity for its whole life.
     const out: string[] = new Array(width);
     const row = data[r];
     for (let c = 0; c < width; c++) {
       const cell = row ? row[c] : undefined;
-      out[c] = cell && cell.v != null ? cellText(cell, dates) : "";
+      if (!cell || cell.v == null) {
+        out[c] = "";
+        continue;
+      }
+      const t = cellText(cell, dates);
+      out[c] = t;
+      // A formula is written from its text.
+      if (cell.f) continue;
+      if (cell.t === "s") {
+        if (retyped(t)) {
+          textAt.push(r * width + c);
+          text.push(t);
+        }
+      } else if (cell.t === "e" || (cell.t === "n" && dateKind(cell.z as string | undefined))) {
+        valueAt.push(r * width + c);
+        valueText.push(t);
+        value.push(cell.v as number);
+        const z = cell.t === "e" ? "" : (cell.z as string);
+        let index = formats.get(z);
+        if (index === undefined) formats.set(z, (index = formats.size));
+        format.push(index);
+      }
     }
     cells[r] = out;
   }
-  return cells;
+  if (textAt.length + valueAt.length === 0) return { cells };
+  // Positions fit 32 bits unless the sheet is over 4 billion cells (Excel's limit is 2^34).
+  const At = (end.r + 1) * width <= 0xffffffff ? Uint32Array : Float64Array;
+  return {
+    cells,
+    kept: {
+      width,
+      textAt: At.from(textAt),
+      text: text.slice(),
+      valueAt: At.from(valueAt),
+      valueText: valueText.slice(),
+      value: Float64Array.from(value),
+      format: formats.size <= 0xffff ? Uint16Array.from(format) : Uint32Array.from(format),
+      formats: [...formats.keys()],
+    },
+  };
+}
+
+/** Where row or column `pos` (as opened) is after `moves`, or -1 once it was deleted. */
+function follow(pos: number, moves: readonly SheetMove[], axis: "row" | "col"): number {
+  for (const m of moves) {
+    if (m.axis !== axis) continue;
+    if (m.insert) {
+      if (pos >= m.at) pos++;
+    } else if (pos === m.at) return -1;
+    else if (pos > m.at) pos--;
+  }
+  return pos;
+}
+
+/**
+ * Visit the kept cells of `sheet` (see KeptCells) that still hold the text
+ * they were opened with, where they are now: `onText` for text, `onValue`
+ * for dates and errors. A cell whose text changed was edited and is not
+ * visited. `extra` is a move already made on the grid but not yet logged.
+ */
+function eachKept(
+  sheet: Sheet,
+  onText: ((r: number, c: number, text: string) => void) | null,
+  onValue: ((r: number, c: number, value: number, format: string, text: string) => void) | null,
+  extra?: SheetMove,
+): void {
+  const kept = sheet.kept;
+  if (!kept) return;
+  const moves = extra ? [...(sheet.moves ?? []), extra] : sheet.moves ?? [];
+  const cells = sheet.cells;
+  const visit = (at: number, text: string, then: (r: number, c: number) => void) => {
+    const r0 = Math.floor(at / kept.width);
+    const r = moves.length ? follow(r0, moves, "row") : r0;
+    const c = moves.length ? follow(at - r0 * kept.width, moves, "col") : at - r0 * kept.width;
+    if (r >= 0 && c >= 0 && cells[r]?.[c] === text) then(r, c);
+  };
+  if (onText) for (let i = 0; i < kept.textAt.length; i++) visit(kept.textAt[i], kept.text[i], (r, c) => onText(r, c, kept.text[i]));
+  if (onValue) {
+    for (let i = 0; i < kept.valueAt.length; i++) {
+      visit(kept.valueAt[i], kept.valueText[i], (r, c) => onValue(r, c, kept.value[i], kept.formats[kept.format[i]], kept.valueText[i]));
+    }
+  }
+}
+
+/** "row:col" of the kept text cells of `sheet` that read like a formula ("=x") but are text, or null for none. */
+function textNotFormulas(sheet: Sheet | undefined, extra?: SheetMove): Set<string> | null {
+  if (!sheet?.kept || !sheet.kept.text.some((t) => t.charCodeAt(0) === 61)) return null;
+  const out = new Set<string>();
+  eachKept(sheet, (r, c, text) => void (Formula.isFormula(text) && out.add(`${r}:${c}`)), null, extra);
+  return out;
 }
 
 /** Prefix of a hot-exit backup of an .xlsx/.xlsm; see backupBytes(). */
@@ -424,7 +578,8 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
   // Dense sheets (rows of cell arrays) read faster and use less memory than one key per cell.
   // Dates stay serial numbers (cellDates off) and keep their number format (cellNF), so they read the same in every time zone.
   const wb = XLSX.read(bytes, { type: "array", cellDates: false, cellNF: true, xlfn: true, dense: true } as XLSX.ParsingOptions);
-  const dates = new DateTexts(!!wb.Workbook?.WBProps?.date1904);
+  const date1904 = !!wb.Workbook?.WBProps?.date1904;
+  const dates = new DateTexts(date1904);
   const { layout, error: layoutError } = readLayout(bytes, fileType);
   // SheetJS shifts shared-formula text wrongly when it contains string literals or
   // sheet names that look like cell references, so dependents are read from the XML.
@@ -434,7 +589,7 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
     const ws = wb.Sheets[name];
     const data = denseRows(ws);
     // Starts at A1 even if the used range doesn't, so references stay right.
-    const cells = gridOf(ws, data, dates);
+    const { cells, kept } = gridOf(ws, data, dates);
     const fc: Record<string, [string, unknown]> = {};
     const rawFormulas = new Map<string, string>();
     const setFormula = (r: number, c: number, text: string, cell: XLSX.CellObject | undefined) => {
@@ -458,13 +613,16 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
       setFormula(r, c, text, data[r]?.[c]);
     }
     formulas.push(rawFormulas);
-    return { name, cells, editable: true, fc };
+    const sheet: Sheet = { name, cells, editable: true, fc };
+    if (kept) sheet.kept = kept;
+    return sheet;
   });
   // SheetJS holds the last shared-string table in a module variable until the next read.
   const strings = (wb as { Strings?: unknown }).Strings;
   if (Array.isArray(strings)) strings.length = 0;
   if (sheets.length === 0) sheets.push({ name: "Sheet1", cells: [[""]], editable: true });
   const model: Model = { fileType, sheets };
+  if (date1904) model.date1904 = true;
   const names = definedNames(wb);
   if (names.length > 0) model.names = names;
   if (fileType === "xlsx" || fileType === "xlsm") {
@@ -546,7 +704,8 @@ export function backupBytes(model: Model): Uint8Array {
   if (!source || source.fileType !== model.fileType) return serializeModel(model).bytes;
   const json = new TextEncoder().encode(
     // Defined names are saved too: a row or column move adjusts them, and the package still holds the old ones.
-    JSON.stringify({ sheets: model.sheets.map((s) => ({ cells: s.cells, shifts: s.shifts ?? 0 })), names: model.names }),
+    // The moves too: they say where each cell the rewrite keeps (see KeptCells) is now.
+    JSON.stringify({ sheets: model.sheets.map((s) => ({ cells: s.cells, shifts: s.shifts ?? 0, moves: s.moves ?? [] })), names: model.names }),
   );
   const out = new Uint8Array(BACKUP_HEADER_BYTES + json.length + source.bytes.length);
   out.set(BACKUP_MAGIC, 0);
@@ -573,10 +732,18 @@ function parseBackup(bytes: Uint8Array, fileType: "xlsx" | "xlsm"): Model {
   if (!Array.isArray(savedSheets) || savedSheets.length !== model.sheets.length) {
     throw new Error("This Sheet Editor backup does not match its file and cannot be restored.");
   }
-  savedSheets.forEach((entry: { cells?: unknown; shifts?: unknown }, i) => {
+  savedSheets.forEach((entry: { cells?: unknown; shifts?: unknown; moves?: unknown }, i) => {
     if (!isGrid(entry?.cells)) throw new Error("This Sheet Editor backup is damaged and cannot be restored.");
-    model.sheets[i].cells = entry.cells;
-    if (typeof entry.shifts === "number" && entry.shifts > 0) model.sheets[i].shifts = entry.shifts;
+    const sheet = model.sheets[i];
+    sheet.cells = entry.cells;
+    if (typeof entry.shifts === "number" && entry.shifts > 0) sheet.shifts = entry.shifts;
+    if (isMoves(entry.moves)) {
+      if (entry.moves.length > 0) sheet.moves = entry.moves.map((m) => ({ axis: m.axis, at: m.at, insert: m.insert }));
+    } else if (sheet.shifts) {
+      // A backup that does not say where rows and columns moved: the kept cells cannot be found.
+      sheet.kept = undefined;
+      model.keptLost = true;
+    }
   });
   const names = (saved as { names?: unknown }).names;
   if (Array.isArray(names) && names.every((n) => typeof n?.Name === "string" && typeof n?.Ref === "string")) {
@@ -588,6 +755,13 @@ function parseBackup(bytes: Uint8Array, fileType: "xlsx" | "xlsm"): Model {
     });
   }
   return model;
+}
+
+function isMoves(value: unknown): value is SheetMove[] {
+  return (
+    Array.isArray(value) &&
+    value.every((m) => (m?.axis === "row" || m?.axis === "col") && Number.isSafeInteger(m.at) && m.at >= 0 && typeof m.insert === "boolean")
+  );
 }
 
 function isGrid(value: unknown): value is string[][] {
@@ -757,12 +931,14 @@ export function referenceStep(model: Model, si: number, step: GridStep): Referen
         const before: string[] = [];
         const after: string[] = [];
         memo = [new Map(), new Map()];
+        // Text that reads like a formula ("=A1 note") is not one, and does not change.
+        const asText = m.sheets.map((s, k) => textNotFormulas(s, k === si ? move : undefined));
         fcBefore = m.sheets.map((s) => s.fc);
         fcAfter = m.sheets.map((s, k) => (s.fc ? movedCache(s.fc, k === si ? move : null, (t) => moved(t, k === si)) : undefined));
         m.sheets.forEach((s, k) => {
           s.cells.forEach((row, r) =>
             row.forEach((text, c) => {
-              if (text.length < 2 || text[0] !== "=") return;
+              if (text.length < 2 || text[0] !== "=" || asText[k]?.has(`${r}:${c}`)) return;
               const next = moved(text, k === si);
               if (next === text) return;
               at.push(k, r, c);
@@ -946,6 +1122,7 @@ function applyFormulas(
   engine: FormulaEngine,
   fileType: FileType,
   invalid: string[],
+  asText: Set<string> | null,
 ) {
   const keepsFormula = fileType === "xlsx" || fileType === "xlsm" || fileType === "ods";
   // Formulas read from the file are written back even where the syntax check would doubt them.
@@ -954,7 +1131,7 @@ function applyFormulas(
     const row = sheet.cells[r];
     for (let c = 0; c < row.length; c++) {
       const raw = row[c];
-      if (!Formula.isFormula(raw)) continue;
+      if (!Formula.isFormula(raw) || asText?.has(`${r}:${c}`)) continue;
       if (refusedFormula(raw, trusted)) {
         invalid.push(`${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`);
         continue;
@@ -1064,11 +1241,19 @@ export function serializeModel(model: Model): SerializeResult {
   const invalid: string[] = [];
   const truncated: string[] = [];
   const broken: string[] = [];
+  const textErrors: string[] = [];
   const notes = () => ({
     formulaWarning: invalidFormulaNote(invalid),
     textWarning: truncatedNote(truncated),
     charWarning: brokenNote(broken, model.fileType),
+    valueWarning: textErrors.length
+      ? `Sheet Editor saved ${textErrors.length} error value(s) as text, because an .${model.fileType} cell holds an error only as a formula's result: ${cellList(textErrors)}.`
+      : undefined,
   });
+  // A restored backup that lost track of moved cells: their original types are not known (see KeptCells).
+  const lost = model.keptLost
+    ? " Cells that rows and columns moved before this window was restored are saved from their text, so text that looks like a number or a date may be saved as one."
+    : "";
   const source = model.xlsx;
   if (source && source.fileType === model.fileType) {
     try {
@@ -1079,14 +1264,16 @@ export function serializeModel(model: Model): SerializeResult {
       truncated.length = 0;
       const warning =
         `Sheet Editor cannot keep the original formatting of this workbook (${err.message}), ` +
-        "so saving rewrites it from its cell values: styles, tables, charts, pivot tables, comments and macros are lost.";
-      return { bytes: rewriteWorkbook(model, invalid, truncated, broken), warning, ...notes() };
+        "so saving rewrites it from its cell values: styles, tables, charts, pivot tables, comments and macros are lost." +
+        lost;
+      return { bytes: rewriteWorkbook(model, invalid, truncated, broken, textErrors), warning, ...notes() };
     }
   }
-  const bytes = rewriteWorkbook(model, invalid, truncated, broken);
+  const bytes = rewriteWorkbook(model, invalid, truncated, broken, textErrors);
   const warning = model.convertedFrom
     ? `Saving the .${model.convertedFrom} workbook as .${model.fileType} rewrites it from its cell values, ` +
-      "so styles, tables, charts, pivot tables, comments and macros are not carried over."
+      "so styles, tables, charts, pivot tables, comments and macros are not carried over." +
+      lost
     : undefined;
   return { bytes, warning, ...notes() };
 }
@@ -1246,8 +1433,12 @@ function escapeEncodedUnderscores(text: string): string {
   return text.replace(/_(?=x[0-9A-Fa-f]{4}_)/g, "_x005F_");
 }
 
-/** Write the whole workbook from cell values with SheetJS. Loses formatting. */
-function rewriteWorkbook(model: Model, invalid: string[], truncated: string[], broken: string[]): Uint8Array {
+/**
+ * Write the whole workbook from cell values with SheetJS. Loses formatting.
+ * Edited cells are read from their text (typedValue); the cells whose text
+ * does not say what they hold (see KeptCells) are written as they were.
+ */
+function rewriteWorkbook(model: Model, invalid: string[], truncated: string[], broken: string[], textErrors: string[]): Uint8Array {
   const wb = XLSX.utils.book_new();
   const used = new Set<string>();
   const engine = Formula.createEngine(model.sheets, { fallback: storedFallback(model) });
@@ -1266,12 +1457,30 @@ function rewriteWorkbook(model: Model, invalid: string[], truncated: string[], b
       const v = typedValue(clampText(raw, () => `${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`, truncated));
       return packaged && typeof v === "string" ? escapeEncodedUnderscores(v) : v;
     };
-    const ws = XLSX.utils.aoa_to_sheet(sheet.cells.map((row, r) => row.map((raw, c) => cellValue(raw, r, c))));
-    applyFormulas(ws, sheet, si, engine, model.fileType, invalid);
+    const rows: unknown[][] = sheet.cells.map((row, r) => row.map((raw, c) => cellValue(raw, r, c)));
+    eachKept(
+      sheet,
+      (r, c, text) => {
+        const v = rows[r][c];
+        if (typeof v !== "string") rows[r][c] = { t: "s", v: packaged ? escapeEncodedUnderscores(text) : text };
+      },
+      (r, c, value, format) => {
+        if (format !== "") rows[r][c] = { t: "n", v: value, z: format };
+        // An .ods cell holds an error only as a formula's result: the error stays its text, and the save says so.
+        else if (model.fileType === "ods") textErrors.push(`${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`);
+        else rows[r][c] = { t: "e", v: value };
+      },
+    );
+    const ws = XLSX.utils.aoa_to_sheet(rows);
+    applyFormulas(ws, sheet, si, engine, model.fileType, invalid, textNotFormulas(sheet));
     XLSX.utils.book_append_sheet(wb, ws, name);
   });
+  const props: NonNullable<XLSX.WorkBook["Workbook"]> = {};
   // Defined names go only into .xlsx/.xlsm, the formats checked against Excel.
-  if (packaged && model.names && model.names.length > 0) wb.Workbook = { Names: model.names.map((n) => ({ ...n })) };
+  if (packaged && model.names && model.names.length > 0) props.Names = model.names.map((n) => ({ ...n }));
+  // Kept date serials count from 1904 in such a workbook.
+  if (model.date1904) props.WBProps = { date1904: true };
+  if (props.Names || props.WBProps) wb.Workbook = props;
   const out = XLSX.write(wb, { type: "array", bookType: model.fileType as XLSX.BookType });
   return new Uint8Array(out);
 }
@@ -1291,12 +1500,16 @@ export function retarget(model: Model, target: string): Model {
       fileType: target,
       mat: undefined,
       xlsx: undefined,
-      sheets: model.sheets.map((sheet, si) => ({
-        ...sheet,
-        cells: sheet.cells.map((row, ri) =>
-          row.map((raw, ci) => (Formula.isFormula(raw) ? Formula.display(engine.value(si, ri, ci)) : raw)),
-        ),
-      })),
+      sheets: model.sheets.map((sheet, si) => {
+        // Text that reads like a formula ("=x") but was stored as text is written as its text.
+        const asText = textNotFormulas(sheet);
+        return {
+          ...sheet,
+          cells: sheet.cells.map((row, ri) =>
+            row.map((raw, ci) => (Formula.isFormula(raw) && !asText?.has(`${ri}:${ci}`) ? Formula.display(engine.value(si, ri, ci)) : raw)),
+          ),
+        };
+      }),
     };
   }
   // Another format never patches the original package; the save warns that the rewrite drops formatting.

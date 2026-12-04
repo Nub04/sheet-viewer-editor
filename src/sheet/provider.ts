@@ -130,6 +130,7 @@ export class SheetDocument implements vscode.CustomDocument {
     if (inPlace && result.encoding && this.model.delimited) this.model.delimited.format.encoding = result.encoding;
     if (result.formulaWarning) this.warnOnce("formula", result.formulaWarning);
     if (result.textWarning) this.warnOnce("text", result.textWarning);
+    if (result.valueWarning) this.warnOnce("value", result.valueWarning);
   }
 
   private warnOnce(kind: string, message: string): void {
