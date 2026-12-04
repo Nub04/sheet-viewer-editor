@@ -344,6 +344,7 @@ test("Save As .xlsb, .xls and .ods keeps text that looks like a number, dates an
     assert.deepEqual([ws.A2.t, ws.A2.v], ["s", "007"], type);
     assert.deepEqual([ws.B3.t, ws.B3.v], ["s", "1e5"], type);
     assert.deepEqual([ws.C3.t, ws.C3.v], ["n", 45000.75], type);
+    assert.ok(XLSX.SSF.is_date(ws.C3.z), `${type} C3 keeps a date format, not ${ws.C3.z}`);
     if (type === "ods") {
       // .ods cannot hold an error value without a formula: it is written as its text, and the save says so.
       assert.deepEqual([ws.D4.t, ws.D4.v], ["s", "#N/A"], type);
@@ -558,4 +559,26 @@ test("Save As .xlsx from an .xls asks first; from a .csv it does not", async () 
   const m = await h.open(matFile([["A", 6, 1, 2, [1, 2]]]), "v.mat");
   await m.saveAs("v.xls");
   assert.equal(h.fake.warnings.filter((w) => w.modal).length, 0);
+});
+
+test("a rebuilt workbook reads back as the grid it was saved from", async () => {
+  const cases = [
+    ["a.xlsx", [{ type: "structural", sheet: 0, op: "addRow", index: 0 }]],
+    ["b.xlsb", []],
+    ["b.xls", []],
+    ["b.ods", []],
+  ];
+  for (const [name, ops] of cases) {
+    const s = await h.open(book(), "a.xlsx");
+    for (const op of ops) await s.send(op);
+    const type = name.split(".")[1];
+    const bytes = type === "xlsx" ? await s.save() : await s.saveAs(name);
+    const grid = s.doc.model.sheets[0].cells.map((row) => row.slice());
+    // In .ods the error value D4 is saved as its text, which is what the grid shows.
+    const back = h.workbook.parseModel(bytes, type).sheets[0].cells;
+    // .xlsb and .xls hold formulas as their values.
+    const want = type === "xlsb" || type === "xls" ? grid.map((row, r) => row.map((v, c) => (v.startsWith("=") && s.doc.model.sheets[0].fc?.[`${r}:${c}`] ? back[r][c] : v))) : grid;
+    assert.deepEqual(back, want, name);
+    if (type === "xlsb" || type === "xls") assert.deepEqual([back[4][1], back[4][2]], ["20", "2023-03-16"], `${name} formula values`);
+  }
 });
