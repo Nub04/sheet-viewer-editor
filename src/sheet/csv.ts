@@ -140,8 +140,11 @@ export function parseDelimited(
   } else {
     ({ text, bom, encoding } = decodeText(bytes));
   }
-  const eol = /\r\n/.test(text) ? "\r\n" : "\n";
-  const trailingNewline = /\r?\n$/.test(text);
+  // Line endings are counted where rows end, so a line break inside a quoted field is not one.
+  let crlf = 0;
+  let lf = 0;
+  let cr = 0;
+  let trailingNewline = false;
 
   // Fields are cut from the text with slice(): building them a character at a
   // time leaves chains of concatenated strings that cost several times the text.
@@ -209,11 +212,20 @@ export function parseDelimited(
     }
     rows.push(row);
     row = [];
-    i += ch === CR && text.charCodeAt(i + 1) === LF ? 2 : 1;
-    // A lone CR at the very end is not a trailing newline: one more, empty, row follows.
-    if (i >= n && !trailingNewline) rows.push([""]);
+    const loneCr = ch === CR && text.charCodeAt(i + 1) !== LF;
+    if (loneCr) cr++;
+    else if (ch === CR) crlf++;
+    else lf++;
+    i += ch === CR && !loneCr ? 2 : 1;
+    if (i >= n) {
+      // A lone CR at the very end is not a trailing newline: one more, empty, row follows.
+      if (loneCr) rows.push([""]);
+      else trailingNewline = true;
+    }
   }
   if (rows.length === 0) rows.push([""]);
+  // The most common line ending, for rows that have none of their own. A tie keeps CRLF, then LF.
+  const eol = crlf === 0 && lf === 0 && cr === 0 ? "\n" : crlf >= lf && crlf >= cr ? "\r\n" : lf >= cr ? "\n" : "\r";
   return { rows, bom, eol, trailingNewline, encoding };
 }
 

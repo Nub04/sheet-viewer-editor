@@ -51,6 +51,8 @@ const FILES = [
   ["every byte 0x80-0xFF (not UTF-8)", new Uint8Array([...Buffer.from("k,"), ...Array.from({ length: 128 }, (_, i) => 0x80 + i).filter((b) => b !== 0x22 && b !== 0x2c), 0x0a]), "csv"],
   ["UTF-8 file that holds U+FFFD itself", utf8("k,\uFFFD\n"), "csv"],
   ["UTF-8 BOM followed by bytes that are not UTF-8", new Uint8Array([0xef, 0xbb, 0xbf, ...Buffer.from("k,"), 0xe9, 0x0a]), "csv"],
+  ["LF file with a CRLF inside one quoted field", utf8('k,h2\n"x\r\ny",z\nq,r\n'), "csv"],
+  ["classic Mac CR-only line endings", utf8("k,b\rc,d\r"), "csv"],
 ];
 
 for (const [name, bytes, type] of FILES) {
@@ -63,6 +65,26 @@ for (const [name, bytes, type] of FILES) {
     assert.ok(Buffer.from(out).equals(Buffer.from(expected)), `expected ${show(expected)} got ${show(out)}`);
   });
 }
+
+// ---- line endings
+
+test("the line ending is the most common one outside quoted fields", () => {
+  const eol = (s) => h.workbook.parseModel(utf8(s), "csv").delimited.format.eol;
+  assert.equal(eol('k,"x\r\ny"\nq,r\n'), "\n");
+  assert.equal(eol('k,"x\ny"\r\nq,r\r\n'), "\r\n");
+  assert.equal(eol("a\rb\rc\r\nd"), "\r");
+  assert.equal(eol("a\r\nb\nc\nd\r\n"), "\r\n", "a tie keeps CRLF");
+  assert.equal(eol("a,b"), "\n");
+});
+
+test("a CSV ending in a lone CR keeps its row count across a save", async () => {
+  const bytes = utf8("k,b\rc,d\r");
+  const before = h.workbook.parseModel(bytes, "csv").sheets[0].cells;
+  const s = await h.open(bytes, "f.csv");
+  await s.edit(0, 0, 0, "K");
+  const after = h.workbook.parseModel(await s.save(), "csv").sheets[0].cells;
+  assert.equal(after.length, before.length, `${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+});
 
 // ---- encodings
 
