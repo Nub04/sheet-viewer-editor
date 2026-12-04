@@ -283,6 +283,21 @@ function escapeStringValue(text: string): string {
   return escapeText(marked);
 }
 
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+
+/**
+ * A formula's text with Excel's escapes where the readers would decode or
+ * XML cannot hold it: an underscore that starts "_xHHHH_" (either case) as
+ * "_x005F_", and a control character or an unpaired surrogate (which Excel's
+ * own "_xD83D_" decodes to) as "_xHHHH_". Not yet XML-escaped.
+ */
+export function escapeFormulaText(text: string): string {
+  return text
+    .replace(/_(?=[xX][0-9A-Fa-f]{4}_)/g, "_x005F_")
+    .replace(ESCAPABLE_CONTROL, (ch) => `_x${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}_`)
+    .replace(LONE_SURROGATE, (ch) => `_x${ch.charCodeAt(0).toString(16).toUpperCase()}_`);
+}
+
 /** Decode the predefined and numeric XML entities in an attribute value. */
 function decodeEntities(text: string): string {
   return text.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (_m, body: string) => {
@@ -625,7 +640,9 @@ export function carriageReturnTexts(
   let unreadable = false;
   const texts = layout.sheetParts.map(() => new Map<string, string>());
   const byText = new Map<string, string>();
-  const has = (data: Uint8Array) => hasAscii(data, "_x") || hasAscii(data, "_X") || hasAscii(data, "&#");
+  // A string value (t="str") with any entity is read twice by SheetJS too: "&amp;amp;" as "&".
+  const strEntities = (data: Uint8Array) => hasAscii(data, 't="str"') && hasAscii(data, "&");
+  const has = (data: Uint8Array) => hasAscii(data, "_x") || hasAscii(data, "_X") || hasAscii(data, "&#") || strEntities(data);
   // Shared strings with a carriage return, by index: only the items around each escaped CR are read.
   const shared = new Map<number, string>();
   const sstData = layout.sharedStringsPart ? files.get(layout.sharedStringsPart) : undefined;
@@ -677,16 +694,65 @@ export function carriageReturnTexts(
     const local = has(data);
     if (!sharedInXml && !local) return;
     try {
-      const { xml, text } = withoutCdata(decodeXml(data, part!));
+      // Without shared strings to place, a UTF-8 part with no CDATA or comments is read byte for byte (Latin-1),
+      // which costs no decoding, and the text of each cell found is decoded from its bytes.
+      const view = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+      const latin =
+        !sharedInXml && !(data[0] === 0xff && data[1] === 0xfe) && !(data[0] === 0xfe && data[1] === 0xff) && !hasAscii(data, "<![CDATA[") && !hasAscii(data, "<!--") &&
+        !/encoding=["'](?!utf-8["'])/i.test(view.subarray(0, 100).toString("latin1"));
+      const read = latin ? { xml: view.toString("latin1"), text: (raw: string) => withoutCdata("").text(Buffer.from(raw, "latin1").toString("utf8")) } : withoutCdata(decodeXml(data, part!));
+      const { xml, text } = read;
       // Inline strings and string values hold their own text.
-      if (!sharedInXml && !ANY_ESCAPE.test(xml)) return;
+      if (!sharedInXml && !ANY_ESCAPE.test(xml) && !strEntities(data)) return;
+      // What one cell reads as, or undefined when SheetJS reads it right.
+      const cellText = (type: string | undefined, body: string): string | undefined => {
+        let found: string | undefined;
+        if (type === "s" && sharedInXml) {
+          const v = /<(?:\w+:)?v>\s*(\d+)\s*</.exec(body);
+          found = v ? shared.get(Number(v[1])) : undefined;
+          if (found !== undefined && !found.includes("\r")) found = undefined;
+        } else if (type === "inlineStr" && CR_ESCAPE.test(body)) {
+          const is = /<(\w+:)?is\b[^>]*>([\s\S]*?)<\/\1is>/.exec(body);
+          found = is ? stringItemText(is[2], text) : undefined;
+          if (found !== undefined && !found.includes("\r")) found = undefined;
+        } else if (type === "str" && (ANY_ESCAPE.test(body) || body.includes("&")) && !/<(?:\w+:)?f\b/.test(body)) {
+          // A string value: decoded once. One with a formula shows the formula, read from the formula itself.
+          const v = /<(\w+:)?v\b[^>]*>([\s\S]*?)<\/\1v>/.exec(body);
+          found = v ? text(v[2]) : undefined;
+        }
+        return found;
+      };
+      const place = (ref: { row: number; col: number } | null, found: string) => {
+        if (!ref) unreadable = true;
+        else texts[si].set(`${ref.row - 1}:${ref.col - 1}`, found);
+      };
+      // Fast: without shared strings to place, every cell with a reference and no namespace prefix, only the
+      // cells around an "&" or "_" are read.
+      if (!sharedInXml && !/<\w+:c[\s>/]/.test(xml) && !/<c(?=[\s>/])(?![^>]*\sr=)/.test(xml)) {
+        const C_AT = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/y;
+        const MARK = /[&_]/g;
+        for (let m = MARK.exec(xml); m; m = MARK.exec(xml)) {
+          // The nearest cell start before it ("<c" then a space, ">" or "/"; not "<col" or "<cfRule").
+          let start = xml.lastIndexOf("<c", m.index);
+          while (start >= 0 && !/[\s>/]/.test(xml[start + 2])) start = xml.lastIndexOf("<c", start - 1);
+          if (start < 0) continue;
+          C_AT.lastIndex = start;
+          const cm = C_AT.exec(xml);
+          // Not inside a cell (in a formula of a row or the like): on to the next mark.
+          if (!cm || start + cm[0].length <= m.index) continue;
+          MARK.lastIndex = start + cm[0].length;
+          const attrs = parseAttributes(cm[1]);
+          const found = cellText(attrIn(attrs, "t"), cm[2] ?? "");
+          if (found !== undefined) place(parseCellRef(attrIn(attrs, "r")), found);
+        }
+        return;
+      }
       const ROW_RE = /<(\w+:)?row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1row>)/g;
       const C_RE = /<(\w+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1c>)/g;
       let row = 0;
       for (let rm = ROW_RE.exec(xml); rm; rm = ROW_RE.exec(xml)) {
         const rowAttr = attrIn(parseAttributes(rm[2]), "r");
-        const rowNumber = rowAttr === undefined ? row + 1 : /^\d+$/.test(rowAttr) ? Number(rowAttr) : -1;
-        row = rowNumber;
+        row = rowAttr === undefined ? row + 1 : /^\d+$/.test(rowAttr) ? Number(rowAttr) : -1;
         let col = 0;
         const cellsXml = rm[3] ?? "";
         C_RE.lastIndex = 0;
@@ -695,28 +761,8 @@ export function carriageReturnTexts(
           const refAttr = attrIn(attrs, "r");
           const ref = refAttr === undefined ? (row > 0 ? { row, col: col + 1 } : null) : parseCellRef(refAttr);
           col = ref ? ref.col : -1;
-          const body = m[3] ?? "";
-          const type = attrIn(attrs, "t");
-          let found: string | undefined;
-          if (type === "s" && sharedInXml) {
-            const v = /<(?:\w+:)?v>\s*(\d+)\s*</.exec(body);
-            found = v ? shared.get(Number(v[1])) : undefined;
-            if (found !== undefined && !found.includes("\r")) found = undefined;
-          } else if (type === "inlineStr" && CR_ESCAPE.test(body)) {
-            const is = /<(\w+:)?is\b[^>]*>([\s\S]*?)<\/\1is>/.exec(body);
-            found = is ? stringItemText(is[2], text) : undefined;
-            if (found !== undefined && !found.includes("\r")) found = undefined;
-          } else if (type === "str" && ANY_ESCAPE.test(body)) {
-            // A string value: decoded once. One with a formula shows the formula, read from the formula itself.
-            const v = /<(\w+:)?v\b[^>]*>([\s\S]*?)<\/\1v>/.exec(body);
-            found = v ? text(v[2]) : undefined;
-          }
-          if (found === undefined) continue;
-          if (!ref || row < 1) {
-            unreadable = true;
-            continue;
-          }
-          texts[si].set(`${ref.row - 1}:${ref.col - 1}`, found);
+          const found = cellText(attrIn(attrs, "t"), m[3] ?? "");
+          if (found !== undefined) place(ref && row >= 1 ? ref : null, found);
         }
       }
     } catch {
@@ -940,7 +986,7 @@ function cellElement(prefix: string, ref: string, keptAttrs: Attr[], content: Ce
             ? { t: ' t="b"', v: result.value ? "1" : "0" }
             : { t: ` t="${result.type}"`, v: result.type === "str" ? escapeStringValue(result.value) : escapeText(result.value) };
       typeAttr = value.t;
-      body = `<${p}f>${escapeText(storedFormula(content.formula))}</${p}f><${p}v>${value.v}</${p}v>`;
+      body = `<${p}f>${escapeText(escapeFormulaText(storedFormula(content.formula)))}</${p}f><${p}v>${value.v}</${p}v>`;
       break;
     }
   }

@@ -16,6 +16,7 @@ import {
   formulaProblem,
   patchXlsx,
   carriageReturnTexts,
+  escapeFormulaText,
   readParts,
   readSheetLayout,
   sharedFormulaTexts,
@@ -1408,7 +1409,7 @@ function applyFormulas(
       if (isPackage && cell.t === "s") cell.v = escapeEncodedUnderscores(String(cell.v));
       if (keepsFormula) {
         // Excel's own spelling of the formula (with _xlfn. prefixes) is written to xlsx/xlsm only.
-        cell.f = isPackage ? storedFormula(raw.slice(1)) : raw.slice(1);
+        cell.f = isPackage ? escapeFormulaText(storedFormula(raw.slice(1))) : raw.slice(1);
       }
       // Dense: rows of cells, not one property per "A1" key.
       (ws["!data"]![r] ??= [])[c] = cell;

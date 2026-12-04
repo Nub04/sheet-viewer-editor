@@ -1162,3 +1162,39 @@ test("a CR written as _X000D_, in capitals, reads as a CR in shared and inline s
     SST.length = n;
   }
 });
+
+test("text like X&amp;x or 0000&#95; reads back as written from a rebuilt .xlsx, save after save", () => {
+  const wb = h.workbook;
+  const values = ["X&amp;x", "0000&#95;", "a&lt;b&gt;", "&#x41;", "_x0041_&amp;", "&amp;amp;", "&quot;q&apos;"];
+  let model = wb.parseModel(new TextEncoder().encode(values.map((v) => `"${v}"`).join(",") + "\n"), "csv");
+  for (const via of ["xlsx", "xls", "xlsx", "xlsb", "xlsx", "xlsx"]) {
+    model = wb.parseModel(wb.serializeModel(wb.retarget(model, via)).bytes, via);
+    assert.deepEqual(model.sheets[0].cells[0], values, `via ${via}`);
+  }
+});
+
+test("a formula's text like _x0041_ reads back as written from an .xlsx, patched or rebuilt", async () => {
+  const formulas = ['="_x0041_"', '="_X0041_"&"_x005F_x0042_"', '=LEN("_x0041_x0042_")'];
+  const src = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(src, XLSX.utils.aoa_to_sheet([[1], [2], [3]]), "S");
+  const s = await h.open(new Uint8Array(XLSX.write(src, { type: "array", bookType: "xlsx" })), "a.xlsx");
+  for (let i = 0; i < formulas.length; i++) await s.edit(0, i, 1, formulas[i]);
+  const patched = h.workbook.parseModel(await s.save(), "xlsx");
+  assert.deepEqual(patched.sheets[0].cells.map((r) => r[1]), formulas, "patched");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  const rebuilt = h.workbook.parseModel(await s.save(), "xlsx");
+  assert.deepEqual(rebuilt.sheets[0].cells.slice(1).map((r) => r[1]), formulas, "rebuilt");
+});
+
+test("a formula whose text decodes to a lone surrogate opens, and saves again patched and rebuilt", async () => {
+  // Excel decodes _xD83D_ in a formula's string; the formula then holds half of a surrogate pair.
+  const sheet = `${DECL}<worksheet xmlns="${MAIN}"><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1" t="str"><f>"a_xD83D_b"</f><v>a</v></c></row><row r="2"><c r="A2"><v>2</v></c></row></sheetData></worksheet>`;
+  const s = await h.open(book({ sheet }), "a.xlsx");
+  const f = s.doc.model.sheets[0].cells[0][1];
+  await s.edit(0, 1, 0, "3");
+  const patched = h.workbook.parseModel(await s.save(), "xlsx");
+  assert.equal(patched.sheets[0].cells[0][1], f, "patched");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  const rebuilt = h.workbook.parseModel(await s.save(), "xlsx");
+  assert.equal(rebuilt.sheets[0].cells[1][1], f, "rebuilt");
+});
