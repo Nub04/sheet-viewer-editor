@@ -287,6 +287,24 @@ test("an edit Windows-1252 cannot hold asks before the file is saved as UTF-8", 
   assert.equal(h.fake.warnings.length, 2, "asked once");
 });
 
+for (const target of ["out.tsv", "out.csv"]) {
+  test(`Save As ${target} in UTF-8 leaves the original file's encoding and question alone`, async () => {
+    const bytes = new Uint8Array([0x6b, 0x2c, 0xe9, 0x0a]); // k,é
+    const s = await h.open(bytes, "f.csv");
+    await s.edit(0, 0, 1, "日本");
+    h.fake.warnings.length = 0;
+    const copy = await s.saveAs(target);
+    assert.equal(Buffer.from(copy).toString("utf8"), target.endsWith(".tsv") ? "k\t日本\n" : "k,日本\n");
+    assert.equal(h.fake.warnings.length, 1, "Save As asked");
+    assert.equal(s.doc.model.delimited.format.encoding, "windows-1252");
+    // Saving the original still asks, and No leaves it as it was.
+    h.fake.answers.push(undefined);
+    await assert.rejects(s.provider.saveCustomDocument(s.doc), /cancel/i);
+    assert.equal(h.fake.warnings.length, 2, "the original's own save asked");
+    assert.deepEqual([...require("fs").readFileSync(s.file)], [...bytes]);
+  });
+}
+
 test("a value with an unpaired surrogate is refused, not written as U+FFFD", async () => {
   const s = await h.open(utf8("k,b\n"), "f.csv");
   await s.edit(0, 0, 0, "x\uD800y");

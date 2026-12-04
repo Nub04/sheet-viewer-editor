@@ -1113,5 +1113,7 @@ export function retarget(model: Model, target: string): Model {
   }
   // Another format never patches the original package; the save warns that the rewrite drops formatting.
   const convertedFrom = model.xlsx ? model.xlsx.fileType : model.convertedFrom;
-  return { ...model, fileType: target as FileType, mat: undefined, xlsx: undefined, convertedFrom };
+  // CSV <-> TSV keeps the encoding and line endings, in a copy: a save may change the copy's encoding.
+  const delimited = model.delimited && { ...model.delimited, format: { ...model.delimited.format } };
+  return { ...model, fileType: target as FileType, mat: undefined, xlsx: undefined, convertedFrom, delimited };
 }
