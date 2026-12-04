@@ -1243,8 +1243,9 @@ function sameRows(a: string[][], b: string[][] | undefined): boolean {
 function typedValue(text: string): string | number | boolean {
   if (text === "") return "";
   const t = text.trim();
-  if (t === "TRUE" || t === "true") return true;
-  if (t === "FALSE" || t === "false") return false;
+  // Any case, as the formula engine and Excel read it: "True" is TRUE.
+  if (/^true$/i.test(t)) return true;
+  if (/^false$/i.test(t)) return false;
   if (/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(t)) {
     const n = Number(t);
     if (Number.isFinite(n)) return n;

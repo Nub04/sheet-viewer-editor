@@ -942,6 +942,21 @@ test("a date format with conditions shows the same text in the grid, in a .csv a
   );
 });
 
+test("True and tRuE typed into a workbook are saved as the true/false the formulas computed with", async () => {
+  const src = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(src, XLSX.utils.aoa_to_sheet([[1]]), "S");
+  for (const rebuild of [false, true]) {
+    const s = await h.open(new Uint8Array(XLSX.write(src, { type: "array", bookType: "xlsx" })), "a.xlsx");
+    await s.edit(0, 0, 1, "True");
+    await s.edit(0, 0, 2, "tRuE");
+    await s.edit(0, 0, 3, "=AND(B1,C1)");
+    if (rebuild) await s.send({ type: "structural", sheet: 0, op: "addRow", index: 5 });
+    const ws = sheetOf(await s.save());
+    assert.deepEqual([ws.B1.t, ws.B1.v, ws.C1.t, ws.C1.v], ["b", true, "b", true], `rebuild ${rebuild}`);
+    assert.equal(ws.D1.v, true, `rebuild ${rebuild}`);
+  }
+});
+
 test("Save As .csv says the true/false cells are written as TRUE and FALSE", async () => {
   const ws = XLSX.utils.aoa_to_sheet([[true, { t: "s", v: "TRUE" }, 1]]);
   const wb = XLSX.utils.book_new();
