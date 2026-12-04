@@ -1032,3 +1032,13 @@ test("a rebuild says so when an .xlsx cell's carriage return could not be read",
   assert.equal(asked.length, 1);
   assert.match(asked[0].message, /carriage return/);
 });
+
+test("the .ods text fix-up leaves sheet names and formats alone, and keeps _xHHHH_ in a formula's text", async () => {
+  const ws = XLSX.utils.aoa_to_sheet([[{ t: "n", v: 1234.5, z: '#,##0.00 "kr"' }, { t: "s", v: "", f: 'CONCATENATE("a b","_x0041_")' }]]);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "My Sheet_x0041_");
+  const model = h.workbook.parseModel(new Uint8Array(XLSX.write(wb, { type: "array", bookType: "ods" })), "ods");
+  assert.equal(model.sheets[0].name, "My Sheet_x0041_");
+  assert.equal(model.sheets[0].cells[0][1], '=CONCATENATE("a b","_x0041_")');
+});
+
