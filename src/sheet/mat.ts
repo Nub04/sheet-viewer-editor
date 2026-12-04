@@ -640,13 +640,84 @@ function encodeValue(view: DataView, i: number, mi: number, size: number, text: 
   }
 }
 
+/** The integer miTYPEs, each by the name of the class whose values it holds. */
+const INT_MI: Record<number, string> = {
+  [miINT8]: "int8",
+  [miUINT8]: "uint8",
+  [miINT16]: "int16",
+  [miUINT16]: "uint16",
+  [miINT32]: "int32",
+  [miUINT32]: "uint32",
+  [miINT64]: "int64",
+  [miUINT64]: "uint64",
+};
+
+/** The value at byte `p` of `view`, in integer miTYPE `mi`. */
+function readStored(view: DataView, p: number, mi: number, le: boolean): number | bigint {
+  switch (mi) {
+    case miINT8:
+      return view.getInt8(p);
+    case miUINT8:
+      return view.getUint8(p);
+    case miINT16:
+      return view.getInt16(p, le);
+    case miUINT16:
+      return view.getUint16(p, le);
+    case miINT32:
+      return view.getInt32(p, le);
+    case miUINT32:
+      return view.getUint32(p, le);
+    case miINT64:
+      return view.getBigInt64(p, le);
+    default:
+      return view.getBigUint64(p, le);
+  }
+}
+
+/** Write `x` at byte `p` of `view` in integer miTYPE `mi`; false, writing nothing, when that type cannot hold it. */
+function writeStored(view: DataView, p: number, mi: number, x: number | bigint, le: boolean): boolean {
+  if (mi === miINT64 || mi === miUINT64) {
+    const b = BigInt(x);
+    const [min, max] = INT_RANGE[INT_MI[mi]];
+    if (b < min || b > max) return false;
+    if (mi === miINT64) view.setBigInt64(p, b, le);
+    else view.setBigUint64(p, b, le);
+    return true;
+  }
+  const [min, max] = SMALL_RANGE[INT_MI[mi]];
+  if (x < min || x > max) return false;
+  const n = Number(x);
+  switch (mi) {
+    case miINT8:
+      view.setInt8(p, n);
+      break;
+    case miUINT8:
+      view.setUint8(p, n);
+      break;
+    case miINT16:
+      view.setInt16(p, n, le);
+      break;
+    case miUINT16:
+      view.setUint16(p, n, le);
+      break;
+    case miINT32:
+      view.setInt32(p, n, le);
+      break;
+    default:
+      view.setUint32(p, n, le);
+  }
+  return true;
+}
+
 /**
  * The data of an edited numeric or logical variable. An element whose text
  * is the text it was read with is copied from the file bit for bit, so -0,
  * NaN payloads and signalling NaNs stay as they were, also after rows and
  * columns moved. Only typed and new elements are encoded from their text.
  * Data MATLAB stored in a smaller type (a double as miUINT8) is written in
- * the class's own type, from the text, which holds those values exactly.
+ * the class's own type: an integer or logical class's unedited elements by
+ * their value as stored, the rest from the text, which holds those values
+ * exactly. A stored value the class's own type cannot hold is refused.
  */
 function numericData(le: boolean, v: MatVariable, edit: MatEdit, fmt: { mi: number; size: number }): Uint8Array {
   const { cells, original } = edit;
@@ -659,6 +730,11 @@ function numericData(le: boolean, v: MatVariable, edit: MatEdit, fmt: { mi: numb
   // Bits are copied only from data in the class's own type.
   const el = v.dataType === fmt.mi && v.dataAt !== undefined ? elementBytes(le, v) : undefined;
   const from = el ? el.subarray(v.dataAt!, v.dataAt! + rows0 * cols0 * fmt.size) : undefined;
+  // An integer or logical class stored in another integer type: unedited elements are carried by value,
+  // so one its class would not take typed (a logical's 2) is kept, as it is when stored in its own type.
+  const srcMi = v.dataType!;
+  const stored = !el && v.dataAt !== undefined && INT_RANGE[v.className] && INT_MI[srcMi] && INT_MI[fmt.mi] ? elementBytes(le, v) : undefined;
+  const src = stored ? new DataView(stored.buffer, stored.byteOffset + v.dataAt!) : undefined;
   const moved = !!edit.rowTo || !!edit.colTo;
   if (from && !moved && rows === rows0 && cols === cols0) {
     // Same place for every element: copy the data, then encode the cells whose text changed.
@@ -671,9 +747,29 @@ function numericData(le: boolean, v: MatVariable, edit: MatEdit, fmt: { mi: numb
     }
     return data;
   }
+  const srcSize = elementSize(srcMi);
+  const carry = (i: number, i0: number, r: number, c: number) => {
+    const x = readStored(src!, i0 * srcSize, srcMi, le);
+    if (!writeStored(view, i * fmt.size, fmt.mi, x, le)) {
+      throw new Error(`${v.name}(${r + 1},${c + 1}) holds ${x} in the file, which ${v.className} data written as ${INT_MI[fmt.mi]} cannot hold, so ${v.name} was not saved.`);
+    }
+  };
+  if (src && !moved && rows === rows0 && cols === cols0) {
+    // Same place for every element: carry each value whose text is unchanged, encode the others.
+    for (let r = 0; r < rows; r++) {
+      const now = cells[r];
+      const was = original[r];
+      for (let c = 0; c < cols; c++) {
+        const i = c * rows + r;
+        if (now[c] === was[c]) carry(i, i, r, c);
+        else encodeValue(view, i, fmt.mi, fmt.size, String(now[c] ?? ""), v.className, le);
+      }
+    }
+    return data;
+  }
   // Each element as read that is still in the grid with the same text is copied to its new place.
   const copied = new Uint8Array(rows * cols);
-  if (from) {
+  if (from || src) {
     for (let c0 = 0; c0 < cols0; c0++) {
       const c = edit.colTo ? edit.colTo[c0] : c0;
       if (c < 0 || c >= cols) continue;
@@ -681,8 +777,10 @@ function numericData(le: boolean, v: MatVariable, edit: MatEdit, fmt: { mi: numb
         const r = edit.rowTo ? edit.rowTo[r0] : r0;
         if (r < 0 || r >= rows || cells[r][c] !== original[r0][c0]) continue;
         const i = c * rows + r;
-        const i0 = (c0 * rows0 + r0) * fmt.size;
-        data.set(from.subarray(i0, i0 + fmt.size), i * fmt.size);
+        if (from) {
+          const i0 = (c0 * rows0 + r0) * fmt.size;
+          data.set(from.subarray(i0, i0 + fmt.size), i * fmt.size);
+        } else carry(i, c0 * rows0 + r0, r, c);
         copied[i] = 1;
       }
     }

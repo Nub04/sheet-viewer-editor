@@ -676,6 +676,35 @@ test(".mat: a double stored compactly as miINT16 keeps its values through an edi
   assert.deepEqual(readMat(await s.save())[0].values, [0, -300, 3, 0, 2, 4]);
 });
 
+test(".mat: an unedited value stored in another integer type is kept as it is, even one its class would not take typed", async () => {
+  // A logical holding 2, stored as miINT8: as stored in miUINT8, an edit elsewhere and a row insert keep the 2.
+  const bytes = file(matrix("L", "logical", [[2, 1]], { dataFmt: CLASSES.int8 }));
+  let s = await h.open(bytes, "a.mat");
+  await s.edit(0, 0, 1, "0");
+  let v = readMat(await s.save())[0];
+  assert.deepEqual(v.values, [2, 0]);
+  s = await h.open(bytes, "a.mat");
+  await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  v = readMat(await s.save())[0];
+  assert.deepEqual(v.values, [0, 2, 0, 1]);
+  // Typed, a 2 is still refused.
+  const { warnings } = await typeInto(bytes, "2", 0, 1);
+  assert.equal(warnings.length, 1);
+  // Integer classes keep their values stored in a smaller type, at both ends.
+  const big = file(matrix("I", "int64", [[-2147483648, 7, 2147483647]], { dataFmt: CLASSES.int32 }));
+  s = await h.open(big, "a.mat");
+  await s.edit(0, 0, 1, "42");
+  assert.deepEqual(readMat(await s.save())[0].values, [-2147483648n, 42n, 2147483647n]);
+});
+
+test(".mat: a stored value the class's own type cannot hold is refused on save, naming the variable and the cell", () => {
+  for (const [cls, dataFmt, values] of [["logical", CLASSES.int8, [[1, -1]]], ["uint8", CLASSES.int16, [[1, 300]]], ["int8", CLASSES.uint8, [[1, 200]]]]) {
+    const model = h.workbook.parseModel(file(matrix("V", cls, values, { dataFmt })), "mat");
+    model.sheets[0].cells[0][0] = "0";
+    assert.throws(() => h.workbook.serializeModel(model), /V\(1,2\)/, `${cls}: saved without a word`);
+  }
+});
+
 // ------------------------------------------------------------ char arrays
 
 /** Rows of a saved char variable as strings, read from its column-major code units. */
