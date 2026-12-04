@@ -762,7 +762,8 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
   const parts = layout ? readParts(bytes, [...layout.sheetParts, sstBreaks ? layout.sharedStringsPart : undefined]) : new Map<string, Uint8Array>();
   const sharedTexts = layout ? sharedFormulaTexts(parts, layout.sheetParts) : [];
   // SheetJS reads a CR LF in cell text as LF; the cells that had one get their text from the XML.
-  const lineBreaks = layout ? carriageReturnTexts(parts, layout) : null;
+  const sstTexts = Array.isArray(sst) ? sst.map((x) => (typeof x?.t === "string" ? x.t : "")) : undefined;
+  const lineBreaks = layout ? carriageReturnTexts(parts, layout, sstTexts) : null;
   parts.clear();
   const formulas: Map<string, string>[] = [];
   const sheets: Sheet[] = wb.SheetNames.map((name, si) => {
@@ -796,6 +797,14 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
     for (const [key, text] of lineBreaks?.texts[si] ?? []) {
       const [r, c] = key.split(":").map(Number);
       if (cells[r]?.[c] === text.replace(/\r\n/g, "\n")) cells[r][c] = text;
+    }
+    if (lineBreaks?.byText.size) {
+      const byText = lineBreaks.byText;
+      data.forEach((row, r) =>
+        row?.forEach((cell, c) => {
+          if (cell?.t === "s" && cell.f == null && typeof cell.v === "string" && cells[r]?.[c] === cell.v && byText.has(cell.v)) cells[r][c] = byText.get(cell.v)!;
+        }),
+      );
     }
     const sheet: Sheet = { name, cells, editable: true, fc };
     if (kept) sheet.kept = kept;

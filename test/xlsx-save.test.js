@@ -1042,3 +1042,16 @@ test("the .ods text fix-up leaves sheet names and formats alone, and keeps _xHHH
   assert.equal(model.sheets[0].cells[0][1], '=CONCATENATE("a b","_x0041_")');
 });
 
+test("two shared strings that differ only in a CR each read as they are", async () => {
+  // Shared strings 0-n are the book's own; two more: one with CR LF, one with LF only, and a rich-text one with CR.
+  const extra = [`<si><t xml:space="preserve">p_x000D_\nq</t></si>`, `<si><t xml:space="preserve">p\nq</t></si>`, `<si><r><t>r&#13;</t></r><r><t xml:space="preserve">\ns</t></r><rPh sb="0" eb="1"><t>x</t></rPh></si>`];
+  const n = SST.length;
+  const sheet = `${DECL}<worksheet xmlns="${MAIN}"><sheetData><row r="1"><c r="A1" t="s"><v>${n}</v></c><c r="B1" t="s"><v>${n + 1}</v></c><c r="C1" t="s"><v>${n + 2}</v></c></row></sheetData></worksheet>`;
+  SST.push(...extra);
+  try {
+    const s = await h.open(book({ sheet }), "a.xlsx");
+    assert.deepEqual(s.doc.model.sheets[0].cells[0], ["p\r\nq", "p\nq", "r\r\ns"]);
+  } finally {
+    SST.length = n;
+  }
+});

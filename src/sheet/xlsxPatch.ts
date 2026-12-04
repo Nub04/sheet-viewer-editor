@@ -581,16 +581,25 @@ function stringItemText(xml: string): string {
 
 /**
  * The text of each string cell that holds a carriage return, as Excel reads
- * it: per sheet, "row:col" (zero-based) to text. SheetJS's reader turns a
- * CR LF in cell text into LF, so these are the cells it reads wrongly.
- * `unreadable` is set when a part has a carriage return this scan cannot
- * place (comments or CDATA, a cell without a reference).
+ * it. SheetJS's reader turns a CR LF in cell text into LF, so these are the
+ * cells it reads wrongly. `byText`: for shared strings, the text SheetJS
+ * read (with LF) to the text with its CRs, for each string cell that reads
+ * so; used when `strings`, the shared strings as SheetJS read them, shows
+ * that no other shared string reads the same. Otherwise, and for inline
+ * strings and string results, `texts`: per sheet, "row:col" (zero-based) to
+ * text, from the sheet XML. `unreadable` is set when a part has a carriage
+ * return this scan cannot place (comments or CDATA, a cell without a reference).
  */
-export function carriageReturnTexts(files: Map<string, Uint8Array>, layout: SheetLayout): { texts: Map<string, string>[]; unreadable: boolean } {
+export function carriageReturnTexts(
+  files: Map<string, Uint8Array>,
+  layout: SheetLayout,
+  strings?: string[],
+): { texts: Map<string, string>[]; byText: Map<string, string>; unreadable: boolean } {
   let unreadable = false;
   const texts = layout.sheetParts.map(() => new Map<string, string>());
+  const byText = new Map<string, string>();
   const has = (data: Uint8Array) => hasAscii(data, "_x000") || hasAscii(data, "&#");
-  // Shared strings with a carriage return, by index.
+  // Shared strings with a carriage return, by index: only the items around each escaped CR are read.
   const shared = new Map<number, string>();
   const sstData = layout.sharedStringsPart ? files.get(layout.sharedStringsPart) : undefined;
   try {
@@ -599,10 +608,26 @@ export function carriageReturnTexts(files: Map<string, Uint8Array>, layout: Shee
       if (CR_ESCAPE.test(xml)) {
         if (xml.includes("<![CDATA[") || xml.includes("<!--")) unreadable = true;
         else {
-          const SI_RE = /<(\w+:)?si\b[^>]*?(?:\/>|>([\s\S]*?)<\/\1si>)/g;
-          let i = 0;
-          for (let m = SI_RE.exec(xml); m; m = SI_RE.exec(xml), i++) {
-            if (m[2] && CR_ESCAPE.test(m[2])) shared.set(i, stringItemText(m[2]));
+          const SI_START = /<(?:\w+:)?si[\s>/]/g;
+          const CR_ALL = new RegExp(CR_ESCAPE.source, "g");
+          let index = -1;
+          let itemStart = -1;
+          for (let m = CR_ALL.exec(xml); m; m = CR_ALL.exec(xml)) {
+            // Count items up to the one this CR is in.
+            for (let s = SI_START.exec(xml); s; s = SI_START.exec(xml)) {
+              if (s.index > m.index) {
+                SI_START.lastIndex = s.index;
+                break;
+              }
+              index++;
+              itemStart = s.index;
+            }
+            if (itemStart < 0 || shared.has(index)) continue;
+            const close = /<\/(?:\w+:)?si>/g;
+            close.lastIndex = itemStart;
+            const end = close.exec(xml);
+            if (!end) continue;
+            shared.set(index, stringItemText(xml.slice(itemStart, end.index).replace(/^<[^>]*>/, "")));
           }
         }
       }
@@ -610,21 +635,34 @@ export function carriageReturnTexts(files: Map<string, Uint8Array>, layout: Shee
   } catch {
     unreadable = true;
   }
+  // By text, when no other shared string reads as the same text with LF only.
+  let sharedInXml = shared.size > 0;
+  if (sharedInXml && strings) {
+    const lf = new Map<string, string>();
+    for (const text of shared.values()) if (text.includes("\r")) lf.set(text.replace(/\r\n/g, "\n"), text);
+    const crItems = new Set([...shared.keys()]);
+    const clash = strings.some((t, i) => !crItems.has(i) && lf.has(t));
+    if (!clash) {
+      for (const [k, v] of lf) byText.set(k, v);
+      sharedInXml = false;
+    }
+  }
   layout.sheetParts.forEach((part, si) => {
     const data = part ? files.get(part) : undefined;
     if (!data) return;
     const local = has(data);
-    if (shared.size === 0 && !local) return;
+    if (!sharedInXml && !local) return;
     try {
       const xml = decodeXml(data, part!);
       // Inline strings and string results ("str") hold their own text.
-      if (shared.size === 0 && !CR_ESCAPE.test(xml)) return;
+      if (!sharedInXml && !CR_ESCAPE.test(xml)) return;
       if (xml.includes("<![CDATA[") || xml.includes("<!--")) {
         unreadable = true;
         return;
       }
       const C_RE = /<(\w+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1c>)/g;
       for (let m = C_RE.exec(xml); m; m = C_RE.exec(xml)) {
+        if (!sharedInXml && !CR_ESCAPE.test(m[3] ?? "")) continue;
         const attrs = parseAttributes(m[2]);
         const type = attrIn(attrs, "t");
         if (type !== "s" && type !== "inlineStr" && type !== "str") continue;
@@ -650,7 +688,7 @@ export function carriageReturnTexts(files: Map<string, Uint8Array>, layout: Shee
       unreadable = true;
     }
   });
-  return { texts, unreadable };
+  return { texts, byText, unreadable };
 }
 
 // ------------------------------------------------------- shared formulas
