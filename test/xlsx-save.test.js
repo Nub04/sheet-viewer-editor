@@ -978,6 +978,24 @@ const xmlOf = (bytes, re) =>
     .map(([, v]) => Buffer.from(v).toString("utf8"))
     .join("");
 
+test("an .xlsx cell with CR LF reads with its CR, so a later rebuild keeps it", async () => {
+  const s = await h.open(new TextEncoder().encode('"a\r\nb",x\n'), "a.csv");
+  const xlsx = await s.saveAs("b.xlsx");
+  const t = await h.open(xlsx, "b.xlsx");
+  assert.equal(t.doc.model.sheets[0].cells[0][0], "a\r\nb");
+  // A patch save of another cell keeps it, and so does a rebuild.
+  await t.edit(0, 0, 1, "y");
+  assert.match(xmlOf(await t.save(), /sheet1\.xml|sharedStrings/), /a(_x000D_|&#13;)\nb/);
+  await t.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
+  assert.match(xmlOf(await t.save(), /sheet1\.xml|sharedStrings/), /a_x000D_\nb/);
+  // The same from a shared string.
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([["p_x000D_\nq", "r&s"]]), "S");
+  const sst = new Uint8Array(XLSX.write(wb, { type: "array", bookType: "xlsx", bookSST: true }));
+  assert.match(xmlOf(sst, /sharedStrings/), /p_x000D_\nq/);
+  const u = await h.open(sst, "c.xlsx");
+  assert.deepEqual(u.doc.model.sheets[0].cells[0], ["p\r\nq", "r&s"]);
+});
 
 test("an .ods cell with _x0041_, U+FEFF or a no-break space at its ends reads and saves as it is", async () => {
   const values = ["_x0041_", "﻿x", " y ", "a_x000d_b"];
@@ -1003,4 +1021,14 @@ test("Save As .ods asks before a cell's CR or control character is lost, and nam
   const asked = h.fake.warnings.filter((w) => w.modal);
   assert.equal(asked.length, 1);
   assert.match(asked[0].message, /A1, (CSV!)?C1/);
+});
+
+test("a rebuild says so when an .xlsx cell's carriage return could not be read", async () => {
+  const sheet = `${DECL}<worksheet xmlns="${MAIN}"><sheetData><!-- note --><row r="1"><c r="A1" t="inlineStr"><is><t>a_x000D_\nb</t></is></c></row></sheetData></worksheet>`;
+  const s = await h.open(book({ sheet }), "a.xlsx");
+  h.fake.warnings.length = 0;
+  await s.saveAs("b.xlsb");
+  const asked = h.fake.warnings.filter((w) => w.modal);
+  assert.equal(asked.length, 1);
+  assert.match(asked[0].message, /carriage return/);
 });

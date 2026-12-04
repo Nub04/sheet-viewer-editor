@@ -64,6 +64,8 @@ export interface SheetLayout {
   sheetNames: string[];
   sheetParts: (string | null)[];
   workbookPart: string;
+  /** The shared-string part, when the workbook has one. */
+  sharedStringsPart?: string;
 }
 
 const WORKBOOK_PART = "xl/workbook.xml";
@@ -533,6 +535,13 @@ export function readSheetLayout(bytes: Uint8Array): SheetLayout {
   const sheetNames: string[] = [];
   const sheetParts: (string | null)[] = [];
   const baseDir = relsPartFor(WORKBOOK_PART).dir;
+  let sharedStringsPart: string | undefined;
+  for (const rel of relationships.values()) {
+    const target = attrIn(rel, "Target");
+    if (target && /\/sharedStrings$/.test(attrIn(rel, "Type") ?? "") && attrIn(rel, "TargetMode") !== "External") {
+      sharedStringsPart = resolveTarget(baseDir, target);
+    }
+  }
   for (const sheet of sheetsEl.children) {
     if (sheet.name !== "sheet") continue;
     const name = decodeExcelEscapes(decodeEntities(attrValue(sheet, "name") ?? ""));
@@ -544,7 +553,104 @@ export function readSheetLayout(bytes: Uint8Array): SheetLayout {
     sheetNames.push(name);
     sheetParts.push(target && mode !== "External" && /\/worksheet$/.test(type) ? resolveTarget(baseDir, target) : null);
   }
-  return { sheetNames, sheetParts, workbookPart: WORKBOOK_PART };
+  return { sheetNames, sheetParts, workbookPart: WORKBOOK_PART, ...(sharedStringsPart && { sharedStringsPart }) };
+}
+
+/** The given parts of a package, inflated once for the readers below; empty when the package cannot be read. */
+export function readParts(bytes: Uint8Array, names: (string | null | undefined)[]): Map<string, Uint8Array> {
+  try {
+    return readSome(bytes, names.filter((n): n is string => !!n));
+  } catch {
+    return new Map();
+  }
+}
+
+// ------------------------------------------------------- carriage returns
+
+/** A carriage return written as Excel's escape or as a character reference. */
+const CR_ESCAPE = /_x000[dD]_|&#0*13;|&#[xX]0*[dD];/;
+
+/** The text of a shared string item or inline string: its <t> runs, without phonetic runs, decoded. */
+function stringItemText(xml: string): string {
+  const body = xml.replace(/<(\w+:)?rPh\b[\s\S]*?<\/\1rPh>/g, "");
+  let text = "";
+  const T_RE = /<(\w+:)?t\b[^>]*?(?:\/>|>([\s\S]*?)<\/\1t>)/g;
+  for (let m = T_RE.exec(body); m; m = T_RE.exec(body)) text += m[2] ?? "";
+  return decodeExcelEscapes(decodeEntities(text));
+}
+
+/**
+ * The text of each string cell that holds a carriage return, as Excel reads
+ * it: per sheet, "row:col" (zero-based) to text. SheetJS's reader turns a
+ * CR LF in cell text into LF, so these are the cells it reads wrongly.
+ * `unreadable` is set when a part has a carriage return this scan cannot
+ * place (comments or CDATA, a cell without a reference).
+ */
+export function carriageReturnTexts(files: Map<string, Uint8Array>, layout: SheetLayout): { texts: Map<string, string>[]; unreadable: boolean } {
+  let unreadable = false;
+  const texts = layout.sheetParts.map(() => new Map<string, string>());
+  const has = (data: Uint8Array) => hasAscii(data, "_x000") || hasAscii(data, "&#");
+  // Shared strings with a carriage return, by index.
+  const shared = new Map<number, string>();
+  const sstData = layout.sharedStringsPart ? files.get(layout.sharedStringsPart) : undefined;
+  try {
+    if (sstData && has(sstData)) {
+      const xml = decodeXml(sstData, layout.sharedStringsPart!);
+      if (CR_ESCAPE.test(xml)) {
+        if (xml.includes("<![CDATA[") || xml.includes("<!--")) unreadable = true;
+        else {
+          const SI_RE = /<(\w+:)?si\b[^>]*?(?:\/>|>([\s\S]*?)<\/\1si>)/g;
+          let i = 0;
+          for (let m = SI_RE.exec(xml); m; m = SI_RE.exec(xml), i++) {
+            if (m[2] && CR_ESCAPE.test(m[2])) shared.set(i, stringItemText(m[2]));
+          }
+        }
+      }
+    }
+  } catch {
+    unreadable = true;
+  }
+  layout.sheetParts.forEach((part, si) => {
+    const data = part ? files.get(part) : undefined;
+    if (!data) return;
+    const local = has(data);
+    if (shared.size === 0 && !local) return;
+    try {
+      const xml = decodeXml(data, part!);
+      // Inline strings and string results ("str") hold their own text.
+      if (shared.size === 0 && !CR_ESCAPE.test(xml)) return;
+      if (xml.includes("<![CDATA[") || xml.includes("<!--")) {
+        unreadable = true;
+        return;
+      }
+      const C_RE = /<(\w+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1c>)/g;
+      for (let m = C_RE.exec(xml); m; m = C_RE.exec(xml)) {
+        const attrs = parseAttributes(m[2]);
+        const type = attrIn(attrs, "t");
+        if (type !== "s" && type !== "inlineStr" && type !== "str") continue;
+        const body = m[3] ?? "";
+        let text: string | undefined;
+        if (type === "s") {
+          const v = /<(?:\w+:)?v>\s*(\d+)\s*</.exec(body);
+          text = v ? shared.get(Number(v[1])) : undefined;
+        } else if (CR_ESCAPE.test(body)) {
+          // A string result keeps its formula, which is read from the formula itself, so only the value is fixed.
+          const is = type === "inlineStr" ? /<(\w+:)?is\b[^>]*>([\s\S]*?)<\/\1is>/.exec(body) : /<(\w+:)?v\b[^>]*>([\s\S]*?)<\/\1v>/.exec(body);
+          text = is ? (type === "inlineStr" ? stringItemText(is[2]) : decodeExcelEscapes(decodeEntities(is[2]))) : undefined;
+        }
+        if (text === undefined || !text.includes("\r")) continue;
+        const ref = parseCellRef(attrIn(attrs, "r"));
+        if (!ref) {
+          unreadable = true;
+          continue;
+        }
+        texts[si].set(`${ref.row - 1}:${ref.col - 1}`, text);
+      }
+    } catch {
+      unreadable = true;
+    }
+  });
+  return { texts, unreadable };
 }
 
 // ------------------------------------------------------- shared formulas
@@ -555,13 +661,7 @@ export function readSheetLayout(bytes: Uint8Array): SheetLayout {
  * element in the sheet XML, shifted to the dependent's cell, so it does not
  * depend on how SheetJS reads shared formulas.
  */
-export function sharedFormulaTexts(bytes: Uint8Array, parts: (string | null)[]): Map<string, string>[] {
-  let files: Map<string, Uint8Array>;
-  try {
-    files = readSome(bytes, parts.filter((p): p is string => p !== null));
-  } catch {
-    return parts.map(() => new Map());
-  }
+export function sharedFormulaTexts(files: Map<string, Uint8Array>, parts: (string | null)[]): Map<string, string>[] {
   return parts.map((part) => {
     const out = new Map<string, string>();
     const data = part === null ? undefined : files.get(part);

@@ -15,6 +15,8 @@ import {
   XlsxPatchError,
   formulaProblem,
   patchXlsx,
+  carriageReturnTexts,
+  readParts,
   readSheetLayout,
   sharedFormulaTexts,
   storedFormula,
@@ -150,6 +152,8 @@ export interface Model {
   date1904?: boolean;
   /** Set when a restored backup did not say where rows and columns moved, so cells kept as they were (see KeptCells) are not known. */
   keptLost?: boolean;
+  /** Set when an .xlsx cell's carriage return could not be read from the XML (see carriageReturnTexts): the grid shows it as a line feed. */
+  lineBreaksLost?: boolean;
   /**
    * Set by retarget() when a .csv/.tsv is made from one sheet (or .mat
    * variable) of several: which one, and the names of the others, which the
@@ -719,7 +723,15 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
   const { layout, error: layoutError } = readLayout(bytes, fileType);
   // SheetJS shifts shared-formula text wrongly when it contains string literals or
   // sheet names that look like cell references, so dependents are read from the XML.
-  const sharedTexts = layout ? sharedFormulaTexts(bytes, layout.sheetParts) : [];
+  // The sheet parts (and shared strings) are inflated once, for both readers.
+  // The shared strings only when one of them has a line feed, the only place a lost CR can be.
+  const sst = (wb as { Strings?: { t?: unknown }[] }).Strings;
+  const sstBreaks = Array.isArray(sst) && sst.some((x) => typeof x?.t === "string" && x.t.includes("\n"));
+  const parts = layout ? readParts(bytes, [...layout.sheetParts, sstBreaks ? layout.sharedStringsPart : undefined]) : new Map<string, Uint8Array>();
+  const sharedTexts = layout ? sharedFormulaTexts(parts, layout.sheetParts) : [];
+  // SheetJS reads a CR LF in cell text as LF; the cells that had one get their text from the XML.
+  const lineBreaks = layout ? carriageReturnTexts(parts, layout) : null;
+  parts.clear();
   const formulas: Map<string, string>[] = [];
   const sheets: Sheet[] = wb.SheetNames.map((name, si) => {
     const ws = wb.Sheets[name];
@@ -749,6 +761,10 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
       setFormula(r, c, text, data[r]?.[c]);
     }
     formulas.push(rawFormulas);
+    for (const [key, text] of lineBreaks?.texts[si] ?? []) {
+      const [r, c] = key.split(":").map(Number);
+      if (cells[r]?.[c] === text.replace(/\r\n/g, "\n")) cells[r][c] = text;
+    }
     const sheet: Sheet = { name, cells, editable: true, fc };
     if (kept) sheet.kept = kept;
     return sheet;
@@ -761,6 +777,7 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
   if (date1904) model.date1904 = true;
   const names = definedNames(wb);
   if (names.length > 0) model.names = names;
+  if (lineBreaks?.unreadable) model.lineBreaksLost = true;
   if (fileType === "xlsx" || fileType === "xlsm") {
     model.xlsx = openedPackage(bytes, fileType, sheets, formulas, layout, layoutError);
   }
@@ -1573,9 +1590,13 @@ export function serializeModel(model: Model): SerializeResult {
     };
   };
   // A restored backup that lost track of moved cells: their original types are not known (see KeptCells).
-  const lost = model.keptLost
-    ? " Cells that rows and columns moved before this window was restored are saved from their text, so text that looks like a number or a date may be saved as one."
-    : "";
+  const lost =
+    (model.keptLost
+      ? " Cells that rows and columns moved before this window was restored are saved from their text, so text that looks like a number or a date may be saved as one."
+      : "") +
+    (model.lineBreaksLost
+      ? " Some cells have a line break written as a carriage return and line feed that Sheet Editor could not read, so it saves them with a line feed only."
+      : "");
   const source = model.xlsx;
   if (source && source.fileType === model.fileType) {
     try {
