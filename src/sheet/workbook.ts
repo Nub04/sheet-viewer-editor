@@ -180,23 +180,163 @@ function pollutionError(keys: string[]): Error {
   );
 }
 
-function cellText(v: unknown): string {
-  return v instanceof Date ? v.toISOString().slice(0, 10) : String(v);
+/** What a date number format shows: bits of DATE_PART, TIME_PART, ELAPSED and SECONDS; 0 for a format that is not a date. */
+const DATE_PART = 1;
+const TIME_PART = 2;
+const ELAPSED = 4;
+const SECONDS = 8;
+/** Cached by format text: a workbook has few formats. */
+const dateFormats = new Map<string, number>();
+
+function dateKind(format: string | undefined): number {
+  if (!format || format === "General") return 0;
+  let kind = dateFormats.get(format);
+  if (kind === undefined) {
+    kind = 0;
+    if (XLSX.SSF.is_date(format) === true) {
+      // Quoted text, escaped characters, colours and locales are not date parts; [h], [m] and [s] (elapsed time) are.
+      const f = format.replace(/"[^"]*"|\\.|\[(?![hms]+\])[^\]]*\]|AM\/PM|A\/P/gi, "");
+      const time = /[hs]/i.test(f);
+      if (/\[[hms]+\]/i.test(f)) kind = ELAPSED;
+      else kind = (time ? TIME_PART : 0) | (/[ydeb]/i.test(f) || (/m/i.test(f) && !time) ? DATE_PART : 0);
+      if (/s/i.test(f)) kind |= SECONDS;
+      if (kind === 0) kind = DATE_PART;
+    }
+    if (dateFormats.size > 1000) dateFormats.clear();
+    dateFormats.set(format, kind);
+  }
+  return kind;
 }
 
-/** Make every row the same width and turn values into text. */
-function rectangular(rows: unknown[][]): string[][] {
-  let width = 1;
-  for (const r of rows) width = Math.max(width, r ? r.length : 0);
-  return rows.map((r) => {
+/** Last serial in Excel's date range, 9999-12-31. */
+const LAST_SERIAL = 2958465;
+
+/**
+ * The grid text of a date or time cell: "2023-03-15", "2023-03-15 18:00",
+ * "18:00" or, for elapsed time, "36:00", by what its number format shows,
+ * with seconds when the format or the value has them. Worked out from the
+ * serial number with UTC arithmetic, never a local-time Date, so every time
+ * zone reads the same day. A date-only format shows the day the serial is
+ * in, as Excel does; a time is rounded to the second, and a date and time
+ * that rounds up to midnight shows the next day. A serial no date can show
+ * (negative, or past 9999-12-31) reads as its number.
+ */
+function dateText(serial: number, kind: number, date1904: boolean): string {
+  if (!(serial >= 0) || serial > (kind & ELAPSED ? Number.MAX_SAFE_INTEGER / 86400 : LAST_SERIAL)) return String(serial);
+  const out: number[] = [];
+  const two = (n: number) => out.push(48 + Math.floor(n / 10), 48 + (n % 10));
+  const secs = kind & (TIME_PART | ELAPSED) ? Math.round(serial * 86400) : Math.floor(serial) * 86400;
+  const tod = secs % 86400;
+  if (kind & DATE_PART) {
+    // The 1900 date system: 1 is 1900-01-01, 0 is 1900-01-00 and 60 is 1900-02-29, a day that did not exist.
+    let day = (secs - tod) / 86400 + (date1904 ? 1462 : 0);
+    let y = 1900;
+    let m = 1;
+    let d = 0;
+    if (day === 60) {
+      m = 2;
+      d = 29;
+    } else if (day !== 0) {
+      if (day > 60) day--;
+      const t = new Date(Date.UTC(1899, 11, 31) + day * 86400000);
+      y = t.getUTCFullYear();
+      m = t.getUTCMonth() + 1;
+      d = t.getUTCDate();
+    }
+    if (y > 9999) return String(serial);
+    two(Math.floor(y / 100));
+    two(y % 100);
+    out.push(45);
+    two(m);
+    out.push(45);
+    two(d);
+  }
+  if (kind & (TIME_PART | ELAPSED)) {
+    if (out.length > 0) out.push(32);
+    const hours = kind & ELAPSED ? Math.floor(secs / 3600) : Math.floor(tod / 3600);
+    if (hours >= 100) for (const ch of String(hours)) out.push(ch.charCodeAt(0));
+    else two(hours);
+    out.push(58);
+    two(Math.floor(tod / 60) % 60);
+    if (kind & SECONDS || tod % 60 !== 0) {
+      out.push(58);
+      two(tod % 60);
+    }
+  }
+  // One flat string, not a chain of concatenated pieces.
+  return String.fromCharCode.apply(null, out);
+}
+
+/**
+ * The date texts of one workbook read. A date column repeats its values, and
+ * each distinct one is formatted once and its text shared by the cells.
+ */
+class DateTexts {
+  private readonly seen = new Map<string, Map<number, string>>();
+  private count = 0;
+  constructor(readonly date1904: boolean) {}
+  text(serial: number, format: string, kind: number): string {
+    let byValue = this.seen.get(format);
+    if (!byValue) this.seen.set(format, (byValue = new Map()));
+    let text = byValue.get(serial);
+    if (text === undefined) {
+      // Bounded: a column of distinct timestamps should not keep a second copy of itself while it is read.
+      if (++this.count > 100_000) {
+        this.seen.clear();
+        this.count = 1;
+        this.seen.set(format, (byValue = new Map()));
+      }
+      text = dateText(serial, kind, this.date1904);
+      byValue.set(serial, text);
+    }
+    return text;
+  }
+}
+
+/** A cell's grid text. Dates read as text in the same form in every time zone (see dateText). */
+function cellText(cell: XLSX.CellObject, dates: DateTexts): string {
+  const v = cell.v;
+  switch (cell.t) {
+    case "s":
+      return typeof v === "string" ? v : String(v ?? "");
+    case "n": {
+      const kind = dateKind(cell.z as string | undefined);
+      return kind ? dates.text(v as number, cell.z as string, kind) : String(v);
+    }
+    case "b":
+      return String(v);
+    case "d":
+      // Not made with cellDates off; the UTC day is the stored one.
+      return v instanceof Date ? (isNaN(v.getTime()) ? "" : v.toISOString().slice(0, 10)) : String(v ?? "");
+    default:
+      // Error values and empty (styled) cells read as blank.
+      return "";
+  }
+}
+
+/**
+ * The grid of a sheet read with `dense: true`: every row from row 1 to the
+ * end of the used range, each as wide as the range from column A. Built from
+ * the cells directly (not sheet_to_json, which turns date-formatted numbers
+ * into local-time Dates).
+ */
+function gridOf(ws: XLSX.WorkSheet, data: (XLSX.CellObject | undefined)[][], dates: DateTexts): string[][] {
+  const ref = ws["!ref"];
+  if (!ref) return [];
+  const end = XLSX.utils.decode_range(ref).e;
+  const width = Math.max(1, end.c + 1);
+  const cells: string[][] = new Array(end.r + 1);
+  for (let r = 0; r <= end.r; r++) {
     // Sized up front: a pushed row keeps spare capacity for its whole life.
     const out: string[] = new Array(width);
+    const row = data[r];
     for (let c = 0; c < width; c++) {
-      const v = r ? r[c] : undefined;
-      out[c] = v == null ? "" : cellText(v);
+      const cell = row ? row[c] : undefined;
+      out[c] = cell && cell.v != null ? cellText(cell, dates) : "";
     }
-    return out;
-  });
+    cells[r] = out;
+  }
+  return cells;
 }
 
 /** Prefix of a hot-exit backup of an .xlsx/.xlsm; see backupBytes(). */
@@ -282,7 +422,9 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
 
   // xlfn keeps the _xlfn. prefix on formulas, so they can be written back as Excel stores them.
   // Dense sheets (rows of cell arrays) read faster and use less memory than one key per cell.
-  const wb = XLSX.read(bytes, { type: "array", cellDates: true, xlfn: true, dense: true } as XLSX.ParsingOptions);
+  // Dates stay serial numbers (cellDates off) and keep their number format (cellNF), so they read the same in every time zone.
+  const wb = XLSX.read(bytes, { type: "array", cellDates: false, cellNF: true, xlfn: true, dense: true } as XLSX.ParsingOptions);
+  const dates = new DateTexts(!!wb.Workbook?.WBProps?.date1904);
   const { layout, error: layoutError } = readLayout(bytes, fileType);
   // SheetJS shifts shared-formula text wrongly when it contains string literals or
   // sheet names that look like cell references, so dependents are read from the XML.
@@ -290,22 +432,19 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
   const formulas: Map<string, string>[] = [];
   const sheets: Sheet[] = wb.SheetNames.map((name, si) => {
     const ws = wb.Sheets[name];
-    const ref = ws["!ref"];
-    const range = ref ? XLSX.utils.decode_range(ref) : null;
-    const opts: XLSX.Sheet2JSONOpts = { header: 1, raw: true, defval: "", blankrows: true };
-    // Start at A1 even if the used range doesn't, so references stay right.
-    if (range) opts.range = { s: { r: 0, c: 0 }, e: range.e };
-    const cells = rectangular(XLSX.utils.sheet_to_json<unknown[]>(ws, opts));
+    const data = denseRows(ws);
+    // Starts at A1 even if the used range doesn't, so references stay right.
+    const cells = gridOf(ws, data, dates);
     const fc: Record<string, [string, unknown]> = {};
     const rawFormulas = new Map<string, string>();
     const setFormula = (r: number, c: number, text: string, cell: XLSX.CellObject | undefined) => {
       const formula = "=" + cleanFormula(text);
       cells[r][c] = formula;
       rawFormulas.set(`${r}:${c}`, text);
-      const stored = cell?.t === "e" ? cell.w || "#VALUE!" : cell?.v instanceof Date ? cellText(cell.v) : cell?.v;
+      const stored =
+        cell?.t === "e" ? cell.w || "#VALUE!" : cell?.t === "n" && dateKind(cell.z as string | undefined) ? cellText(cell, dates) : cell?.v;
       fc[`${r}:${c}`] = [formula, stored];
     };
-    const data = denseRows(ws);
     data.forEach((row, r) => {
       if (!row || !cells[r]) return;
       row.forEach((cell, c) => {
