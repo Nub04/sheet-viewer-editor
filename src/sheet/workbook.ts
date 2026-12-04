@@ -3,6 +3,7 @@
 // and loaded the first time a spreadsheet opens, so previews never load
 // SheetJS.
 import * as XLSX from "xlsx";
+import { unzipSync, zipSync, Zippable } from "fflate";
 import { parseDelimited, serializeDelimited, encodeText, decodeText, readsAsCp1252, representable, countStrayBytes, DelimitedFormat, DelimitedSource, TextEncodingName } from "./csv";
 import { MatEdit, MatFile, MatVariable, matValueProblem, parseMat, writeMat } from "./mat";
 import { SheetMove, movedFormula } from "./formulaText";
@@ -666,6 +667,44 @@ function parseDelimitedModel(bytes: Uint8Array, fileType: "csv" | "tsv", backup?
   };
 }
 
+/** Characters JavaScript's trim() removes that ODF does not treat as space. */
+const TRIMMED_NOT_SPACE = /[\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/g;
+
+/**
+ * An .ods with its content.xml spelled so SheetJS's reader takes the text as
+ * it is. That reader decodes Excel's "_xHHHH_" escapes, which .ods does not
+ * have ("_x0041_" would read as "A"), and trims each paragraph with trim(),
+ * which also drops a no-break space or U+FEFF at either end. So a literal
+ * "_x" is written as Excel's escape for "_", and those characters as
+ * character references, which the reader decodes after it trims. The bytes
+ * are given back unchanged when content.xml holds neither.
+ */
+function odsForSheetJS(bytes: Uint8Array): Uint8Array {
+  let content: Uint8Array | undefined;
+  try {
+    content = unzipSync(bytes, { filter: (f) => f.name === "content.xml" })["content.xml"];
+  } catch {
+    return bytes;
+  }
+  if (!content) return bytes;
+  const xml = new TextDecoder().decode(content);
+  // A byte order mark at the very start is the file's own.
+  const start = xml.charCodeAt(0) === 0xfeff ? 1 : 0;
+  const body = xml.slice(start);
+  const fixed = body
+    .replace(/_(x[0-9A-Fa-f]{4}_)/g, "_x005F_$1")
+    .replace(TRIMMED_NOT_SPACE, (ch) => `&#x${ch.charCodeAt(0).toString(16)};`);
+  if (fixed === body) return bytes;
+  let files: Zippable;
+  try {
+    files = unzipSync(bytes);
+  } catch {
+    return bytes;
+  }
+  files["content.xml"] = new TextEncoder().encode(xml.slice(0, start) + fixed);
+  return zipSync(files, { level: 1 });
+}
+
 function parse(bytes: Uint8Array, fileType: FileType): Model {
   if (fileType === "mat") return parseMatModel(bytes);
   if (fileType === "csv" || fileType === "tsv") return parseDelimitedModel(bytes, fileType);
@@ -673,7 +712,8 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
   // xlfn keeps the _xlfn. prefix on formulas, so they can be written back as Excel stores them.
   // Dense sheets (rows of cell arrays) read faster and use less memory than one key per cell.
   // Dates stay serial numbers (cellDates off) and keep their number format (cellNF), so they read the same in every time zone.
-  const wb = XLSX.read(bytes, { type: "array", cellDates: false, cellNF: true, xlfn: true, dense: true } as XLSX.ParsingOptions);
+  const read = fileType === "ods" ? odsForSheetJS(bytes) : bytes;
+  const wb = XLSX.read(read, { type: "array", cellDates: false, cellNF: true, xlfn: true, dense: true } as XLSX.ParsingOptions);
   const date1904 = !!wb.Workbook?.WBProps?.date1904;
   const dates = new DateTexts(date1904);
   const { layout, error: layoutError } = readLayout(bytes, fileType);

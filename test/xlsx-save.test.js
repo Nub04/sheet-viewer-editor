@@ -979,6 +979,19 @@ const xmlOf = (bytes, re) =>
     .join("");
 
 
+test("an .ods cell with _x0041_, U+FEFF or a no-break space at its ends reads and saves as it is", async () => {
+  const values = ["_x0041_", "﻿x", " y ", "a_x000d_b"];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([values]), "S");
+  const ods = new Uint8Array(XLSX.write(wb, { type: "array", bookType: "ods" }));
+  const s = await h.open(ods, "a.ods");
+  assert.deepEqual(s.doc.model.sheets[0].cells[0], values);
+  await s.edit(0, 1, 0, "z");
+  const out = await s.save();
+  assert.deepEqual(h.workbook.parseModel(out, "ods").sheets[0].cells[0], values);
+  const xml = xmlOf(out, /content\.xml/);
+  for (const v of values) assert.ok(xml.includes(v), `${JSON.stringify(v)} in content.xml`);
+});
 
 test("Save As .ods asks before a cell's CR or control character is lost, and names the cell", async () => {
   const s = await h.open(new TextEncoder().encode('"a\rb",ok,"c\u0001d"\n'), "a.csv");
