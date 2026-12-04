@@ -438,7 +438,7 @@ test(".mat: integer and logical classes refuse fractions, NaN, Inf and values ou
   const refused = [
     ["int8", "1.5"], ["int8", "128"], ["int8", "-129"], ["int8", "NaN"], ["int8", "Inf"], ["uint8", "-1"], ["uint8", "256"],
     ["int16", "40000"], ["uint16", "0.5"], ["int32", "3e9"], ["uint32", "-0.5"], ["int64", "9223372036854775808"],
-    ["uint64", "18446744073709551616"], ["uint64", "1e19"], ["logical", "2"], ["logical", "-1"], ["logical", "0.5"], ["logical", "NaN"],
+    ["uint64", "18446744073709551616"], ["uint64", "2e19"], ["int64", "1e19"], ["int64", "9.223372036854775808e18"], ["logical", "2"], ["logical", "-1"], ["logical", "0.5"], ["logical", "NaN"],
   ];
   for (const [cls, text] of refused) {
     const { s, warnings } = await typeInto(file(matrix("A", cls, [[1]])), text);
@@ -476,6 +476,9 @@ test(".mat: integer and logical classes refuse a decimal that is whole only once
     ["int8", "1.0e1", 10], ["int8", "1.5e1", 15], ["int8", "100e-2", 1], ["int8", "5.", 5], ["int8", "-0.0", 0], ["int8", "0e-400", 0],
     ["int8", "-12.000", -12], ["int8", "0.127e3", 127], ["uint8", "+0002.55e2", 255], ["logical", "1.000", 1], ["logical", "10e-1", 1],
     ["logical", "", 0], ["int64", "4503599627370497", 4503599627370497n], ["int64", "45035996273704970e-1", 4503599627370497n],
+    // Past 2^53 a double no longer holds every whole number, but the digits do.
+    ["int64", "1e18", 1000000000000000000n], ["int64", "-9.223372036854775808e18", -9223372036854775808n], ["uint64", "1e19", 10000000000000000000n],
+    ["uint64", "1.8446744073709551615E19", 18446744073709551615n], ["int64", "9007199254740993.0", 9007199254740993n],
   ];
   for (const [cls, text, want] of taken) {
     const { s, warnings } = await typeInto(file(matrix("A", cls, [[1]])), text);

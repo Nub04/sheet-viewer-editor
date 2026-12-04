@@ -537,7 +537,6 @@ function readInteger(className: string, s: string, text: string): bigint | strin
     const w = exactWhole(s);
     if (w === "fraction") return `${holds}; "${text}" is not one.`;
     if (w === "large") return `${holds}; "${text}" is outside that.`;
-    if (w > BigInt(Number.MAX_SAFE_INTEGER) || w < -BigInt(Number.MAX_SAFE_INTEGER)) return `"${text}" is too large to read exactly; type it as digits. ${holds}.`;
     v = w;
   } else {
     const n = readNumber(s);
