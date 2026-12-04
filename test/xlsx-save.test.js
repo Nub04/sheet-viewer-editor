@@ -754,3 +754,10 @@ test("a rebuild keeps the date format of a formula cell over a date", async () =
   check(sheetOf(await s.save()), "xlsx rewrite");
   for (const type of ["xls", "xlsb", "ods"]) check(sheetOf(await s.saveAs(`b.${type}`)), type);
 });
+
+test("a formula cell shown as a date is written to Save As .csv as a date, as the grid shows it", async () => {
+  // B1 =A1 and C1 =A1+0.75 are formatted as dates; D1 =A1 is not, so it shows the serial, as Excel does.
+  const sheet = `${DECL}<worksheet xmlns="${MAIN}"><sheetData><row r="1"><c r="A1" s="3"><v>45000</v></c><c r="B1" s="3"><f>A1</f><v>45000</v></c><c r="C1" s="1"><f>A1+0.75</f><v>45000.75</v></c><c r="D1"><f>A1</f><v>45000</v></c><c r="E1" s="3"><f>"x"</f><v>x</v></c></row></sheetData></worksheet>`;
+  const s = await h.open(book({ sheet }), "a.xlsx");
+  assert.equal(Buffer.from(await s.saveAs("a.csv")).toString("utf8").split("\n")[0], "2023-03-15,2023-03-15,2023-03-15 18:00,45000,x");
+});

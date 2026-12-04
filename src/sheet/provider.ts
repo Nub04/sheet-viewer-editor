@@ -220,6 +220,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
           note: s.note,
           fc: s.fc,
           kv: workbook().keptValues(s)?.kv,
+          kf: workbook().keptFormulaKinds(s) ?? undefined,
         })),
       });
 

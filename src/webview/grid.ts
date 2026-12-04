@@ -2,6 +2,8 @@
 // spacer rows and columns stand in for the rest, so huge files scroll fast.
 // The host owns the model: every edit is sent to it and becomes an undo step.
 
+import { dateText } from "../sheet/dateText";
+
 declare function acquireVsCodeApi(): {
   postMessage(msg: unknown): void;
   getState(): any;
@@ -18,6 +20,8 @@ interface Sheet {
   kv?: number[];
   /** Each kv cell's text when the model arrived; a cell edited since is read as its new text. */
   kvTexts?: string[];
+  /** Formula cells the file shows as dates: flat [row, col, kind] triples, row-major (kind as in dateText). */
+  kf?: number[];
 }
 interface Pos {
   r: number;
@@ -125,7 +129,25 @@ function displayValue(r: number, c: number, raw: string): string {
       date1904,
     });
   }
-  return window.SheetFormula!.display(engine.value(active, r, c));
+  const v = engine.value(active, r, c);
+  const kind = typeof v === "number" ? dateKindAt(sheet()?.kf, r, c) : 0;
+  return kind ? dateText(v as number, kind, date1904) : window.SheetFormula!.display(v);
+}
+
+/** The kind of date a formula cell shows (see Sheet.kf), or 0. */
+function dateKindAt(kf: number[] | undefined, r: number, c: number): number {
+  if (!kf) return 0;
+  let lo = 0;
+  let hi = kf.length / 3 - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const mr = kf[mid * 3];
+    const mc = kf[mid * 3 + 1];
+    if (mr < r || (mr === r && mc < c)) lo = mid + 1;
+    else if (mr > r || mc > c) hi = mid - 1;
+    else return kf[mid * 3 + 2];
+  }
+  return 0;
 }
 
 function updateFormulaBar(): void {

@@ -531,3 +531,13 @@ test("grid: formulas over a workbook's dates read their serial numbers, in the 1
   await dom.message({ type: "init", sheets: [{ name: "S1", cells, editable: true, kv: [0, 0, 43538] }], fileName: "f.xlsx", fileType: "xlsx", date1904: true });
   assert.deepEqual(shown(), ["43539", "2023"]);
 });
+
+test("grid: a formula cell the file shows as a date shows its result as a date", async () => {
+  const { $, init } = bootGrid({});
+  window.SheetFormula = require("../media/formula.js");
+  // kf lists formula cells shown as dates: row, col and the kind of date (1: a date, 3: a date and time).
+  const cells = [["2023-03-15", "=A1+1", "=A1+0.75", "=A1+1", '="x"']];
+  await init([{ name: "S1", cells, editable: true, kv: [0, 0, 45000], kf: [0, 1, 1, 0, 2, 3, 0, 4, 1] }]);
+  const shown = [1, 2, 3, 4].map((c) => $("grid").querySelector(`td[data-row="0"][data-col="${c}"]`).textContent);
+  assert.deepEqual(shown, ["2023-03-16", "2023-03-15 18:00", "45001", "x"]);
+});

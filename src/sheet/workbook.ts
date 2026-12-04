@@ -18,6 +18,7 @@ import {
   sharedFormulaTexts,
   storedFormula,
 } from "./xlsxPatch";
+import { DATE_PART, ELAPSED, PLACES, SECONDS, TIME_PART, dateText } from "./dateText";
 
 // The formula engine is plain JS shared with the webview; it sits next to
 // this file in dist/ and is not bundled.
@@ -237,19 +238,10 @@ function pollutionError(keys: string[]): Error {
   );
 }
 
-/**
- * What a date number format shows: bits of DATE_PART, TIME_PART, ELAPSED and
- * SECONDS, plus the decimal places of the seconds ("ss.00": 2) times
- * PLACES; 0 for a format that is not a date.
- */
-const DATE_PART = 1;
-const TIME_PART = 2;
-const ELAPSED = 4;
-const SECONDS = 8;
-const PLACES = 16;
 /** Cached by format text: a workbook has few formats. */
 const dateFormats = new Map<string, number>();
 
+/** What a date number format shows, as dateText reads it (see dateText.ts); 0 for a format that is not a date. */
 function dateKind(format: string | undefined): number {
   if (!format || format === "General") return 0;
   let kind = dateFormats.get(format);
@@ -270,76 +262,6 @@ function dateKind(format: string | undefined): number {
     dateFormats.set(format, kind);
   }
   return kind;
-}
-
-/** Last serial in Excel's date range, 9999-12-31. */
-const LAST_SERIAL = 2958465;
-
-/**
- * The grid text of a date or time cell: "2023-03-15", "2023-03-15 18:00",
- * "18:00" or, for elapsed time, "36:00", by what its number format shows,
- * with seconds when the format or the value has them. Worked out from the
- * serial number with UTC arithmetic, never a local-time Date, so every time
- * zone reads the same day. A date-only format shows the day the serial is
- * in, as Excel does; a time is rounded to the second, or to the tenths,
- * hundredths or thousandths its format shows ("ss.0"), and a date and time
- * that rounds up to midnight shows the next day. A serial no date can show
- * (negative, or past 9999-12-31) reads as its number.
- */
-function dateText(serial: number, kind: number, date1904: boolean): string {
-  // Fractions of a second the format shows: rounded to them, not to the second.
-  const places = Math.floor(kind / PLACES) & 3;
-  const scale = places ? 10 ** places : 1;
-  if (!(serial >= 0) || serial > (kind & ELAPSED ? Number.MAX_SAFE_INTEGER / 86400 / scale : LAST_SERIAL)) return String(serial);
-  const out: number[] = [];
-  const two = (n: number) => out.push(48 + Math.floor(n / 10), 48 + (n % 10));
-  const units = kind & (TIME_PART | ELAPSED) ? Math.round(serial * 86400 * scale) : Math.floor(serial) * 86400 * scale;
-  const secs = places ? Math.floor(units / scale) : units;
-  const tod = secs % 86400;
-  if (kind & DATE_PART) {
-    // The 1900 date system: 1 is 1900-01-01, 0 is 1900-01-00 and 60 is 1900-02-29, a day that did not exist.
-    let day = (secs - tod) / 86400 + (date1904 ? 1462 : 0);
-    let y = 1900;
-    let m = 1;
-    let d = 0;
-    if (day === 60) {
-      m = 2;
-      d = 29;
-    } else if (day !== 0) {
-      if (day > 60) day--;
-      const t = new Date(Date.UTC(1899, 11, 31) + day * 86400000);
-      y = t.getUTCFullYear();
-      m = t.getUTCMonth() + 1;
-      d = t.getUTCDate();
-    }
-    if (y > 9999) return String(serial);
-    two(Math.floor(y / 100));
-    two(y % 100);
-    out.push(45);
-    two(m);
-    out.push(45);
-    two(d);
-  }
-  if (kind & (TIME_PART | ELAPSED)) {
-    if (out.length > 0) out.push(32);
-    const hours = kind & ELAPSED ? Math.floor(secs / 3600) : Math.floor(tod / 3600);
-    if (hours >= 100) for (const ch of String(hours)) out.push(ch.charCodeAt(0));
-    else two(hours);
-    out.push(58);
-    two(Math.floor(tod / 60) % 60);
-    if (kind & SECONDS || tod % 60 !== 0) {
-      out.push(58);
-      two(tod % 60);
-    }
-    if (places) {
-      out.push(46);
-      const frac = String(units - secs * scale);
-      for (let i = frac.length; i < places; i++) out.push(48);
-      for (let i = 0; i < frac.length; i++) out.push(frac.charCodeAt(i));
-    }
-  }
-  // One flat string, not a chain of concatenated pieces.
-  return String.fromCharCode.apply(null, out);
 }
 
 /**
@@ -549,6 +471,18 @@ function eachKeptFormula(sheet: Sheet, then: (r: number, c: number, format: stri
     const c = moves.length ? follow(at - r0 * kept.width, moves, "col") : at - r0 * kept.width;
     if (r >= 0 && c >= 0 && Formula.isFormula(sheet.cells[r]?.[c])) then(r, c, kept.formats[kept.formulaFormat[i]]);
   }
+}
+
+/**
+ * Where the formula cells of `sheet` shown as dates are now, with what each
+ * shows (see dateKind), as flat [row, col, kind] triples in row-major
+ * order; null for none. The grid and Save As .csv show their number results
+ * as dates, as the file does.
+ */
+export function keptFormulaKinds(sheet: Sheet | undefined): number[] | null {
+  const kf: number[] = [];
+  if (sheet) eachKeptFormula(sheet, (r, c, format) => kf.push(r, c, dateKind(format)));
+  return kf.length ? kf : null;
 }
 
 /**
@@ -1683,8 +1617,19 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
     // Text that reads like a formula ("=x") but was stored as text is written as its text.
     const asText = textNotFormulas(chosen);
     const formulas = model.fileType !== "mat";
+    // A formula cell shown as a date writes its number result as a date, as the grid shows it.
+    // The cells are visited in row-major order, the order of the list, so one cursor walks it.
+    const kf = keptFormulaKinds(chosen);
+    let k = 0;
+    const shown = (v: unknown, r: number, c: number) => {
+      if (kf && typeof v === "number") {
+        while (k < kf.length && (kf[k] < r || (kf[k] === r && kf[k + 1] < c))) k += 3;
+        if (kf[k] === r && kf[k + 1] === c) return dateText(v, kf[k + 2], !!model.date1904);
+      }
+      return Formula.display(v);
+    };
     const cells = chosen.cells.map((row, ri) =>
-      row.map((raw, ci) => (formulas && Formula.isFormula(raw) && !asText?.has(`${ri}:${ci}`) ? Formula.display(engine().value(si, ri, ci)) : raw)),
+      row.map((raw, ci) => (formulas && Formula.isFormula(raw) && !asText?.has(`${ri}:${ci}`) ? shown(engine().value(si, ri, ci), ri, ci) : raw)),
     );
     const others = model.sheets.filter((_, i) => i !== si).map((s) => s.name);
     return {
