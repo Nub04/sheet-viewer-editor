@@ -745,7 +745,8 @@ function parseBackup(bytes: Uint8Array, fileType: "xlsx" | "xlsm"): Model {
     const sheet = model.sheets[i];
     sheet.cells = entry.cells;
     if (typeof entry.shifts === "number" && entry.shifts > 0) sheet.shifts = entry.shifts;
-    if (isMoves(entry.moves)) {
+    // Each logged move is one shift; a backup whose moves do not account for its shifts lost track of them.
+    if (isMoves(entry.moves) && entry.moves.length === (sheet.shifts ?? 0)) {
       if (entry.moves.length > 0) sheet.moves = entry.moves.map((m) => ({ axis: m.axis, at: m.at, insert: m.insert }));
     } else if (sheet.shifts) {
       // A backup that does not say where rows and columns moved: the kept cells cannot be found.

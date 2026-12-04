@@ -388,9 +388,13 @@ test("a backup that does not say where rows moved is restored, and its rewrite s
   new DataView(old.buffer).setUint32(8, text.length, true);
   old.set(text, 12);
   old.set(backup.subarray(12 + length), 12 + text.length);
-  const result = h.workbook.serializeModel(h.workbook.parseModel(old, "xlsx"));
+  const restored = h.workbook.parseModel(old, "xlsx");
+  const result = h.workbook.serializeModel(restored);
   assert.match(result.warning, /restored/);
   assert.equal(sheetOf(result.bytes).A1, undefined, "the inserted row is still there");
+  // A second hot exit of the restored window still knows.
+  const again = h.workbook.parseModel(h.workbook.backupBytes(restored), "xlsx");
+  assert.match(h.workbook.serializeModel(again).warning, /restored/);
 });
 
 // ------------------------------------------------------------ Save As .csv/.tsv writes one sheet
