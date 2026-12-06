@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.5
+
+- The extension's details page links to its GitHub repository and issue tracker.
+
 ## 0.5.4
 
 Fixes for saves that changed data without saying so.
