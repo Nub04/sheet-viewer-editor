@@ -57,11 +57,12 @@ const { watchMemory } = require(${JSON.stringify(path.join(__dirname, "helpers",
 
 /**
  * Checks that `got` was refused with the plain message, at a cost of at most `timesSize` times
- * its size in memory (plus 16 MB for the process) and `ms` milliseconds. Measured here: up to
- * about 5 times, nearly all of it v8.deserialize itself (an answer of 4,194,304 references to
- * one object raised the peak by 40 MB for 8 MB).
+ * its size in memory (plus 16 MB for the process) and `ms` milliseconds. Measured: up to about
+ * 5 times on Linux and 8 on Windows, nearly all of it v8.deserialize itself (an answer of
+ * 4,194,304 references to one object raised the peak by 40 MB on Linux and 64 MB on Windows,
+ * for 8 MB).
  */
-function assertRefusedCheaply(t, got, { timesSize = 6, ms = 2000 } = {}) {
+function assertRefusedCheaply(t, got, { timesSize = 10, ms = 2000 } = {}) {
   t.diagnostic(`${got.bytes} bytes: ${got.result}; ${Math.round(got.ms)} ms; peak rose by ${Math.round(got.peakGrewMb)} MB`);
   assert.equal(got.ended, undefined, got.ended);
   assert.match(got.result, /^Sheet Editor could not read this file: its reader's answer could not be read \(.+\)\.$/, got.result);

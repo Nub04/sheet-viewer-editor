@@ -9,7 +9,12 @@ const cp = require("child_process");
 const wb = require("../dist/workbook.js");
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sve-read-queue-"));
-test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+// Windows does not remove a folder whose script a process still runs: first the reads end.
+test.after(async () => {
+  wb.stopAllReads();
+  for (let i = 0; i < 500 && (wb.readState().running || wb.readState().waiting); i++) await wait(10);
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+});
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** A reader script that answers with an error after `ms` milliseconds. */
