@@ -1,9 +1,15 @@
 import * as vscode from "vscode";
-import { DATA_WRANGLER, SheetEditorProvider, stopWorkbookReads } from "./sheet/provider";
-import { PreviewProvider } from "./preview/provider";
+import { DATA_WRANGLER, SheetEditorProvider, stopSheetIdleRelease, stopWorkbookReads } from "./sheet/provider";
+import { PreviewProvider, stopPreviewIdleRelease } from "./preview/provider";
 import { loadInMatlab } from "./matlab";
 
 let preview: PreviewProvider | undefined;
+
+/** Clears the timers that give back idle code (see idleRelease.ts). */
+function stopIdleReleases(): void {
+  stopSheetIdleRelease();
+  stopPreviewIdleRelease();
+}
 
 export function activate(context: vscode.ExtensionContext): void {
   preview = new PreviewProvider(context);
@@ -13,6 +19,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.executeCommand("setContext", "sheetEditor.dataWranglerInstalled", !!vscode.extensions.getExtension(DATA_WRANGLER));
   void noteDataWrangler();
   context.subscriptions.push(
+    { dispose: stopIdleReleases },
     vscode.extensions.onDidChange(() => void noteDataWrangler()),
     vscode.window.registerCustomEditorProvider(SheetEditorProvider.viewType, sheets, {
       webviewOptions: { retainContextWhenHidden: false },
@@ -35,6 +42,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
 /** Deletes this session's slide and archive caches. VS Code waits for the returned promise. */
 export function deactivate(): Promise<void> | undefined {
+  stopIdleReleases();
   stopWorkbookReads();
   const p = preview;
   preview = undefined;

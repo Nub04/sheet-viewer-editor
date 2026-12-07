@@ -11,10 +11,39 @@ import { hashOf, watchFile } from "./diskWatch";
 import { MAX_POST_CHARS, countText } from "./limits";
 import { jsonChars } from "../postSize";
 import { shownError, shownName, shownText, statusText } from "../shown";
+import { IdleRelease, idleTimersForTesting, unloadFile } from "../idleRelease";
 
-// SheetJS is ~500 KB, so it lives in dist/workbook.js and loads on first use.
+// SheetJS is ~500 KB, so it lives in dist/workbook.js and loads on first use. It is given back
+// when idle (see idleRelease.ts): only while no sheet document lives, no open is reading and no
+// read runs or waits. A document lives from its read until VS Code disposes it, so it covers its
+// edits, saves, backups and reloads.
 let workbookModule: typeof WorkbookModule | undefined;
+let liveDocuments = 0;
+/** Opens still reading, and saves, reverts and backups still running. */
+let workbookHolds = 0;
+const workbookRelease = new IdleRelease({
+  busy: () => {
+    if (liveDocuments > 0 || workbookHolds > 0) return true;
+    const reads = workbookModule?.readState();
+    return reads !== undefined && (reads.running || reads.waiting > 0);
+  },
+  release: () => {
+    workbookModule = undefined;
+    unloadFile(path.join(__dirname, "workbook.js"), true);
+  },
+});
+/** Keeps workbook.js loaded until `work` settles. */
+function holdingWorkbook<T>(work: () => Thenable<T>): Promise<T> {
+  workbookHolds++;
+  return Promise.resolve()
+    .then(work)
+    .finally(() => {
+      workbookHolds--;
+      workbookRelease.touch();
+    });
+}
 function workbook(): typeof WorkbookModule {
+  workbookRelease.touch();
   return (workbookModule ??= require(path.join(__dirname, "workbook.js")));
 }
 
@@ -22,6 +51,20 @@ function workbook(): typeof WorkbookModule {
 export function stopWorkbookReads(): void {
   workbookModule?.stopAllReads();
 }
+
+/** The extension is stopping: no more release checks for workbook.js. */
+export function stopSheetIdleRelease(): void {
+  workbookRelease.stop();
+}
+
+/** Tests and the soak: the release of workbook.js, whether it is loaded, and the documents that keep it. */
+export const sheetIdleForTesting = {
+  release: workbookRelease,
+  loaded: (): boolean => workbookModule !== undefined,
+  liveDocuments: (): number => liveDocuments,
+  holds: (): number => workbookHolds,
+  timers: idleTimersForTesting,
+};
 
 /** How long a read runs or waits before a notification names its file and offers to cancel it. */
 export const READ_PROGRESS_MS = 2000;
@@ -255,7 +298,9 @@ export class SheetDocument implements vscode.CustomDocument {
   private constructor(
     readonly uri: vscode.Uri,
     public model: Model,
-  ) {}
+  ) {
+    liveDocuments++;
+  }
 
   /** Aborts the reads of this document (see readProcess.ts) when it is closed. */
   private readonly reads = new AbortController();
@@ -604,6 +649,10 @@ export class SheetDocument implements vscode.CustomDocument {
   }
 
   dispose(): void {
+    if (!this.closed) {
+      liveDocuments--;
+      workbookRelease.touch();
+    }
     this.closed = true;
     this.reads.abort();
     this._onDidChange.dispose();
@@ -629,7 +678,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   constructor(private readonly context: vscode.ExtensionContext) {}
 
   async openCustomDocument(uri: vscode.Uri, ctx: vscode.CustomDocumentOpenContext, token?: vscode.CancellationToken): Promise<SheetDocument> {
-    const doc = await SheetDocument.create(uri, ctx.backupId, token);
+    const doc = await holdingWorkbook(() => SheetDocument.create(uri, ctx.backupId, token));
     doc.onDidChangeCustomDocument((e) => this._onDidChangeCustomDocument.fire(e));
     // A sheet larger than the grid holds: said once here, and above the grid while it is on screen.
     // Several (the sheets after the grid is full): one message names them.
@@ -1176,17 +1225,18 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     }
   }
 
+  // Each keeps workbook.js loaded until it ends, even if VS Code disposes the document first.
   saveCustomDocument(doc: SheetDocument): Thenable<void> {
-    return doc.save();
+    return holdingWorkbook(() => doc.save());
   }
   saveCustomDocumentAs(doc: SheetDocument, target: vscode.Uri): Thenable<void> {
-    return doc.saveAs(target);
+    return holdingWorkbook(() => doc.saveAs(target));
   }
   revertCustomDocument(doc: SheetDocument): Thenable<void> {
-    return doc.revert();
+    return holdingWorkbook(() => doc.revert());
   }
   backupCustomDocument(doc: SheetDocument, ctx: vscode.CustomDocumentBackupContext): Thenable<vscode.CustomDocumentBackup> {
-    return doc.backup(ctx.destination);
+    return holdingWorkbook(() => doc.backup(ctx.destination));
   }
 
   private html(webview: vscode.Webview, media: vscode.Uri): string {

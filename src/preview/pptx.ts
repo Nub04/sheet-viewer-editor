@@ -84,6 +84,11 @@ function cacheFor(context: vscode.ExtensionContext): SlideCache {
   return cache;
 }
 
+/** How many slide caches exist (one once PowerPoint has exported a deck in this session): pptxHost.ts keeps this module loaded while any does. */
+export function slideCachesAlive(): number {
+  return slideCaches.size;
+}
+
 /**
  * Stop exports (cooperatively) and delete this session's slide images. If an export
  * does not stop in time, its folder is left for the next start's sweep.

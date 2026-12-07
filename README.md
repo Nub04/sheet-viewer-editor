@@ -393,6 +393,25 @@ From 0.5.6 the `xlsx` library reads workbooks in a process of its own (see Size 
 
 Most of the extra time on the large sheets is the copy of the opened sheet from the reader to the extension host, 79 MB and 109 MB here, which the host takes in at once: it stops for 3 to 4 seconds. Before, it stopped for the whole read.
 
+### Memory over a working day (0.5.6)
+
+`npm run soak` (`scripts/soak.js`, not in the package) replays a day in rounds against the tests' stand-in for VS Code: each round opens, edits, saves and closes a `.csv`, a generated 3,000-row `.xlsx`, a `.mat`, a `.docx` (in its text editor) and a `.pptx` (its slide text), reloads an `.xlsx` changed on disk, and runs the grid's Find. After each round it forces garbage collection and records the JS heap, external memory, timers and handles, child processes, file watchers and their listeners, reads waiting, documents not collected, the lazily loaded modules and the extension's entries in Node's module cache. It prints the trend of each over the second half of the run and exits with 1 when one grows. Measured on one WSL2 machine with Node 26, median of 5 runs of 200 rounds:
+
+| | Before the idle release | With it |
+|------|------:|------:|
+| JS heap after activation | 5.0 MB | 5.1 MB |
+| JS heap after the first round | 10.9 MB | 10.9 MB |
+| JS heap after 200 rounds | 12.9 MB | 13.0 MB |
+| JS heap after 200 rounds, each followed by an idle gap | 12.9 MB | 10.8 MB |
+| External memory after the idle gap | 3.9 MB | 3.3 MB |
+| Opening the `.csv` (median of the rounds) | 2.0 ms | 2.0 ms, or 8.7 ms after a release |
+
+No measure grew round after round: the heap's trend was 0.0025 MB a round, against a threshold of 0.02, and every count stayed flat (no reader process, watcher, listener or document left behind). In five further runs of 50 rounds with idle gaps, the heap at the end was 11.77 to 12.46 MB before the idle release and 10.49 to 10.50 MB with it, so its gain is larger than the spread between runs.
+
+The code loaded on first use (SheetJS in `workbook.js`, the Word editor and the PowerPoint controller) is now given back 5 to 10 minutes after the last file that needs it is closed, and loaded again by the next one: about 7 ms for `workbook.js`. It is kept while any sheet document lives (unsaved, saving, backing up or reloading), while a file is read, while a Word preview is open or a save of it runs, and while a deck preview is open. The PowerPoint controller is also kept once PowerPoint has exported a deck in the session, because its slide images are reused when a deck opens again. After a release and garbage collection, a heap snapshot holds none of SheetJS's functions or source: V8's compilation cache did not keep a copy here.
+
+What the soak cannot see: the webviews, VS Code's own processes, the reader's child process (only counted), and the Windows-only paths (PowerShell and PowerPoint). Those are measured in real VS Code on Windows.
+
 ## Building from source
 
 ```bash

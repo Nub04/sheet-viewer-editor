@@ -11,7 +11,8 @@ import { MAX_POST_CHARS, countText } from "../sheet/limits";
 import { postWithin } from "../postSize";
 import { shownError, shownMember, shownName, shownPath, shownText } from "../shown";
 import type * as DocxEdit from "../docx/edit";
-import { pptxModule, pptxResourceRoots, shutdownPptxSession, sweepPptxAtStartup } from "./pptxHost";
+import { holdPptx, pptxLoaded, pptxModule, pptxRelease, pptxResourceRoots, shutdownPptxSession, sweepPptxAtStartup } from "./pptxHost";
+import { IdleRelease, idleTimersForTesting, unloadFile } from "../idleRelease";
 import { isProcessAlive, sessionDir, sweepSessions } from "./sessionCache";
 
 const KIND_BY_EXT: Record<string, string> = {
@@ -68,6 +69,49 @@ const showArchiveError = (err: unknown) => {
 
 type Post = (msg: unknown) => Thenable<boolean>;
 
+// The Word editor (dist/docxedit.js) loads with the first "Edit text" and is given back when idle
+// (see idleRelease.ts): only while no Word preview is open, no save runs and no offer to restore
+// a failed save (whose session keeps the previous bytes) is still up.
+let docxModule: typeof DocxEdit | undefined;
+let docxHolds = 0;
+const docxRelease = new IdleRelease({
+  busy: () => docxHolds > 0,
+  release: () => {
+    docxModule = undefined;
+    unloadFile(path.join(__dirname, "docxedit.js"));
+  },
+});
+function docxEditor(): typeof DocxEdit {
+  docxRelease.touch();
+  return (docxModule ??= require(path.join(__dirname, "docxedit.js")));
+}
+/** Keeps the Word editor loaded until `work` settles. */
+function holdingDocx<T>(work: () => Thenable<T>): Promise<T> {
+  docxHolds++;
+  return Promise.resolve()
+    .then(work)
+    .finally(() => {
+      docxHolds--;
+      docxRelease.touch();
+    });
+}
+
+/** Tests and the soak: the releases of docxedit.js and pptx.js. */
+export const previewIdleForTesting = {
+  docx: docxRelease,
+  docxLoaded: (): boolean => docxModule !== undefined,
+  docxHolds: (): number => docxHolds,
+  pptx: pptxRelease,
+  pptxLoaded: pptxLoaded,
+  timers: idleTimersForTesting,
+};
+
+/** The extension is stopping: no more release checks. */
+export function stopPreviewIdleRelease(): void {
+  docxRelease.stop();
+  pptxRelease.stop();
+}
+
 export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
   static readonly viewType = "sheetEditor.preview";
 
@@ -104,6 +148,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     const postError = (err: unknown) => post({ type: "error", message: err instanceof Error ? err.message : String(err) });
     // PowerPoint decks: slides arrive as PNG URLs, so the deck bytes never reach the webview.
     // The controller is a separate file (dist/pptx.js), loaded with the first deck.
+    const unholdPptx = kind === "pptx" ? holdPptx() : undefined;
     const pptx =
       kind === "pptx" ? new (pptxModule().PptxPreview)(this.context, panel, uri, (u) => this.readFile(u)) : undefined;
 
@@ -130,7 +175,6 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
 
     // Word "Edit text". The listing and the save both carry a digest of the file
     // bytes, so a save never overwrites a file that changed after it was listed.
-    const docxEditor = (): typeof DocxEdit => require(path.join(__dirname, "docxedit.js"));
     const documentFile = (): DocxEdit.DocumentFile => ({
       read: () => this.readFile(uri),
       write: async (bytes) => vscode.workspace.fs.writeFile(uri, bytes),
@@ -141,9 +185,14 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     let docxSession: DocxEdit.EditSession | undefined;
     const editSession = () => (docxSession ??= new (docxEditor().EditSession)(documentFile()));
     let docxPanelClosed = false;
+    if (kind === "docx") docxHolds++;
     panel.onDidDispose(() => {
       docxPanelClosed = true;
       docxSession?.dispose();
+      if (kind === "docx") {
+        docxHolds--;
+        docxRelease.touch();
+      }
     });
 
     /** Sends the paragraphs to the edit panel. Returns the listing error, if there was one. */
@@ -181,15 +230,16 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
         if (docxPanelClosed) void vscode.window.showInformationMessage(`Restored the previous version of ${said}.`);
         else await load();
       } catch (err) {
-        void vscode.window
-          .showErrorMessage(`Could not restore ${said}: ${shownError(err)}`, "Try again")
-          .then((choice) => {
+        void holdingDocx(() =>
+          vscode.window.showErrorMessage(`Could not restore ${said}: ${shownError(err)}`, "Try again").then((choice) => {
             if (choice === "Try again") return restoreSave(ticket);
-          });
+          }),
+        );
       }
     };
 
-    const saveParagraphs = async (edits: Record<string, unknown>, digest: unknown) => {
+    const saveParagraphs = (edits: Record<string, unknown>, digest: unknown) => holdingDocx(() => saveParagraphsHeld(edits, digest));
+    const saveParagraphsHeld = async (edits: Record<string, unknown>, digest: unknown) => {
       try {
         const result = await editSession().save(edits, digest);
         switch (result.status) {
@@ -222,11 +272,14 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
             const { ticket } = result;
             if (ticket) {
               // The write failed part way and the previous bytes could not be put back: offer to restore them.
-              void vscode.window
-                .showErrorMessage(`Saving ${said} failed partway: ${shownText(result.message, 300)}`, "Restore previous version")
-                .then((choice) => {
-                  if (choice === "Restore previous version") return restoreSave(ticket);
-                });
+              // The session keeps those bytes, so the Word editor stays loaded while the offer is up.
+              void holdingDocx(() =>
+                vscode.window
+                  .showErrorMessage(`Saving ${said} failed partway: ${shownText(result.message, 300)}`, "Restore previous version")
+                  .then((choice) => {
+                    if (choice === "Restore previous version") return restoreSave(ticket);
+                  }),
+              );
             }
             await post({ type: "docxSaved", ok: false, message: result.message });
             return;
@@ -305,6 +358,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     panel.onDidDispose(() => {
       clearTimeout(timer);
       pptx?.dispose();
+      unholdPptx?.();
       messageSub.dispose();
       watcher.dispose();
     });

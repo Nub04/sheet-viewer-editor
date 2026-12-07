@@ -8,6 +8,7 @@ import * as os from "os";
 import * as path from "path";
 import { isProcessAlive, sessionDir, sweepSessions } from "./sessionCache";
 import type * as PptxModule from "./pptx";
+import { IdleRelease, unloadFile } from "../idleRelease";
 
 const CACHE_DIR = "pptx-cache";
 /** Cache folders written before caches were per session. */
@@ -46,10 +47,44 @@ export async function rememberedWorkDir(context: vscode.ExtensionContext): Promi
 
 type Loader = () => typeof PptxModule;
 let loaded: typeof PptxModule | undefined;
+/** Open deck previews and startup sweeps that use the controller. */
+let pptxHolds = 0;
+
+/**
+ * The controller and exporter are given back when idle (see idleRelease.ts): only while no deck
+ * preview is open, no sweep runs, and no slide cache exists. A cache exists once PowerPoint has
+ * exported a deck in this session (Windows and WSL); its slide images are reused when a deck is
+ * opened again, so the module then stays loaded until VS Code closes.
+ */
+export const pptxRelease = new IdleRelease({
+  busy: () => pptxHolds > 0 || (loaded !== undefined && loaded.slideCachesAlive() > 0),
+  release: () => {
+    loaded = undefined;
+    unloadFile(path.join(__dirname, "pptx.js"));
+  },
+});
 
 /** The controller and exporter, loaded on first use. */
 export function pptxModule(): typeof PptxModule {
+  pptxRelease.touch();
   return (loaded ??= require(path.join(__dirname, "pptx.js")));
+}
+
+/** Whether the controller is loaded now. */
+export function pptxLoaded(): boolean {
+  return loaded !== undefined;
+}
+
+/** Keeps the controller loaded until the returned function is called (a deck preview, while open). */
+export function holdPptx(): () => void {
+  pptxHolds++;
+  let held = true;
+  return () => {
+    if (!held) return;
+    held = false;
+    pptxHolds--;
+    pptxRelease.touch();
+  };
 }
 
 /** True when the Windows work folder holds an export's out folder, which only the full sweep can judge. */
@@ -69,6 +104,15 @@ async function exportLeftoversPossible(context: vscode.ExtensionContext): Promis
  * loaded only when the Windows work folder has out folders, so a normal start never loads it.
  */
 export async function sweepPptxAtStartup(context: vscode.ExtensionContext, load: Loader = pptxModule): Promise<void> {
+  const unhold = holdPptx();
+  try {
+    await sweepAll(context, load);
+  } finally {
+    unhold();
+  }
+}
+
+async function sweepAll(context: vscode.ExtensionContext, load: Loader): Promise<void> {
   await Promise.all([
     sweepSessions(pptxCacheParent(context), isProcessAlive, { legacy: LEGACY_ENTRY }).catch(() => undefined),
     exportLeftoversPossible(context)

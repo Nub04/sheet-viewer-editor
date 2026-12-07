@@ -231,7 +231,8 @@
     "watch": "node esbuild.js --watch",
     "typecheck": "tsc -p .",
     "test": "node esbuild.js && node --test \"test/*.test.js\"",
-    "package": "vsce package --no-dependencies --allow-missing-repository"
+    "package": "vsce package --no-dependencies --allow-missing-repository",
+    "soak": "node --expose-gc scripts/soak.js"
   },
   "dependencies": {
     "ag-psd": "34.2.4",
