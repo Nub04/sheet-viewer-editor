@@ -409,6 +409,32 @@ test("zip: a call's budget bounds each entry and all it unpacks together, by the
   assert.throws(() => guard.unzipSync(big), { message: "This file cannot be read here: its parts unpack to more than 1,024 MB together." });
 });
 
+test("zip: Extract reads an archive whose files together pass the total budget in full, a batch at a time", async () => {
+  // Ten files of 600 KB with a budget of 1 MB a file and 2 MB a call: 6 MB in all.
+  const files = {};
+  for (let i = 0; i < 10; i++) files[`f${i}.bin`] = new Uint8Array(600 * 1024).fill(i);
+  const zip = zipSync(files);
+  const budget = { entryBytes: 1024 * 1024, totalBytes: 2 * 1024 * 1024 };
+  const a = await archive.openArchive("zip", undefined, async () => zip, budget);
+  const written = {};
+  const result = await archive.writeEntries(a, Object.keys(files), async (p, d) => void (written[p] = d[0]));
+  assert.deepEqual(result, { written: 10, tooLarge: 0, tooLargeNames: [], failed: 0 });
+  assert.deepEqual(written, Object.fromEntries(Object.keys(files).map((n, i) => [n, i])));
+});
+
+test("zip: Extract skips a file over the per-file budget and goes on; listing and previewing the archive are as before", async () => {
+  const zip = declaring(declaring(zipSync({ "a.txt": strToU8("A"), "big.bin": strToU8("b"), "z.txt": strToU8("Z") }), "big.bin", 600 * 1024 * 1024), "a.txt", 1);
+  const a = await archive.openArchive("zip", undefined, async () => zip);
+  const listed = await a.list();
+  assert.deepEqual(listed.map((e) => [e.path, e.size]), [["a.txt", 1], ["big.bin", 600 * 1024 * 1024], ["z.txt", 1]]);
+  assert.equal(strFromU8(await a.read("z.txt")), "Z");
+  await assert.rejects(a.read("big.bin"), { message: "This file cannot be read here: one of its parts unpacks to more than 512 MB." });
+  const written = [];
+  const result = await archive.writeEntries(a, ["a.txt", "big.bin", "z.txt"], async (p) => void written.push(p));
+  assert.deepEqual(written, ["a.txt", "z.txt"]);
+  assert.deepEqual(result, { written: 2, tooLarge: 1, tooLargeNames: ["big.bin"], failed: 0 });
+});
+
 // ---------------------------------------------------------------------------
 // 2c. A .tar.gz that inflates far past the 512 MB preview limit (1 MB to 1 GB in the
 // review). gunzipSync had no output limit, so the host held all of it.

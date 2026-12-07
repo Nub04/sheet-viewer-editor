@@ -6,6 +6,8 @@ import * as path from "path";
 import { createHash } from "crypto";
 import { Archive, openArchive, planExtract, retryingOpener, safeSegments, textPreview, writeEntries } from "./archive";
 import { extensionOf, isObject, nonce } from "../util";
+import { ZIP_BUDGET } from "../zipGuard";
+import { countText } from "../sheet/limits";
 import type * as DocxEdit from "../docx/edit";
 import { pptxModule, pptxResourceRoots, shutdownPptxSession, sweepPptxAtStartup } from "./pptxHost";
 import { isProcessAlive, sessionDir, sweepSessions } from "./sessionCache";
@@ -454,7 +456,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     // One batched read for all files: reading entries one by one rescans the zip each time.
     const byPath = new Map(jobs.map((job) => [job.entry.path, job]));
     // A file that cannot be written (a name too long, say) is counted and the rest still go.
-    const { written, failed, firstError } = await vscode.window.withProgress(
+    const { written, tooLarge, tooLargeNames, failed, firstError } = await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: "Extracting", cancellable: true },
       (progress, token) =>
         writeEntries(
@@ -476,11 +478,17 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     if (linked) {
       skipped += ` Skipped ${linked} entr${linked === 1 ? "y" : "ies"} that would have been written through a symbolic link.`;
     }
+    if (tooLarge) {
+      const more = tooLarge - tooLargeNames.length;
+      skipped +=
+        ` Skipped ${tooLarge} file${tooLarge === 1 ? " that unpacks" : "s that each unpack"} to more than ${countText(ZIP_BUDGET.entryBytes / (1024 * 1024))} MB, ` +
+        `more than one read may hold here: ${tooLargeNames.join(", ")}${more > 0 ? ` and ${more} more` : ""}.`;
+    }
     if (failed) {
       skipped += ` ${failed} file${failed === 1 ? "" : "s"} could not be written (first error: ${firstError}).`;
     }
     const report = `Extracted ${written} file${written === 1 ? "" : "s"}.${skipped}`;
-    if (failed) vscode.window.showWarningMessage(report);
+    if (failed || tooLarge) vscode.window.showWarningMessage(report);
     else vscode.window.showInformationMessage(report);
   }
 

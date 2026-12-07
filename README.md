@@ -311,9 +311,10 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     (the same name and the same data) is skipped; records of other names that
     point at one part's data are each counted. Previews of PowerPoint slide
     text keep their own lower limits. A `.zip` that is only listed is not
-    affected. Extract stops, with that
-    message, at a file of the `.zip` that unpacks to more than 512 MB; the
-    files before it are already written.
+    affected. Extract skips a file of the `.zip` that unpacks to more than
+    512 MB, writes the rest, and its message names what it skipped. The
+    1,024 MB applies to each read of up to 64 MB of files, not to the whole
+    archive, so an archive of any total size extracts in full.
   - A workbook with more than 65,535 sheets is refused.
 - **Extract** skips any file that would be written through a symbolic link
   already in the chosen folder, and the message says how many were skipped.

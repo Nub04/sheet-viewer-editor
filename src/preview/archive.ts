@@ -2,7 +2,7 @@
 // in-process; .7z and .rar go through 7-Zip or bsdtar if one is installed.
 import { execFile } from "child_process";
 import { gunzipSync } from "zlib";
-import { unzipSync } from "../zipGuard";
+import { unzipSync, ZIP_BUDGET, ZipBudget } from "../zipGuard";
 
 export interface ArchiveEntry {
   path: string;
@@ -29,9 +29,10 @@ export interface Archive {
   read(path: string): Promise<Uint8Array>;
   /**
    * Read many entries in as few passes over the archive as possible. `each` runs
-   * for every requested file entry that exists, in archive order.
+   * for every requested file entry that exists, in archive order, except those
+   * too large to read here, which go to `tooLarge` instead (see ZipArchive).
    */
-  readMany(paths: Iterable<string>, each: EachEntry): Promise<void>;
+  readMany(paths: Iterable<string>, each: EachEntry, tooLarge?: (path: string) => void): Promise<void>;
 }
 
 /** A zip is inflated in passes of at most this much declared (uncompressed) size. */
@@ -74,7 +75,7 @@ abstract class BaseArchive implements Archive {
   }
 
   /** One read per entry. Fine for tar (reads are slices); the zip reader overrides it. */
-  async readMany(paths: Iterable<string>, each: EachEntry): Promise<void> {
+  async readMany(paths: Iterable<string>, each: EachEntry, _tooLarge?: (path: string) => void): Promise<void> {
     for (const path of await this.wanted(paths)) {
       if ((await each(path, await this.read(path))) === false) return;
     }
@@ -106,7 +107,10 @@ function unzipped(files: Record<string, Uint8Array>, name: string): Uint8Array |
 
 class ZipArchive extends BaseArchive {
   format = "zip";
-  constructor(private bytes: Uint8Array) {
+  constructor(
+    private bytes: Uint8Array,
+    private budget: ZipBudget,
+  ) {
     super();
   }
 
@@ -126,7 +130,7 @@ class ZipArchive extends BaseArchive {
   async read(path: string): Promise<Uint8Array> {
     // A name can repeat. Only its first copy is inflated, the one entry() describes.
     let found = false;
-    const data = unzipped(unzipSync(this.bytes, { filter: (f) => !found && f.name === path && (found = true) }), path);
+    const data = unzipped(unzipSync(this.bytes, { filter: (f) => !found && f.name === path && (found = true) }, this.budget), path);
     if (!data) throw new Error(`${path} is not in the archive.`);
     return data;
   }
@@ -140,25 +144,35 @@ class ZipArchive extends BaseArchive {
    * An entry named "__proto__" is read in a pass of its own: fflate makes it the
    * result's prototype, a Uint8Array, and later names in the same pass would land
    * on that array ("length" throws, "100" past its end is dropped).
+   *
+   * An entry whose size (the larger of the two) is over the budget's per-entry limit
+   * is not read: it goes to `tooLarge`, and the rest are still read. A batch holds at
+   * most the budget's total too, so the total limit applies to each batch, not to the
+   * archive: an archive of any total size is read in full, a batch at a time.
    */
-  async readMany(paths: Iterable<string>, each: EachEntry): Promise<void> {
-    const wanted = await this.wanted(paths);
+  async readMany(paths: Iterable<string>, each: EachEntry, tooLarge?: (path: string) => void): Promise<void> {
     const sizes = new Map<string, number>();
     for (const e of await this.list()) if (!sizes.has(e.path)) sizes.set(e.path, Math.max(e.size, e.packed ?? 0));
+    const wanted: string[] = [];
+    for (const path of await this.wanted(paths)) {
+      if ((sizes.get(path) ?? 0) > this.budget.entryBytes) tooLarge?.(path);
+      else wanted.push(path);
+    }
+    const most = Math.min(READ_BATCH_BYTES, this.budget.totalBytes);
     let i = 0;
     while (i < wanted.length) {
       const batch = new Set<string>();
       let size = 0;
       while (
         i < wanted.length &&
-        (batch.size === 0 || (wanted[i] !== "__proto__" && size + (sizes.get(wanted[i]) ?? 0) <= READ_BATCH_BYTES))
+        (batch.size === 0 || (wanted[i] !== "__proto__" && size + (sizes.get(wanted[i]) ?? 0) <= most))
       ) {
         size += sizes.get(wanted[i]) ?? 0;
         batch.add(wanted[i++]);
         if (wanted[i - 1] === "__proto__") break;
       }
       const pending = new Set(batch);
-      const files = unzipSync(this.bytes, { filter: (f) => pending.delete(f.name) });
+      const files = unzipSync(this.bytes, { filter: (f) => pending.delete(f.name) }, this.budget);
       for (const name of batch) {
         const data = unzipped(files, name);
         delete files[name];
@@ -450,6 +464,7 @@ export async function openArchive(
   ext: string,
   fsPath: string | undefined,
   readBytes: () => Promise<Uint8Array>,
+  budget: ZipBudget = ZIP_BUDGET,
 ): Promise<Archive> {
   if (ext === "7z" || ext === "rar") {
     if (!fsPath) throw new Error("7z and rar archives can only be previewed from a local or remote file system.");
@@ -462,7 +477,7 @@ export async function openArchive(
   const bytes = await readBytes();
   if (ext === "tar") return new TarArchive(bytes, "tar");
   if (ext === "tgz" || ext === "tar.gz") return new TarArchive(gunzipTar(bytes), "tar.gz");
-  return new ZipArchive(bytes);
+  return new ZipArchive(bytes, budget);
 }
 
 /** The tar inside a .tar.gz, refused once it passes MAX_TAR_BYTES. */
@@ -562,10 +577,16 @@ export function planExtract(all: ArchiveEntry[], paths: string[] | undefined, ca
 
 export interface WriteResult {
   written: number;
+  /** Files not read because each is larger than a read may unpack (see ZipArchive.readMany): how many, and the first few names. */
+  tooLarge: number;
+  tooLargeNames: string[];
   /** Entries read but not written (a name too long for the disk, say). */
   failed: number;
   firstError?: string;
 }
+
+/** How many of the files too large to extract the message names. */
+const TOO_LARGE_NAMED = 3;
 
 /**
  * Read `paths` in one batched pass and hand each file to `write`. A failed write
@@ -577,17 +598,23 @@ export async function writeEntries(
   write: (path: string, data: Uint8Array) => Promise<void>,
   cancelled: () => boolean = () => false,
 ): Promise<WriteResult> {
-  const result: WriteResult = { written: 0, failed: 0 };
-  await archive.readMany(paths, async (path, data) => {
-    if (cancelled()) return false;
-    try {
-      await write(path, data);
-      result.written++;
-    } catch (err) {
-      result.failed++;
-      result.firstError ??= err instanceof Error ? err.message : String(err);
-    }
-  });
+  const result: WriteResult = { written: 0, tooLarge: 0, tooLargeNames: [], failed: 0 };
+  await archive.readMany(
+    paths,
+    async (path, data) => {
+      if (cancelled()) return false;
+      try {
+        await write(path, data);
+        result.written++;
+      } catch (err) {
+        result.failed++;
+        result.firstError ??= err instanceof Error ? err.message : String(err);
+      }
+    },
+    (path) => {
+      if (result.tooLarge++ < TOO_LARGE_NAMED) result.tooLargeNames.push(path);
+    },
+  );
   return result;
 }
 

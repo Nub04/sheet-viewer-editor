@@ -187,6 +187,38 @@ test("Extract of a folder selection writes the selected files", async () => {
   assert.deepEqual(notices, [["info", "Extracted 2 files."]]);
 });
 
+/** `zip` with the uncompressed size its directory declares for each of `names` set to `size`. */
+function declaring(zip, names, size) {
+  const b = Buffer.from(zip);
+  for (let at = b.indexOf(Buffer.from([0x50, 0x4b, 1, 2])); at >= 0; at = b.indexOf(Buffer.from([0x50, 0x4b, 1, 2]), at + 4)) {
+    if (names.includes(b.toString("utf8", at + 46, at + 46 + b.readUInt16LE(at + 28)))) b.writeUInt32LE(size, at + 24);
+  }
+  return new Uint8Array(b);
+}
+
+test("Extract skips files that unpack to more than 512 MB, writes the rest, and names what it skipped", async () => {
+  const files = { "a.txt": strToU8("A") };
+  const big = [];
+  for (let i = 1; i <= 5; i++) {
+    files[`big${i}.bin`] = strToU8("b");
+    big.push(`big${i}.bin`);
+  }
+  files["z.txt"] = strToU8("Z");
+  const file = path.join(tmpRoot, "big.zip");
+  fs.writeFileSync(file, declaring(zipSync(files), big, 600 * 1024 * 1024));
+  const { send, dir } = await openPanel(file);
+  pickedFolder = Uri.file(path.join(dir, "out-big"));
+  notices.length = 0;
+  await send({ type: "ready" });
+  await send({ type: "extract" });
+  assert.equal(fs.readFileSync(path.join(dir, "out-big", "a.txt"), "utf8"), "A");
+  assert.equal(fs.readFileSync(path.join(dir, "out-big", "z.txt"), "utf8"), "Z", "the files after the skipped ones are written too");
+  assert.equal(fs.existsSync(path.join(dir, "out-big", "big1.bin")), false);
+  assert.deepEqual(notices, [
+    ["warning", "Extracted 2 files. Skipped 5 files that each unpack to more than 512 MB, more than one read may hold here: big1.bin, big2.bin, big3.bin and 2 more."],
+  ]);
+});
+
 const posixOnly = process.platform === "win32" ? { skip: "symbolic links need extra rights on Windows" } : {};
 
 test("Extract skips entries that would be written through a symbolic link already in the folder, and says how many", posixOnly, async () => {
