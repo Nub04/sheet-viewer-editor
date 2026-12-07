@@ -336,13 +336,25 @@ const HYPERLINK_TYPES = new Set([
   "http://purl.oclc.org/ooxml/officeDocument/relationships/hyperlink",
 ]);
 
-/** A zip entry name as a part name: forward slashes, no leading slash, percent-decoded, lower case. Undefined when it cannot be decoded. */
+/**
+ * A zip entry name as a part name: percent-decoded, forward slashes, without the one leading
+ * slash a part name is written with, case folded. Undefined when it cannot be decoded, or
+ * when a segment is empty, "." or "..": a reader that resolves those (or keeps them) could
+ * take such a name for another part than this check does. A folder entry keeps its
+ * trailing slash. The fold upper-cases and then lower-cases, so names equal under any
+ * reader's case mapping ("\u017f" upper-cases to "S") fold to one.
+ */
 function partNameOf(entry: string): string | undefined {
+  let name: string;
   try {
-    return decodeURIComponent(entry.replace(/\\/g, "/").replace(/^\/+/, "")).toLowerCase();
+    name = decodeURIComponent(entry.replace(/\\/g, "/")).replace(/\\/g, "/");
   } catch {
     return undefined;
   }
+  if (name.startsWith("/")) name = name.slice(1);
+  const segments = (name.endsWith("/") ? name.slice(0, -1) : name).split("/");
+  if (segments.some((s) => s === "" || s === "." || s === "..")) return undefined;
+  return name.toUpperCase().toLowerCase();
 }
 
 /** A relationships part: "<folder>/_rels/<source>.rels", or "_rels/.rels" for the package. */
@@ -436,8 +448,9 @@ function readRelationships(part: string, bytes: Uint8Array): PackageRelationship
  * Reads what checkPackage needs from the entries of a zip with one reading: every
  * relationships part and ppt/presentation.xml, and every part's entry by part name. Fails
  * (undefined) when the package cannot be read as PowerPoint reads it: two entries with the
- * same part name (PowerPoint and this reader might each take another), a part stored in
- * pieces, a part of an unknown compression method, or relationships parts larger than
+ * same part name (PowerPoint and this reader might each take another), a name partNameOf
+ * cannot read, a folder entry with data, a part stored in pieces, a part of an unknown
+ * compression method, or relationships parts larger than
  * MAX_PART_BYTES each or MAX_TOTAL_BYTES together.
  */
 function readPackageParts(
@@ -452,7 +465,11 @@ function readPackageParts(
     for (const entry of entries) {
       const name = partNameOf(entry.name);
       if (name === undefined || isPiece(name)) return undefined;
-      if (name.endsWith("/")) continue;
+      // A folder entry holds nothing; one with data could be a part to a reader that drops the slash.
+      if (name.endsWith("/")) {
+        if (entry.size !== 0) return undefined;
+        continue;
+      }
       if (byName.has(name)) return undefined;
       byName.set(name, entry);
       if (name === "ppt/presentation.xml") {

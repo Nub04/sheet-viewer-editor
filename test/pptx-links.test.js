@@ -192,6 +192,44 @@ test("part names are matched as the package format matches them: any case, perce
   }
 });
 
+/** The deck with its slide's relationships (holding an outside hyperlink the slide's picture uses) stored under `entry`. */
+function hiddenHyperlink(entry) {
+  const parts = deckParts({ slideShapes: linkedPicture("rId9") });
+  delete parts["ppt/slides/_rels/slide1.xml.rels"];
+  parts[entry] = relsXml([{ id: "rId1", type: "slideLayout", target: "../slideLayouts/slideLayout1.xml" }, ...outsideHyperlink]);
+  return pack(parts);
+}
+
+test("a part name with a '.', '..' or empty segment is not read (fix round 1, item 2)", () => {
+  // Each could name the slide's relationships part to PowerPoint and some other part to this check.
+  for (const entry of [
+    "./ppt/slides/_rels/slide1.xml.rels",
+    "ppt//slides/_rels/slide1.xml.rels",
+    "ppt/x/../slides/_rels/slide1.xml.rels",
+    "ppt/slides/./_rels/slide1.xml.rels",
+    "//ppt/slides/_rels/slide1.xml.rels",
+    "ppt/slides/_rels/slide1.xml.rels/",
+    "ppt/x/%2e%2e/slides/_rels/slide1.xml.rels",
+    "ppt/x/%2E%2E%5Cslides/_rels/slide1.xml.rels",
+    "ppt\\slides\\_rels\\.\\slide1.xml.rels",
+  ]) {
+    assert.equal(code(hiddenHyperlink(entry)), "invalid-package", entry);
+  }
+  // A folder entry with such a segment too.
+  const parts = deckParts();
+  parts["ppt/../"] = "";
+  assert.equal(code(pack(parts)), "invalid-package");
+  // One leading slash is how a part name is written, so it still names the part.
+  assert.equal(code(hiddenHyperlink("/ppt/slides/_rels/slide1.xml.rels")), "external-links");
+  assert.equal(code(hiddenHyperlink("ppt/slides/_rels/slide1.xml.rels")), "external-links");
+});
+
+test("part names also match when only a Unicode case mapping makes them equal", () => {
+  // "\u017f" (long s) upper-cases to "S": a reader that compares names upper-cased puts these
+  // relationships on ppt/slides/slide1.xml, whose picture uses the outside hyperlink.
+  assert.equal(code(hiddenHyperlink("ppt/\u017flides/_rels/slide1.xml.rels")), "external-links");
+});
+
 test("a relationships part in UTF-16, with or without a byte order mark, is read", () => {
   const text = externalSlideRels().replace('encoding="UTF-8"', 'encoding="UTF-16"');
   const le = Buffer.from(text, "utf16le");
