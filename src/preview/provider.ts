@@ -8,7 +8,7 @@ import { Archive, openArchive, planExtract, retryingOpener, safeSegments, textPr
 import { extensionOf, isObject, nonce } from "../util";
 import { ZIP_BUDGET } from "../zipGuard";
 import { MAX_POST_CHARS, countText } from "../sheet/limits";
-import { jsonChars } from "../postSize";
+import { postWithin } from "../postSize";
 import type * as DocxEdit from "../docx/edit";
 import { pptxModule, pptxResourceRoots, shutdownPptxSession, sweepPptxAtStartup } from "./pptxHost";
 import { isProcessAlive, sessionDir, sweepSessions } from "./sessionCache";
@@ -66,6 +66,23 @@ const showArchiveError = (err: unknown) => {
 
 type Post = (msg: unknown) => Thenable<boolean>;
 
+/**
+ * `text` as a notification shows it safely: control and format characters (line breaks,
+ * direction overrides and marks, zero-width characters) become "?", and "[" and "]" become
+ * "(" and ")", so nothing forms a Markdown link (VS Code's notifications run "[text](command:...)"
+ * links); cut to `max` characters with "...".
+ */
+function shownText(text: string, max: number): string {
+  const clean = text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "?").replace(/\[/g, "(").replace(/\]/g, ")");
+  return clean.length > max ? `${clean.slice(0, max - 3)}...` : clean;
+}
+
+/** An archive path as a notification names it: its last segment (the file's name), cleaned and cut to 80 characters (see shownText). */
+function shownName(entryPath: string): string {
+  const segments = entryPath.split(/[\\/]/).filter((x) => x !== "");
+  return shownText(segments[segments.length - 1] ?? entryPath, 80);
+}
+
 export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
   static readonly viewType = "sheetEditor.preview";
 
@@ -92,17 +109,11 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     );
     const getArchive = () => archive.get();
     let archiveListing = 0;
-    // Each message is counted before VS Code turns it into JSON (see MAX_POST_CHARS): one past
-    // the bound, or one whose post fails, is replaced by the reason, which the page shows.
-    const post: Post = (msg) => {
-      const instead = (why: string) => panel.webview.postMessage({ type: "error", message: `This file is too large to show here: ${why}.` });
-      if (jsonChars(msg, MAX_POST_CHARS) > MAX_POST_CHARS) return instead(`it would take more than ${countText(MAX_POST_CHARS / (1024 * 1024))} MB of text to send to the preview`);
-      try {
-        return panel.webview.postMessage(msg);
-      } catch (err) {
-        return instead(err instanceof Error ? err.message : String(err));
-      }
-    };
+    // Each message is counted before VS Code turns it into JSON (see MAX_POST_CHARS), and its
+    // bytes are sent as their own buffers: one past the bound, or one whose post fails (VS Code
+    // rejects it), is replaced by the reason, which the page shows.
+    const shown = (why: string) => `This file could not be shown here: ${why}.`;
+    const post: Post = (msg) => postWithin(panel.webview, msg, (why) => ({ type: "error", message: shown(why) }), MAX_POST_CHARS, MAX_FILE);
     const postError = (err: unknown) => post({ type: "error", message: err instanceof Error ? err.message : String(err) });
     // PowerPoint decks: slides arrive as PNG URLs, so the deck bytes never reach the webview.
     // The controller is a separate file (dist/pptx.js), loaded with the first deck.
@@ -257,7 +268,9 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
             // The reply echoes `seq`, so the webview can drop replies to older requests.
             if (kind === "archive" && typeof msg.path === "string") {
               const entryPath = msg.path;
-              const reply: Post = (m) => post({ ...(m as object), seq: msg.seq });
+              // A reply that cannot be sent says so for its entry.
+              const reply: Post = (m) =>
+                postWithin(panel.webview, { ...(m as object), seq: msg.seq }, (why) => ({ type: "entry", path: entryPath, view: "error", message: shown(why), seq: msg.seq }), MAX_POST_CHARS, MAX_FILE);
               try {
                 await this.previewEntry(await getArchive(), entryPath, reply);
               } catch (err) {
@@ -474,10 +487,12 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
           archive,
           byPath.keys(),
           async (entryPath, data) => {
-            progress.report({ message: entryPath, increment: 100 / jobs.length });
+            progress.report({ message: shownName(entryPath), increment: 100 / jobs.length });
             await vscode.workspace.fs.writeFile(byPath.get(entryPath)!.target, data);
           },
           () => token.isCancellationRequested,
+          // A file skipped as too large is a step of the bar too, so it reaches its end.
+          () => progress.report({ increment: 100 / jobs.length }),
         ),
     );
     let skipped = unsafe
@@ -492,11 +507,11 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     if (tooLarge) {
       const more = tooLarge - tooLargeNames.length;
       skipped +=
-        ` Skipped ${tooLarge} file${tooLarge === 1 ? " that unpacks" : "s that each unpack"} to more than ${countText(ZIP_BUDGET.entryBytes / (1024 * 1024))} MB, ` +
-        `more than one read may hold here: ${tooLargeNames.join(", ")}${more > 0 ? ` and ${more} more` : ""}.`;
+        ` Skipped ${tooLarge} file${tooLarge === 1 ? " that needs" : "s that each need"} more than ${countText(ZIP_BUDGET.entryBytes / (1024 * 1024))} MB to read, ` +
+        `more than one read may hold here: ${tooLargeNames.map(shownName).join(", ")}${more > 0 ? ` and ${more} more` : ""}.`;
     }
     if (failed) {
-      skipped += ` ${failed} file${failed === 1 ? "" : "s"} could not be written (first error: ${firstError}).`;
+      skipped += ` ${failed} file${failed === 1 ? "" : "s"} could not be written (first error: ${shownText(firstError ?? "", 200)}).`;
     }
     const report = `Extracted ${written} file${written === 1 ? "" : "s"}.${skipped}`;
     if (failed || tooLarge) vscode.window.showWarningMessage(report);

@@ -74,9 +74,29 @@ abstract class BaseArchive implements Archive {
     return this.index.get(path);
   }
 
-  /** One read per entry. Fine for tar (reads are slices); the zip reader overrides it. */
-  async readMany(paths: Iterable<string>, each: EachEntry, _tooLarge?: (path: string) => void): Promise<void> {
+  /**
+   * The most one entry's read may hold, for readers that copy each entry out (7-Zip, bsdtar):
+   * a larger one goes to `tooLarge` and is not read. Undefined for tar, whose reads are views
+   * of the archive already held.
+   */
+  protected readonly memberLimit: number | undefined = undefined;
+
+  /** The listed sizes of the entries past memberLimit. */
+  protected async overLimit(): Promise<Set<string>> {
+    const over = new Set<string>();
+    if (this.memberLimit === undefined) return over;
+    for (const e of await this.list()) if (e.size > this.memberLimit) over.add(e.path);
+    return over;
+  }
+
+  /** One read per entry. Fine for tar (reads are slices); the zip and 7-Zip readers override it. */
+  async readMany(paths: Iterable<string>, each: EachEntry, tooLarge?: (path: string) => void): Promise<void> {
+    const over = await this.overLimit();
     for (const path of await this.wanted(paths)) {
+      if (over.has(path)) {
+        tooLarge?.(path);
+        continue;
+      }
       if ((await each(path, await this.read(path))) === false) return;
     }
   }
@@ -384,11 +404,14 @@ class SevenZipArchive extends BaseArchive {
   ) {
     super();
   }
+  /** Each entry is copied out of 7-Zip's output: as for a zip, at most 512 MB each (see ZIP_BUDGET). */
+  protected readonly memberLimit = ZIP_BUDGET.entryBytes;
   protected async listEntries() {
     return parse7zList((await run(this.bin, ["l", "-slt", "--", this.file])).toString("utf8"));
   }
   async read(path: string) {
-    return run(this.bin, ["e", "-so", "-spd", "--", this.file, path]);
+    // An entry that gives more than its limit (its listed size was wrong) fails, not holds more.
+    return run(this.bin, ["e", "-so", "-spd", "--", this.file, path], this.memberLimit);
   }
 
   /**
@@ -399,8 +422,13 @@ class SevenZipArchive extends BaseArchive {
    * the output does not add up (a repeated name, say), that batch is read entry
    * by entry instead.
    */
-  async readMany(paths: Iterable<string>, each: EachEntry): Promise<void> {
-    const wanted = await this.wanted(paths);
+  async readMany(paths: Iterable<string>, each: EachEntry, tooLarge?: (path: string) => void): Promise<void> {
+    const over = await this.overLimit();
+    const wanted: string[] = [];
+    for (const path of await this.wanted(paths)) {
+      if (over.has(path)) tooLarge?.(path);
+      else wanted.push(path);
+    }
     const sizes = new Map<string, number>();
     for (const e of await this.list()) if (!sizes.has(e.path)) sizes.set(e.path, e.size);
     let i = 0;
@@ -447,13 +475,15 @@ class BsdtarArchive extends BaseArchive {
   ) {
     super();
   }
+  /** As for 7-Zip: each entry is copied out, at most 512 MB each. */
+  protected readonly memberLimit = ZIP_BUDGET.entryBytes;
   protected async listEntries() {
     return parseBsdtarList((await run("bsdtar", ["-tvf", this.file])).toString("utf8"));
   }
   async read(path: string) {
     // bsdtar treats member names as patterns.
     const literal = path.replace(/([\\*?[\]])/g, "\\$1");
-    return run("bsdtar", ["-xOf", this.file, "--", literal]);
+    return run("bsdtar", ["-xOf", this.file, "--", literal], this.memberLimit);
   }
 }
 
@@ -597,6 +627,7 @@ export async function writeEntries(
   paths: Iterable<string>,
   write: (path: string, data: Uint8Array) => Promise<void>,
   cancelled: () => boolean = () => false,
+  skipped: (path: string) => void = () => {},
 ): Promise<WriteResult> {
   const result: WriteResult = { written: 0, tooLarge: 0, tooLargeNames: [], failed: 0 };
   await archive.readMany(
@@ -613,6 +644,7 @@ export async function writeEntries(
     },
     (path) => {
       if (result.tooLarge++ < TOO_LARGE_NAMED) result.tooLargeNames.push(path);
+      skipped(path);
     },
   );
   return result;

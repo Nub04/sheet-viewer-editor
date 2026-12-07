@@ -309,6 +309,34 @@ test("7z readMany runs one 7-Zip process per batch, not one per entry", { skip: 
   }
 });
 
+test("7z and rar Extract skips an entry over 512 MB and reads the rest, as for a zip", { skip: process.platform === "win32" && "the stand-in 7-Zip is a shell script" }, async () => {
+  // A stand-in 7z: lists a small file and one of 600 MB, and gives the small one's bytes.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sve-7z-big-"));
+  const oldPath = process.env.PATH;
+  try {
+    const bin = path.join(dir, "bin");
+    fs.mkdirSync(bin);
+    const log = path.join(dir, "calls.log");
+    const listing = ["Path = t.7z", "Type = 7z", "", "----------", "Path = a.txt", "Size = 3", "Packed Size = 3", "", "Path = big.bin", "Size = 629145600", "Packed Size = 10", ""].join("\n");
+    fs.writeFileSync(path.join(dir, "listing.txt"), listing);
+    fs.writeFileSync(
+      path.join(bin, "7z"),
+      `#!/bin/sh\necho "$*" >> '${log}'\ncase "$1" in\n  i) exit 0 ;;\n  l) cat '${path.join(dir, "listing.txt")}' ;;\n  e) printf abc ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    process.env.PATH = `${bin}${path.delimiter}${oldPath}`;
+    const a = await openArchive("7z", path.join(dir, "t.7z"), async () => new Uint8Array());
+    const written = {};
+    const result = await writeEntries(a, ["a.txt", "big.bin"], async (p, data) => void (written[p] = Buffer.from(data).toString()));
+    assert.deepEqual(written, { "a.txt": "abc" });
+    assert.deepEqual(result, { written: 1, tooLarge: 1, tooLargeNames: ["big.bin"], failed: 0 });
+    assert.ok(!fs.readFileSync(log, "utf8").includes("big.bin"), "the large entry is never read");
+  } finally {
+    process.env.PATH = oldPath;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------- extract planning
 
 test("folder selections extract zips with backslash paths and tars with absolute paths", () => {

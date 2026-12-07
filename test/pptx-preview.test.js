@@ -95,14 +95,24 @@ function setup(name) {
 
 function panel() {
   const posted = [];
-  return {
+  const p = {
     posted,
+    /** How many of the next posts reject, as VS Code's postMessage does for a message it cannot send. */
+    rejects: 0,
     webview: {
-      postMessage: async (m) => (posted.push(m), true),
+      postMessage: async (m) => {
+        if (p.rejects > 0) {
+          p.rejects--;
+          throw new RangeError("Invalid string length");
+        }
+        posted.push(m);
+        return true;
+      },
       asWebviewUri: (u) => ({ toString: () => `vscode-resource:${u.fsPath}` }),
     },
     types: () => posted.map((m) => m.type),
   };
+  return p;
 }
 
 function preview(ctx, p, reads) {
@@ -222,6 +232,21 @@ test("without PowerPoint the outline is shown, and a webview reload replays it w
   await pv.onMessage({ type: "ready" });
   assert.equal(p.posted.at(-1).type, "outline");
   assert.equal(reads.n, 1);
+  pv.dispose();
+});
+
+test("a post that VS Code rejects is replaced by a notice that says so, once", async () => {
+  lib.setHostForTesting({ kind: "unavailable", reason: "PowerPoint isn't available here (Linux)" });
+  const ctx = setup("rejected");
+  const { zipSync, strToU8 } = require("fflate");
+  fs.writeFileSync(ctx.deck, layoutChecked(zipSync({ "ppt/presentation.xml": strToU8('<p:presentation xmlns:p="p"><p:sldIdLst/></p:presentation>') })));
+  const p = panel();
+  const pv = preview(ctx, p, { n: 0 });
+  p.rejects = 1;
+  await pv.onMessage({ type: "ready" });
+  await sleep(50);
+  const notices = p.posted.filter((m) => m.type === "notice");
+  assert.deepEqual(notices.map((m) => m.message), ["This part of the deck could not be shown: sending it to the preview failed (Invalid string length)."]);
   pv.dispose();
 });
 

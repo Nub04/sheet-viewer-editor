@@ -267,7 +267,7 @@ async function holdReader() {
 
 /**
  * Another program writes `bytes` to `s.file`, with a change event; resolves once the sheet's
- * look has read those bytes (so its read is queued, or the look stopped), or after 3 s.
+ * look has read those bytes and then queued its read or stopped (polled, not a fixed wait).
  */
 async function writeAndRead(s, bytes) {
   const want = sha1(bytes);
@@ -282,7 +282,9 @@ async function writeAndRead(s, bytes) {
     watcherOf(s.file).change.fire(Uri.file(s.file));
     for (let t = Date.now(); !seen && Date.now() - t < 3000; ) await wait(5);
     assert.ok(seen, "the change was read");
-    await wait(50);
+    // Until the look has queued its read (reload.read is set as it does) or stopped.
+    const reload = s.doc.reload;
+    for (let t = Date.now(); !reload.read && reload.running && !reload.again && Date.now() - t < 3000; ) await wait(2);
   } finally {
     fake.onRead = before;
   }

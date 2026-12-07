@@ -314,14 +314,18 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     directory claims more entries than the file can hold is refused as damaged.
   - Every read of a zip-based file is held to the sizes its zip declares: one
     part may unpack to at most 512 MB, and all the parts one read unpacks to at
-    most 1,024 MB together. A directory record that repeats an earlier one
-    (the same name and the same data) is skipped; records of other names that
-    point at one part's data are each counted. Previews of PowerPoint slide
-    text keep their own lower limits. A `.zip` that is only listed is not
-    affected. Extract skips a file of the `.zip` that unpacks to more than
-    512 MB, writes the rest, and its message names what it skipped. The
-    1,024 MB applies to each read of up to 64 MB of files, not to the whole
-    archive, so an archive of any total size extracts in full.
+    most 1,024 MB together. A directory record that repeats the last one read
+    under its name (the same data) is skipped, so the read gives what the
+    `fflate` library alone gives; records of other names that point at one
+    part's data are each counted. Previews of PowerPoint slide text keep their
+    own lower limits. A `.zip` that is only listed is not affected. Extract
+    skips a file of a `.zip`, `.7z` or `.rar` that needs more than 512 MB to
+    read, writes the rest, and its message names what it skipped (each name cut
+    to 80 characters, with control and direction characters shown as "?").
+    Extract reads a `.zip` in batches of up to 64 MB of files (a file larger
+    than that is a batch of its own), and the 1,024 MB applies to each batch,
+    not to the whole archive, so an archive of any total size extracts in
+    full.
   - A workbook with more than 65,535 sheets is refused.
   - The grid is sent the whole file in one message, which VS Code turns into
     one piece of text. That text may take at most 256 MB (counted in
@@ -335,9 +339,12 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     two of the files measured above come to more and are now refused:
     4,000,000 rows of a 30-character shared formula (about 398 MB) and 27,000
     cells of a 9,006-character one (about 487 MB). Counting takes about as
-    long as building the text would: by the same scaling, about 0.4 to 0.7
-    seconds for 1,000,000 rows. The previews of other files (archives, Word,
-    PowerPoint) are held to the same bound.
+    long as building the text would. Measured on 100,000 rows and scaled to
+    1,000,000, not run at that size: 0.4 to 0.7 seconds on one machine, 0.1 to
+    0.2 seconds on another. A grid that edits make larger than the bound is
+    hidden with the reason, takes no edits, and comes back when an undo or redo
+    makes it fit. The previews of other files (archives, Word, PowerPoint) are
+    held to the same bound.
 - **Extract** skips any file that would be written through a symbolic link
   already in the chosen folder, and the message says how many were skipped.
 

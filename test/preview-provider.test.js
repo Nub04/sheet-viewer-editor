@@ -83,7 +83,7 @@ const vscodeStub = {
       return typeof rest[0] === "object" && rest[0]?.modal ? warningAnswer : undefined;
     },
     showOpenDialog: async () => [pickedFolder],
-    withProgress: async (_opts, task) => task({ report: () => {} }, { isCancellationRequested: false }),
+    withProgress: async (_opts, task) => task({ report: (r) => progressed.push(r.increment ?? 0) }, { isCancellationRequested: false }),
   },
   commands: { executeCommand: async () => {} },
   env: { openExternal: async () => true },
@@ -115,8 +115,12 @@ after(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
 
-/** How many posts to the next panels fail. */
+/** The increments the progress bars were given. */
+const progressed = [];
+
+/** How many posts to the next panels throw (failPosts) or reject (rejectPosts, as VS Code's postMessage does). */
 let failPosts = 0;
+let rejectPosts = 0;
 
 /** Open `file` in a fake panel; returns the posted messages and a way to send messages. */
 async function openPanel(file) {
@@ -129,11 +133,16 @@ async function openPanel(file) {
       html: "",
       options: {},
       cspSource: "vscode-resource:",
-      // Throws, as VS Code's does for a message it cannot turn into JSON, while `failPosts` is set.
+      // VS Code's postMessage is async: a message it cannot turn into JSON rejects. A
+      // synchronous throw is tested too.
       postMessage: (m) => {
         if (failPosts > 0) {
           failPosts--;
           throw new RangeError("Invalid string length");
+        }
+        if (rejectPosts > 0) {
+          rejectPosts--;
+          return Promise.reject(new RangeError("Invalid string length"));
         }
         posted.push(m);
         return Promise.resolve(true);
@@ -155,16 +164,63 @@ function writeZip(name, files) {
   return file;
 }
 
-test("a post that fails is replaced by the reason, which the preview shows", async () => {
+test("a post that fails, by a rejection as VS Code's does or by a throw, is replaced by the reason, once", async () => {
   const zip = writeZip("fails.zip", { "a.txt": strToU8("hello") });
-  const { posted, send } = await openPanel(zip);
-  failPosts = 1;
-  try {
-    await send({ type: "ready" });
-  } finally {
-    failPosts = 0;
+  const said = "This file could not be shown here: sending it to the preview failed (Invalid string length).";
+  for (const how of ["reject", "throw"]) {
+    const { posted, send } = await openPanel(zip);
+    if (how === "reject") rejectPosts = 1;
+    else failPosts = 1;
+    try {
+      await send({ type: "ready" });
+    } finally {
+      failPosts = rejectPosts = 0;
+    }
+    assert.deepEqual(posted, [{ type: "error", message: said }], how);
+    // An entry's reply that fails says so for that entry.
+    posted.length = 0;
+    if (how === "reject") rejectPosts = 1;
+    else failPosts = 1;
+    try {
+      await send({ type: "entry", path: "a.txt", seq: 3 });
+    } finally {
+      failPosts = rejectPosts = 0;
+    }
+    assert.deepEqual(posted, [{ type: "entry", path: "a.txt", view: "error", message: said, seq: 3 }], how);
   }
-  assert.deepEqual(posted, [{ type: "error", message: "This file is too large to show here: Invalid string length." }]);
+});
+
+test("an entry's bytes are sent as their own buffer, not the archive's they were cut from", async () => {
+  // A tar holds its entries' bytes in place: an entry read is a view of the whole archive.
+  const tar = path.join(tmpRoot, "views.tar");
+  const header = (name, size) => {
+    const h = Buffer.alloc(512);
+    h.write(name, 0);
+    h.write("0000644\0", 100);
+    h.write("0000000\0", 108);
+    h.write("0000000\0", 116);
+    h.write(size.toString(8).padStart(11, "0") + "\0", 124);
+    h.write("00000000000\0", 136);
+    h.write("        ", 148);
+    h.write("0", 156);
+    h.write("ustar\0" + "00", 257);
+    let sum = 0;
+    for (const b of h) sum += b;
+    h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
+    return h;
+  };
+  const png = Buffer.alloc(1000, 7);
+  const filler = Buffer.alloc(200 * 1024, 1);
+  const pad = (b) => Buffer.concat([b, Buffer.alloc((512 - (b.length % 512)) % 512)]);
+  fs.writeFileSync(tar, Buffer.concat([header("big.bin", filler.length), pad(filler), header("small.png", png.length), pad(png), Buffer.alloc(1024)]));
+  const { posted, send } = await openPanel(tar);
+  await send({ type: "ready" });
+  posted.length = 0;
+  await send({ type: "entry", path: "small.png", seq: 1 });
+  const sent = posted[0].bytes;
+  assert.equal(posted[0].view, "image");
+  assert.equal(sent.length, 1000);
+  assert.equal(sent.buffer.byteLength, 1000, "the buffer VS Code sends holds the entry only");
 });
 
 test("entry replies echo the request number; a missing entry is an entry error, not a panel error", async () => {
@@ -238,8 +294,38 @@ test("Extract skips files that unpack to more than 512 MB, writes the rest, and 
   assert.equal(fs.readFileSync(path.join(dir, "out-big", "z.txt"), "utf8"), "Z", "the files after the skipped ones are written too");
   assert.equal(fs.existsSync(path.join(dir, "out-big", "big1.bin")), false);
   assert.deepEqual(notices, [
-    ["warning", "Extracted 2 files. Skipped 5 files that each unpack to more than 512 MB, more than one read may hold here: big1.bin, big2.bin, big3.bin and 2 more."],
+    ["warning", "Extracted 2 files. Skipped 5 files that each need more than 512 MB to read, more than one read may hold here: big1.bin, big2.bin, big3.bin and 2 more."],
   ]);
+});
+
+test("Extract's progress counts the files it skips, so the bar reaches its end", async () => {
+  const files = { "a.txt": strToU8("A"), "big.bin": strToU8("b"), "z.txt": strToU8("Z") };
+  const file = path.join(tmpRoot, "progress.zip");
+  fs.writeFileSync(file, declaring(zipSync(files), ["big.bin"], 600 * 1024 * 1024));
+  const { send, dir } = await openPanel(file);
+  pickedFolder = Uri.file(path.join(dir, "out-progress"));
+  await send({ type: "ready" });
+  progressed.length = 0;
+  await send({ type: "extract" });
+  assert.ok(Math.abs(progressed.reduce((a, b) => a + b, 0) - 100) < 1e-9, `${progressed.reduce((a, b) => a + b, 0)}%`);
+});
+
+test("Extract's message shows the names it skipped cleaned: no control or direction characters, no link, at most 80 characters each", process.platform === "win32" ? { skip: "these names are not file names on Windows" } : {}, async () => {
+  const hostile = ["bidi\u202Eexe.txt.bin", "line\nbreak.bin", "[click](command:workbench.action.quit).bin", "c".repeat(5000) + ".bin"];
+  const files = Object.fromEntries(hostile.map((n) => [n, strToU8("b")]));
+  const file = path.join(tmpRoot, "hostile-names.zip");
+  fs.writeFileSync(file, declaring(zipSync(files), hostile, 600 * 1024 * 1024));
+  const { send, dir } = await openPanel(file);
+  pickedFolder = Uri.file(path.join(dir, "out-hostile"));
+  notices.length = 0;
+  await send({ type: "ready" });
+  await send({ type: "extract" });
+  const [[kind, message]] = notices;
+  assert.equal(kind, "warning");
+  assert.doesNotMatch(message, /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/, "no control or direction characters");
+  assert.doesNotMatch(message, /\[|\]/, "nothing that forms a link");
+  assert.ok(message.length < 500, `${message.length} characters`);
+  assert.match(message, /bidi\?exe\.txt\.bin, line\?break\.bin, \(click\)\(command:workbench\.action\.quit\)\.bin and 1 more\.$/);
 });
 
 const posixOnly = process.platform === "win32" ? { skip: "symbolic links need extra rights on Windows" } : {};

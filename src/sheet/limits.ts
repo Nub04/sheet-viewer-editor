@@ -125,5 +125,12 @@ export function countText(n: number): string {
  * Measured at a tenth or a twentieth of their size and scaled: 1,000,000 rows of four columns
  * take about 116,000,000 characters, 1,000,000 rows of one formula about 99,000,000, and
  * 20,000,000 short cells about 120,000,000.
+ *
+ * Why this number: VS Code serialises the message again on its way to the webview, where each
+ * quote and backslash of the first JSON takes two characters. The bound is half of V8's
+ * string limit of 536,870,888 characters, rounded to 256 MB: doubled it is 536,870,912, 24
+ * characters past that limit, which only a message of nothing but quotes and backslashes
+ * reaches. A grid's message holds its texts between quotes and commas: a short cell "1" takes
+ * 4 characters, 2 of them quotes, so 1.5 times its length the second time.
  */
 export const MAX_POST_CHARS = 256 * 1024 * 1024;

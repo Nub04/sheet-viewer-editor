@@ -83,3 +83,80 @@ function stringChars(s: string): number {
   }
   return n;
 }
+
+/** A webview's post, as VS Code gives it: async, rejecting when it cannot send a message. */
+interface Postable {
+  postMessage(message: unknown): Thenable<boolean>;
+}
+
+/**
+ * `value` with each typed array that is a view of part of a larger buffer replaced by a copy of
+ * just its bytes, and the bytes all of them hold. VS Code sends a typed array's whole buffer
+ * apart from the JSON, not the view: an entry cut from a tar archive held in memory would send
+ * the archive. Walks plain objects and lists, as messages are built here; a message is small
+ * apart from its texts and bytes.
+ */
+export function withOwnBuffers(value: unknown): { value: unknown; bytes: number } {
+  let bytes = 0;
+  const walk = (v: unknown, depth: number): unknown => {
+    if (ArrayBuffer.isView(v)) {
+      bytes += v.byteLength;
+      if (v.byteOffset === 0 && v.byteLength === v.buffer.byteLength) return v;
+      return v instanceof DataView ? new DataView(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)) : (v as Uint8Array).slice();
+    }
+    if (v instanceof ArrayBuffer) {
+      bytes += v.byteLength;
+      return v;
+    }
+    if (depth > 8 || typeof v !== "object" || v === null) return v;
+    if (Array.isArray(v)) return v.map((x) => walk(x, depth + 1));
+    if (Object.getPrototypeOf(v) !== Object.prototype) return v;
+    const out: Record<string, unknown> = {};
+    for (const [k, x] of Object.entries(v)) out[k] = walk(x, depth + 1);
+    return out;
+  };
+  return { value: walk(value, 0), bytes };
+}
+
+/**
+ * Posts `msg` to a preview's webview within a bound: at most `limit` characters of JSON
+ * (counted before VS Code builds it) and at most `maxBytes` bytes of typed arrays, each sent
+ * as its own buffer (see withOwnBuffers). A message past either, or whose post fails (VS Code
+ * rejects; a throw is caught too), is replaced by what `instead` makes of the reason, posted
+ * once: a failure of that post is not reported again. Resolves to whether `msg` was sent.
+ */
+export async function postWithin(
+  webview: Postable,
+  msg: unknown,
+  instead: (why: string) => unknown,
+  limit: number,
+  maxBytes: number,
+): Promise<boolean> {
+  const sayInstead = async (why: string) => {
+    try {
+      await webview.postMessage(instead(why));
+    } catch {
+      // Said once: the reason's own post failing is not reported again.
+    }
+    return false;
+  };
+  let sent: unknown;
+  try {
+    if (jsonChars(msg, limit) > limit) return sayInstead(`it would take more than ${mbOf(limit)} MB of text to send to the preview`);
+    const own = withOwnBuffers(msg);
+    if (own.bytes > maxBytes) return sayInstead(`it would take more than ${mbOf(maxBytes)} MB of data to send to the preview`);
+    sent = own.value;
+  } catch (err) {
+    return sayInstead(`it could not be measured (${err instanceof Error ? err.message : String(err)})`);
+  }
+  try {
+    return await webview.postMessage(sent);
+  } catch (err) {
+    return sayInstead(`sending it to the preview failed (${err instanceof Error ? err.message : String(err)})`);
+  }
+}
+
+/** MB as a whole number with thousands separators. */
+function mbOf(bytes: number): string {
+  return Math.round(bytes / (1024 * 1024)).toLocaleString("en-US");
+}
