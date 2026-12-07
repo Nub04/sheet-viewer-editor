@@ -7,7 +7,8 @@
 // losing content (fields, pictures, tracked deletions) are listed with
 // lock: true and a reason instead.
 import { createHash } from "crypto";
-import { unzipSync, zipSync } from "fflate";
+import { zipSync } from "fflate";
+import { unzipSync } from "../zipGuard";
 import { isCompleteZip, replaceEntries } from "./zip";
 
 export { crc32 } from "./zip";

@@ -6,7 +6,8 @@
 // Anything the patcher does not understand throws XlsxPatchError. The caller
 // then falls back to a full rewrite, so a structure we cannot patch safely
 // never produces a corrupt file.
-import { unzipSync, zipSync } from "fflate";
+import { zipSync } from "fflate";
+import { unzipSync } from "../zipGuard";
 import { expandThisRow, shiftFormula, storedFormula } from "./formulaText";
 import { ZipFormatError, ZipPackage } from "./zipPackage";
 

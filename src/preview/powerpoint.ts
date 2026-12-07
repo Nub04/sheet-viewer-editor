@@ -7,7 +7,8 @@ import { createHash, randomBytes } from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { strFromU8, unzipSync } from "fflate";
+import { strFromU8 } from "fflate";
+import { unzipSync } from "../zipGuard";
 
 import { isProcessAlive } from "./sessionCache";
 export { isProcessAlive, sessionDir, sweepSessions } from "./sessionCache";

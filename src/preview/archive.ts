@@ -2,7 +2,7 @@
 // in-process; .7z and .rar go through 7-Zip or bsdtar if one is installed.
 import { execFile } from "child_process";
 import { gunzipSync } from "zlib";
-import { unzipSync } from "fflate";
+import { unzipSync } from "../zipGuard";
 
 export interface ArchiveEntry {
   path: string;

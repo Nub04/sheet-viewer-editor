@@ -1,6 +1,6 @@
 // EPUB preview: unzips the book, builds a table of contents and shows one
 // chapter at a time in a sandboxed iframe (no scripts ever run).
-import { unzipSync } from "fflate";
+import { unzipSync } from "../zipGuard";
 import { app, button, el, getState, onLoad, saveState, toolbar, vscode } from "./common";
 
 const OPS_NS = "http://www.idpf.org/2007/ops";

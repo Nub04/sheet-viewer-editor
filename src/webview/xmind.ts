@@ -1,6 +1,6 @@
 // XMind preview: reads content.json (XMind 8+/Zen) or content.xml (legacy) and
 // shows each sheet as an SVG mind map or as a collapsible outline.
-import { unzipSync } from "fflate";
+import { unzipSync } from "../zipGuard";
 import { app, button, el, getState, onLoad, saveState, toolbar } from "./common";
 
 const SVG_NS = "http://www.w3.org/2000/svg";

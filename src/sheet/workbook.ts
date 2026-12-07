@@ -3,7 +3,8 @@
 // and loaded the first time a spreadsheet opens, so previews never load
 // SheetJS.
 import * as XLSX from "xlsx";
-import { unzipSync, zipSync, Zippable } from "fflate";
+import { zipSync, Zippable } from "fflate";
+import { checkZipDirectory, unzipSync } from "../zipGuard";
 import { parseDelimited, serializeDelimited, encodeText, decodeText, readsAsCp1252, rereadsSame, SourceChanges, cp1252HoldsUtf8, representable, countStrayBytes, DelimitedFormat, DelimitedSource, TextEncodingName } from "./csv";
 import { MatEdit, MatFile, MatVariable, matValueProblem, parseMat, writeMat } from "./mat";
 import { SheetMove, movedFormula } from "./formulaText";
@@ -755,6 +756,9 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
   // xlfn keeps the _xlfn. prefix on formulas, so they can be written back as Excel stores them.
   // Dense sheets (rows of cell arrays) read faster and use less memory than one key per cell.
   // Dates stay serial numbers (cellDates off) and keep their number format (cellNF), so they read the same in every time zone.
+  // A zip whose directory claims more entries than it holds is refused with a plain message
+  // before SheetJS or the readers below see it (see zipGuard.ts).
+  if (fileType === "xlsx" || fileType === "xlsm" || fileType === "xlsb" || fileType === "ods") checkZipDirectory(bytes);
   const read = fileType === "ods" ? odsForSheetJS(bytes) : bytes;
   const wb = XLSX.read(read, { type: "array", cellDates: false, cellNF: true, xlfn: true, dense: true } as XLSX.ParsingOptions);
   const date1904 = !!wb.Workbook?.WBProps?.date1904;
