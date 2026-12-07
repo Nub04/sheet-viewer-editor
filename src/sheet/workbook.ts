@@ -844,8 +844,9 @@ const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "obj
  * most MAX_WORKBOOK_CELLS cells in all the grids, formula caches and formula texts at cells of
  * the grid, and the kept cells' arrays of matching lengths. Only a reader that does not run
  * the extension's own code could send another, so this is cheap rather than complete: it
- * looks at lengths and keys, not at each cell (receivedModel checks each text index as it
- * unpacks it). Without it a 39-byte row of 4,294,967,295 cells would hold the host for minutes.
+ * looks at lengths, not at each cell (receivedModel checks each text index, and the cell of
+ * each formula cache and formula text, as it unpacks them). Without it a 39-byte row of
+ * 4,294,967,295 cells would hold the host for minutes.
  */
 function checkSent(sent: SentModel): void {
   const bad = (why: string): never => {
@@ -856,10 +857,6 @@ function checkSent(sent: SentModel): void {
   for (const t of sent.strings) if (typeof t !== "string") bad("a shared text is not text");
   const { model } = sent;
   if (!["xlsx", "xlsm", "xlsb", "xls", "ods"].includes(model.fileType)) bad("its file type is not one the reader reads");
-  const inGrid = (cells: unknown[][], key: string) => {
-    const [r, c] = cellAt(key);
-    return Number.isInteger(r) && r >= 0 && r < cells.length && Number.isInteger(c) && c >= 0 && c < cells[r].length;
-  };
   let all = 0;
   for (const sheet of model.sheets as unknown[]) {
     if (!isObject(sheet) || typeof sheet.name !== "string" || !Array.isArray(sheet.cells)) bad("a sheet has no name or no cells");
@@ -876,12 +873,7 @@ function checkSent(sent: SentModel): void {
     all += cells.length * width;
     if (all > MAX_WORKBOOK_CELLS) bad("its sheets have more cells than the grid holds");
     const fc = (sheet as Sheet).fc;
-    if (fc !== undefined) {
-      if (!isObject(fc)) bad("a formula cache is not one");
-      for (const [key, cached] of Object.entries(fc)) {
-        if (!inGrid(cells as unknown[][], key) || !Array.isArray(cached) || cached.length !== 2) bad("a formula cache is outside the grid");
-      }
-    }
+    if (fc !== undefined && !isObject(fc)) bad("a formula cache is not one");
     const kept = (sheet as Sheet).kept;
     if (kept !== undefined) {
       const typed = (a: unknown) => ArrayBuffer.isView(a) && !(a instanceof DataView);
@@ -907,10 +899,6 @@ function checkSent(sent: SentModel): void {
   const xlsx = model.xlsx as unknown;
   if (xlsx !== undefined) {
     if (!isObject(xlsx) || !Array.isArray(xlsx.formulas) || !xlsx.formulas.every((m) => m instanceof Map)) bad("its formula texts are not a list");
-    const formulas = (xlsx as unknown as XlsxSource).formulas;
-    formulas.slice(0, model.sheets.length).forEach((texts, n) => {
-      for (const key of texts.keys()) if (!inGrid(model.sheets[n].cells, key)) bad("a formula text is outside the grid");
-    });
   }
 }
 
@@ -918,11 +906,12 @@ function checkSent(sent: SentModel): void {
 export function receivedModel(sent: SentModel, bytes: Uint8Array): Model {
   checkSent(sent);
   const { model, strings } = sent;
+  const bad = (why: string): never => {
+    throw new Error(`Sheet Editor could not read this file: its reader's answer could not be read (${why}).`);
+  };
   const unpacked = (v: unknown): unknown => {
     if (typeof v !== "number") return Array.isArray(v) ? v[0] : v;
-    if (!(Number.isInteger(v) && v >= 0 && v < strings.length)) {
-      throw new Error("Sheet Editor could not read this file: its reader's answer could not be read (a text index is past its table).");
-    }
+    if (!(Number.isInteger(v) && v >= 0 && v < strings.length)) bad("a text index is past its table");
     return strings[v];
   };
   const formulas = (model.xlsx?.formulas ?? []) as Map<string, unknown>[];
@@ -944,24 +933,25 @@ export function receivedModel(sent: SentModel, bytes: Uint8Array): Model {
       for (let c = 0; c < row.length; c++) {
         if (!(c in row)) continue;
         const text = unpacked(row[c]);
-        if (typeof text !== "string") throw new Error("Sheet Editor could not read this file: its reader's answer could not be read (a cell is not text).");
+        if (typeof text !== "string") bad("a cell is not text");
         row[c] = text;
       }
     }
+    // The cell a key names, or undefined when it is outside the grid.
+    const at = (key: string): [number, number] | undefined => {
+      const [r, c] = cellAt(key);
+      return Number.isInteger(r) && r >= 0 && r < cells.length && Number.isInteger(c) && c >= 0 && c < cells[r].length ? [r, c] : undefined;
+    };
     for (const [key, cached] of Object.entries(sheet.fc ?? {}) as [string, unknown[]][]) {
-      if (cached[0] !== null) cached[0] = unpacked(cached[0]);
-      else {
-        const [r, c] = cellAt(key);
-        cached[0] = cells[r][c];
-      }
+      const cell = at(key);
+      if (!cell || !Array.isArray(cached) || cached.length !== 2) return bad("a formula cache is outside the grid");
+      cached[0] = cached[0] !== null ? unpacked(cached[0]) : cells[cell[0]][cell[1]];
     }
     const texts = formulas[n];
     for (const [key, text] of texts ?? []) {
-      if (text !== null) texts!.set(key, unpacked(text));
-      else {
-        const [r, c] = cellAt(key);
-        texts!.set(key, (cells[r][c] as string).slice(1));
-      }
+      const cell = at(key);
+      if (!cell) return bad("a formula text is outside the grid");
+      texts!.set(key, text !== null ? unpacked(text) : (cells[cell[0]][cell[1]] as string).slice(1));
     }
   }
   for (const texts of formulas.slice(model.sheets.length)) for (const [key, text] of texts) texts.set(key, unpacked(text));
