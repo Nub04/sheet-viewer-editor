@@ -312,11 +312,17 @@ test("a reload refused at a limit shows the file's name cleaned in its message",
   fs.writeFileSync(file, fx.buildWorkbook());
   const s = await sp.open(undefined, HOSTILE, { file });
   const watcher = sp.fake.watchers.find((w) => w.folder === dir && !w.disposed);
-  await withReader('process.send({ limit: "heap" });', async () => {
-    fs.writeFileSync(file, fx.buildWorkbook({ table: true }));
-    watcher.change.fire(sp.Uri.file(file));
-    for (let t = Date.now(); !sp.fake.warnings.some((w) => !w.modal) && Date.now() - t < 10000; ) await wait(20);
-  });
+  // Memory pinned, so the heap limit is the full one and the refusal is not the "little memory free" one.
+  sp.workbook.setReadLimits({ memory: () => ({ totalMb: 16384 }) });
+  try {
+    await withReader('process.send({ limit: "heap" });', async () => {
+      fs.writeFileSync(file, fx.buildWorkbook({ table: true }));
+      watcher.change.fire(sp.Uri.file(file));
+      for (let t = Date.now(); !sp.fake.warnings.some((w) => !w.modal) && Date.now() - t < 10000; ) await wait(20);
+    });
+  } finally {
+    sp.workbook.setReadLimits({ memory: () => ({ totalMb: sp.workbook.totalMb(), availableMb: sp.workbook.availableMb() }) });
+  }
   const told = sp.fake.warnings.filter((w) => !w.modal).map((w) => w.message);
   assert.equal(told.length, 1, JSON.stringify(told));
   assertClean(told[0]);

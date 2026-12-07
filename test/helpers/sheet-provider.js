@@ -9,26 +9,34 @@ const path = require("path");
 const Module = require("module");
 const esbuild = require("esbuild");
 
+/**
+ * A file URI as VS Code's: `fsPath` is the platform's path, `path` always uses "/" (on Windows
+ * "/C:/Users/..."), so code that takes a name from `path` sees what it sees in VS Code.
+ */
 class Uri {
   constructor(p) {
     this.fsPath = p;
-    this.path = p;
+    this.path = path.sep === "\\" ? p.replace(/\\/g, "/").replace(/^(?=[A-Za-z]:)/, "/") : p;
     this.scheme = "file";
   }
   static file(p) {
     return new Uri(p);
   }
+  /** The URI whose `path` is `p` (the inverse of the constructor's `path`). */
+  static fromPath(p) {
+    return new Uri(path.sep === "\\" ? p.replace(/^\/(?=[A-Za-z]:)/, "").replace(/\//g, "\\") : p);
+  }
   static parse(s) {
-    return new Uri(s.replace(/^file:\/\//, ""));
+    return Uri.fromPath(s.replace(/^file:\/\//, ""));
   }
   static joinPath(u, ...s) {
     return new Uri(path.join(u.fsPath, ...s));
   }
   with({ path: p }) {
-    return new Uri(p ?? this.path);
+    return p === undefined ? this : Uri.fromPath(p);
   }
   toString() {
-    return "file://" + this.fsPath;
+    return "file://" + this.path;
   }
 }
 
@@ -195,7 +203,8 @@ const vscodeStub = {
 };
 
 const root = path.join(__dirname, "..", "..");
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sve-sheet-"));
+// Its real path: Node keys its module cache by the real path, and on macOS the temporary folder is a link.
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sve-sheet-")));
 esbuild.buildSync({
   entryPoints: [path.join(root, "src/sheet/provider.ts")],
   bundle: true,
