@@ -37,6 +37,12 @@ export interface Archive {
 /** A zip is inflated in passes of at most this much declared (uncompressed) size. */
 export const READ_BATCH_BYTES = 64 * 1024 * 1024;
 
+/**
+ * Largest tar a .tar.gz may unpack to: the 512 MB the preview reads from any file. The whole
+ * tar is held in memory, and 1 MB of gzip can unpack to 1 GB.
+ */
+export const MAX_TAR_BYTES = 512 * 1024 * 1024;
+
 /** Caches the listing and a path index; subclasses only say how to list and read. */
 abstract class BaseArchive implements Archive {
   abstract readonly format: string;
@@ -455,8 +461,23 @@ export async function openArchive(
   }
   const bytes = await readBytes();
   if (ext === "tar") return new TarArchive(bytes, "tar");
-  if (ext === "tgz" || ext === "tar.gz") return new TarArchive(new Uint8Array(gunzipSync(bytes)), "tar.gz");
+  if (ext === "tgz" || ext === "tar.gz") return new TarArchive(gunzipTar(bytes), "tar.gz");
   return new ZipArchive(bytes);
+}
+
+/** The tar inside a .tar.gz, refused once it passes MAX_TAR_BYTES. */
+function gunzipTar(bytes: Uint8Array): Uint8Array {
+  let tar: Buffer;
+  try {
+    tar = gunzipSync(bytes, { maxOutputLength: MAX_TAR_BYTES });
+  } catch (err) {
+    if ((err as { code?: unknown })?.code === "ERR_BUFFER_TOO_LARGE") {
+      throw new Error(`This archive unpacks to more than ${MAX_TAR_BYTES / 1024 / 1024} MB, which is larger than the preview limit.`);
+    }
+    throw err;
+  }
+  // A view, not a copy: the tar can be hundreds of MB.
+  return new Uint8Array(tar.buffer, tar.byteOffset, tar.length);
 }
 
 /** Names Windows maps to devices, with or without an extension ("nul.tar.gz"). */

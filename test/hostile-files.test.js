@@ -166,4 +166,51 @@ test("2b: a zip with data in front of it (a self-extractor, a script stub) still
   assert.doesNotThrow(() => guard.checkZipDirectory(joined));
 });
 
+// ---------------------------------------------------------------------------
+// 2c. A .tar.gz that inflates far past the 512 MB preview limit (1 MB to 1 GB in the
+// review). gunzipSync had no output limit, so the host held all of it.
+// ---------------------------------------------------------------------------
+
+/** `mb` MB of zeros as concatenated gzip members (gunzip reads them all): about 1 KB per MB. */
+function gzipBomb(mb) {
+  const member = require("zlib").gzipSync(Buffer.alloc(1 << 20), { level: 9 });
+  return new Uint8Array(Buffer.concat(Array(mb).fill(member)));
+}
+
+test("2c: a .tgz that unpacks past 512 MB is refused with a plain message, without holding all of it", async () => {
+  const bomb = gzipBomb(640);
+  assert.ok(bomb.length < 1024 * 1024, `bomb is ${bomb.length} bytes`);
+  const peakBefore = process.resourceUsage().maxRSS;
+  const ms = await timed(() =>
+    assert.rejects(archive.openArchive("tgz", undefined, async () => bomb), /unpacks to more than 512 MB, which is larger than the preview limit/),
+  );
+  const grewMb = (process.resourceUsage().maxRSS - peakBefore) / 1024;
+  assert.ok(ms < 3000, `took ${ms} ms`);
+  // Unlimited, 640 MB of output peaked near 1.3 GB (the chunks and their join); stopped at 512 MB, near 525 MB.
+  assert.ok(grewMb < 900, `peak memory grew by ${Math.round(grewMb)} MB`);
+  assert.equal(archive.MAX_TAR_BYTES, 512 * 1024 * 1024);
+});
+
+test("2c: a normal .tar.gz still opens and reads", async () => {
+  const enc = new TextEncoder();
+  const header = new Uint8Array(512);
+  const put = (off, text) => header.set(enc.encode(text), off);
+  put(0, "hello.txt");
+  put(100, "0000644\0");
+  put(124, "00000000005\0");
+  put(136, "00000000000\0");
+  put(156, "0");
+  put(257, "ustar\0");
+  header.fill(0x20, 148, 156);
+  let sum = 0;
+  for (const b of header) sum += b;
+  put(148, sum.toString(8).padStart(6, "0") + "\0 ");
+  const body = new Uint8Array(512);
+  body.set(enc.encode("hello"));
+  const tar = new Uint8Array([...header, ...body, ...new Uint8Array(1024)]);
+  const a = await archive.openArchive("tar.gz", undefined, async () => new Uint8Array(require("zlib").gzipSync(tar)));
+  assert.deepEqual((await a.list()).map((e) => e.path), ["hello.txt"]);
+  assert.equal(new TextDecoder().decode(await a.read("hello.txt")), "hello");
+});
+
 module.exports = { zip64CountBomb, timed };
