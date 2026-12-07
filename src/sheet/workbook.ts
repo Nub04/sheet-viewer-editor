@@ -20,6 +20,7 @@ import {
 import { DATE_PART, ELAPSED, PLACES, SECONDS, TIME_PART, dateText } from "./dateText";
 import { MAX_PART_NAME, MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_SHEETS, countText } from "./limits";
 import { ReadOptions, readInChild } from "./readProcess";
+import { shownText } from "../shown";
 
 export {
   stopAllReads,
@@ -512,7 +513,7 @@ function refuseTruncated(sheets: readonly Sheet[]): void {
   const cut = sheets.find((s) => s.truncated);
   if (!cut) return;
   throw new Error(
-    `Sheet Editor cannot save this workbook: the sheet "${cut.name}" is larger than the grid holds and only part of it is shown, so a save would drop the rest. The file was left unchanged.`,
+    `Sheet Editor cannot save this workbook: the sheet "${shownText(cut.name, 80)}" is larger than the grid holds and only part of it is shown, so a save would drop the rest. The file was left unchanged.`,
   );
 }
 
@@ -2291,7 +2292,7 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
     const noun = model.fileType === "mat" ? "variable" : "sheet";
     if (!chosen.editable) {
       // A read-only .mat variable shows a note, not its values.
-      throw new Error(`Sheet Editor cannot save the ${noun} "${chosen.name}" as .${target}: it is read-only, so the grid does not hold its values.`);
+      throw new Error(`Sheet Editor cannot save the ${noun} "${shownText(chosen.name, 80)}" as .${target}: it is read-only, so the grid does not hold its values.`);
     }
     // Delimited text has no formulas: write the calculated values.
     const engine = lazy(() => engineOf(model));

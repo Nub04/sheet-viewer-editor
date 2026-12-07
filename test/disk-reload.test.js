@@ -820,6 +820,32 @@ test("a restored sheet whose file changed while VS Code was closed asks at open,
   await backup.delete();
 });
 
+test("after the open-time question about restored edits is answered and new edits are made, a later change on disk is asked about as this session's edits", async () => {
+  resetFake();
+  const s = await open(Buffer.from(CSV), "restored-later.csv");
+  await s.edit(0, 1, 1, "5");
+  const dest = Uri.file(path.join(tmp, "restored-later.backup"));
+  const backup = await s.provider.backupCustomDocument(s.doc, { destination: dest });
+  s.close();
+  fs.writeFileSync(s.file, "name,qty\ntheirs,1\n");
+  resetFake();
+  fake.toastAnswers.push("Keep My Edits");
+  const again = await open(undefined, "restored-later.csv", { file: s.file, backupId: backup.id });
+  for (let t = Date.now(); fake.warnings.length === 0 && Date.now() - t < 5000; ) await wait(10);
+  assert.match(fake.warnings[0].message, /since your last session/);
+  await wait(20);
+  // New edits in this session, then another program rewrites the file.
+  await again.edit(0, 2, 1, "7");
+  await rewrite(again.file, "name,qty\nlater,2\n");
+  for (let t = Date.now(); fake.warnings.length < 2 && Date.now() - t < 5000; ) await wait(10);
+  assert.equal(fake.warnings.length, 2);
+  const later = fake.warnings[1].message;
+  assert.doesNotMatch(later, /last session|ones restored/, later);
+  assert.match(later, /was changed on disk by another program, and you have unsaved edits here\./);
+  again.close();
+  await backup.delete();
+});
+
 // ------------------------------------------------------------ Data Wrangler
 
 const openWith = () => fake.commands.filter(([id]) => id === "vscode.openWith");

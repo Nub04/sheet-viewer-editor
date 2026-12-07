@@ -4,6 +4,7 @@
 // original bytes, so it survives a save untouched.
 import { inflateSync } from "zlib";
 import { MAX_MAT_ELEMENT_BYTES, MAX_SHEET_CELLS, countText } from "./limits";
+import { shownText } from "../shown";
 
 // Data types (miTYPE)
 const miINT8 = 1;
@@ -789,7 +790,9 @@ function numericData(le: boolean, v: MatVariable, edit: MatEdit, fmt: { mi: numb
   const carry = (i: number, i0: number, r: number, c: number) => {
     const x = readStored(src!, i0 * srcSize, srcMi, le);
     if (!writeStored(view, i * fmt.size, fmt.mi, x, le)) {
-      throw new Error(`${v.name}(${r + 1},${c + 1}) holds ${x} in the file, which ${v.className} data written as ${INT_MI[fmt.mi]} cannot hold, so ${v.name} was not saved.`);
+      // The name is the file's own bytes, shown cleaned (see shown.ts): VS Code shows this message.
+      const name = shownText(v.name, 80);
+      throw new Error(`${name}(${r + 1},${c + 1}) holds ${x} in the file, which ${v.className} data written as ${INT_MI[fmt.mi]} cannot hold, so ${name} was not saved.`);
     }
   };
   if (src && !moved && rows === rows0 && cols === cols0) {

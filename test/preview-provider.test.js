@@ -315,7 +315,7 @@ function assertClean(message) {
   assert.doesNotMatch(message, /\[|\]/, "nothing that forms a link");
 }
 
-test("a failed Open shows the archive's error cleaned: a member's name with line breaks, direction marks or a link, cut by characters", async () => {
+test("a failed Open shows the archive's error cleaned: a member's name with line breaks, direction marks or a link, shortened by characters in its middle", async () => {
   const zip = writeZip("hostile-open.zip", { "a.txt": strToU8("x") });
   const { send } = await openPanel(zip);
   await send({ type: "ready" });
@@ -325,7 +325,8 @@ test("a failed Open shows the archive's error cleaned: a member's name with line
   const [[kind, message]] = notices;
   assert.equal(kind, "error");
   assertClean(message);
-  assert.match(message, /^bidi\?txt\.exe\?second line \(click\)\(command:workbench\.action\.quit\) z+\.\.\.$/);
+  // The member path is shortened in its middle; the reason after it stays (fix round 4, P3).
+  assert.match(message, /^bidi\?txt\.exe\?second line \(click\).*\.\.\.z+\? is not in the archive\.$/);
   assert.ok([...message].length <= 300, `${[...message].length} characters`);
 });
 

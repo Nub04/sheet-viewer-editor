@@ -10,7 +10,7 @@ import { isIndex, isObject, nonce } from "../util";
 import { hashOf, watchFile } from "./diskWatch";
 import { MAX_POST_CHARS, countText } from "./limits";
 import { jsonChars } from "../postSize";
-import { shownError, shownName, shownText } from "../shown";
+import { shownError, shownName, shownText, statusText } from "../shown";
 
 // SheetJS is ~500 KB, so it lives in dist/workbook.js and loads on first use.
 let workbookModule: typeof WorkbookModule | undefined;
@@ -385,6 +385,8 @@ export class SheetDocument implements vscode.CustomDocument {
   applyEdit(edit: Edit): void {
     edit.redo();
     this.changes++;
+    // From the first new edit, the unsaved edits are no longer only the restored ones.
+    this.restoredEdits = false;
     // A new edit drops the steps that were undone, as VS Code's undo stack does.
     this.editIds.length = this.editPos;
     this.editIds.push(this.nextEditId++);
@@ -559,7 +561,7 @@ export class SheetDocument implements vscode.CustomDocument {
       .then((pick) => {
         if (pick !== "Replace on Disk") return;
         this.keptHash = onDisk;
-        vscode.window.setStatusBarMessage(`The next save of "${name}" replaces the version on disk.`, 6000);
+        vscode.window.setStatusBarMessage(statusText(`The next save of "${name}" replaces the version on disk.`), 6000);
       });
     return false;
   }
@@ -1018,7 +1020,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       const loaded = await doc.loadFromDisk(bytes, at, false, read);
       reload.failed = undefined;
       reload.again = true;
-      if (loaded) vscode.window.setStatusBarMessage(`Reloaded "${name}": it changed on disk.`, 4000);
+      if (loaded) vscode.window.setStatusBarMessage(statusText(`Reloaded "${name}": it changed on disk.`), 4000);
     } catch (err) {
       // Replaced: the newer change asked for another look.
       if (doc.isClosed || read.replaced.signal.aborted) return;
@@ -1026,7 +1028,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         // Cancelled in its notification: that version is not read again for another event,
         // and a save asks before it replaces it.
         doc.askedHash = hash;
-        vscode.window.setStatusBarMessage(`"${name}" changed on disk; reading it was cancelled, so the sheet shows the earlier version.`, 6000);
+        vscode.window.setStatusBarMessage(statusText(`"${name}" changed on disk; reading it was cancelled, so the sheet shows the earlier version.`), 6000);
         return;
       }
       if (err instanceof workbook().ReadRefused) {
@@ -1053,7 +1055,10 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     doc.askedHash = hash;
     void (async () => {
       // At open, for a sheet restored from a backup: its edits are those of the last session.
-      const question = doc.restoredEdits
+      const restored = doc.restoredEdits;
+      // Asked once in those words: after it the edits are this session's too (see applyEdit).
+      doc.restoredEdits = false;
+      const question = restored
         ? `"${name}" was changed on disk by another program since your last session. The unsaved edits here are the ones restored from that session. ` +
           "Load the version on disk (the restored edits are then dropped for good), or keep your edits (saving writes them over that version)?"
         : `"${name}" was changed on disk by another program, and you have unsaved edits here. ` +

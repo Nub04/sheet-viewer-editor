@@ -9,7 +9,7 @@ import { extensionOf, isObject, nonce } from "../util";
 import { ZIP_BUDGET } from "../zipGuard";
 import { MAX_POST_CHARS, countText } from "../sheet/limits";
 import { postWithin } from "../postSize";
-import { shownError, shownName, shownText } from "../shown";
+import { shownError, shownMember, shownName, shownPath, shownText } from "../shown";
 import type * as DocxEdit from "../docx/edit";
 import { pptxModule, pptxResourceRoots, shutdownPptxSession, sweepPptxAtStartup } from "./pptxHost";
 import { isProcessAlive, sessionDir, sweepSessions } from "./sessionCache";
@@ -322,7 +322,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
 
   private async findEntry(archive: Archive, entryPath: string) {
     const entry = await archive.entry(entryPath);
-    if (!entry) throw new Error(`${entryPath} is not in the archive.`);
+    if (!entry) throw new Error(`${shownPath(entryPath)} is not in the archive.`);
     return entry;
   }
 
@@ -375,7 +375,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
   private async openEntry(archiveUri: vscode.Uri, archive: Archive, entryPath: string): Promise<void> {
     const entry = await this.findEntry(archive, entryPath);
     const segments = safeSegments(entryPath);
-    if (!segments || entry.dir || entry.special) throw new Error(`${entryPath} cannot be opened.`);
+    if (!segments || entry.dir || entry.special) throw new Error(`${shownPath(entryPath)} cannot be opened.`);
     const key = createHash("sha1").update(archiveUri.toString()).digest("hex").slice(0, 12);
     const target = vscode.Uri.joinPath(this.cacheRoot(), key, ...segments);
     await vscode.workspace.fs.writeFile(target, await archive.read(entryPath));
@@ -474,7 +474,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
           archive,
           byPath.keys(),
           async (entryPath, data) => {
-            progress.report({ message: shownName(entryPath), increment: 100 / jobs.length });
+            progress.report({ message: shownMember(entryPath), increment: 100 / jobs.length });
             await vscode.workspace.fs.writeFile(byPath.get(entryPath)!.target, data);
           },
           () => token.isCancellationRequested,

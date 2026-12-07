@@ -3,6 +3,7 @@
 import { execFile } from "child_process";
 import { gunzipSync } from "zlib";
 import { unzipSync, ZIP_BUDGET, ZipBudget } from "../zipGuard";
+import { shownPath } from "../shown";
 
 export interface ArchiveEntry {
   path: string;
@@ -171,7 +172,7 @@ class ZipArchive extends BaseArchive {
     // A name can repeat. Only its first copy is inflated, the one entry() describes.
     let found = false;
     const data = unzipped(unzipSync(this.bytes, { filter: (f) => !found && f.name === path && (found = true) }, this.budget), path);
-    if (!data) throw new Error(`${path} is not in the archive.`);
+    if (!data) throw new Error(`${shownPath(path)} is not in the archive.`);
     return data;
   }
 
@@ -345,12 +346,15 @@ class TarArchive extends BaseArchive {
       for (const r of this.scan()) if (!this.offsets.has(r.entry.path)) this.offsets.set(r.entry.path, r);
     }
     const r = this.offsets.get(path);
-    if (!r || r.entry.dir || r.entry.special) throw new Error(`${path} cannot be read from the archive.`);
+    if (!r || r.entry.dir || r.entry.special) throw new Error(`${shownPath(path)} cannot be read from the archive.`);
     return this.bytes.subarray(r.offset, r.offset + r.entry.size);
   }
 }
 
 /** Run a tool and collect stdout; the error message is the last stderr line. */
+/** The least a 7-Zip batch may write (stdout and stderr each), so its banner fits. */
+const BATCH_CAP_FLOOR = 1024 * 1024;
+
 /** The code of execFile's error for a process that wrote more than its maxBuffer. */
 const OUTPUT_TOO_LARGE = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
 
@@ -476,7 +480,10 @@ class SevenZipArchive extends BaseArchive {
       }
       let out: Buffer | undefined;
       if (batch.length > 1) {
-        out = await run(this.bin, ["e", "-so", "-spd", "--", this.file, ...batch], Math.min(this.memberLimit, bytes)).catch(() => undefined);
+        // Node holds stderr to the same cap, and 7-Zip writes a banner there: a batch of empty or
+        // tiny files gets at least 1 MB (output past its listed size is discarded below anyway).
+        const cap = Math.min(this.memberLimit, Math.max(bytes, BATCH_CAP_FLOOR));
+        out = await run(this.bin, ["e", "-so", "-spd", "--", this.file, ...batch], cap).catch(() => undefined);
         if (out && out.length !== bytes) out = undefined;
       }
       let offset = 0;

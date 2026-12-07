@@ -24,6 +24,9 @@ class Uri {
   static joinPath(u, ...s) {
     return new Uri(path.join(u.fsPath, ...s));
   }
+  with({ path: p }) {
+    return new Uri(p ?? this.path);
+  }
   toString() {
     return "file://" + this.fsPath;
   }
@@ -64,6 +67,10 @@ const fake = {
   readDelay: 0,
   /** Information messages shown. */
   infos: [],
+  /** Error messages shown. */
+  errors: [],
+  /** When set, every workspace.fs.writeFile waits for it. */
+  writeGate: undefined,
   /** Progress notifications shown: { title, cancellable, messages, cancel(), done }. */
   progress: [],
   /**
@@ -117,6 +124,7 @@ const vscodeStub = {
   EventEmitter,
   CancellationError,
   ProgressLocation: { SourceControl: 1, Window: 10, Notification: 15 },
+  FileType: { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 },
   workspace: {
     fs: {
       readFile: async (u) => {
@@ -128,7 +136,11 @@ const vscodeStub = {
         if (fake.readDelay) await new Promise((r) => setTimeout(r, fake.readDelay));
         return bytes;
       },
-      writeFile: async (u, b) => fs.writeFileSync(u.fsPath, b),
+      // A test can hold writes back (fake.writeGate, a promise) to land something while a save is in flight.
+      writeFile: async (u, b) => {
+        await fake.writeGate;
+        fs.writeFileSync(u.fsPath, b);
+      },
       delete: async (u) => fs.unlinkSync(u.fsPath),
       stat: async (u) => {
         const st = fs.statSync(u.fsPath);
@@ -138,7 +150,13 @@ const vscodeStub = {
     createFileSystemWatcher: (pattern) => {
       const w = { folder: pattern.baseUri.fsPath, glob: pattern.pattern, change: new EventEmitter(), create: new EventEmitter(), disposed: false };
       fake.watchers.push(w);
-      return { onDidChange: w.change.event, onDidCreate: w.create.event, dispose: () => (w.disposed = true) };
+      // Disposing a watcher drops its listeners, as VS Code's does (it disposes its emitters).
+      const dispose = () => {
+        w.disposed = true;
+        w.change.dispose();
+        w.create.dispose();
+      };
+      return { onDidChange: w.change.event, onDidCreate: w.create.event, dispose };
     },
   },
   RelativePattern,
@@ -152,6 +170,10 @@ const vscodeStub = {
       return rest.find((x) => typeof x === "string");
     },
     terminals: [],
+    showErrorMessage: async (message) => {
+      fake.errors.push(message);
+      return undefined;
+    },
     showInformationMessage: async (message) => {
       fake.infos.push(message);
       return undefined;
@@ -169,7 +191,7 @@ const vscodeStub = {
     },
   },
   extensions: { getExtension: (id) => (fake.installed.has(id) ? { id } : undefined) },
-  env: {},
+  env: { openExternal: async () => true },
 };
 
 const root = path.join(__dirname, "..", "..");
@@ -196,7 +218,12 @@ Module._resolveFilename = function (request, ...rest) {
 };
 require.cache.vscode = { id: "vscode", filename: "vscode", loaded: true, exports: vscodeStub };
 const { SheetEditorProvider } = require(path.join(tmp, "provider.js"));
-const workbook = require(path.join(tmp, "workbook.js"));
+const workbookFile = path.join(tmp, "workbook.js");
+/**
+ * The workbook module the provider uses, loaded now if it is not. Not kept here: the provider gives
+ * it back when idle (see idleRelease.ts), and a reference here would keep it alive.
+ */
+const workbookNow = () => require(workbookFile);
 
 /**
  * Open a copy of `bytes` as `name` and return helpers (a file that is not read throws its
@@ -295,13 +322,85 @@ async function open(bytes, name, { unread = false, file: existing, backupId } = 
   };
 }
 
+let previewBuilt;
+/**
+ * The preview provider (src/preview/provider.ts) against the same stand-in, with docxedit.js and a
+ * pptx.js next to it as in dist/ (pptx.js also exports setHostForTesting). Built on first use.
+ */
+function preview() {
+  if (!previewBuilt) {
+    esbuild.buildSync({
+      entryPoints: [path.join(root, "src/preview/provider.ts")],
+      bundle: true,
+      platform: "node",
+      format: "cjs",
+      target: "node18",
+      outfile: path.join(tmp, "preview.js"),
+      external: ["vscode"],
+      logLevel: "error",
+    });
+    esbuild.buildSync({
+      stdin: { contents: 'export * from "./src/preview/pptx"; export { setHostForTesting } from "./src/preview/powerpoint";', resolveDir: root, loader: "ts" },
+      bundle: true,
+      platform: "node",
+      format: "cjs",
+      target: "node18",
+      outfile: path.join(tmp, "pptx.js"),
+      external: ["vscode"],
+      logLevel: "error",
+    });
+    fs.copyFileSync(path.join(root, "dist", "docxedit.js"), path.join(tmp, "docxedit.js"));
+    previewBuilt = require(path.join(tmp, "preview.js"));
+  }
+  return previewBuilt;
+}
+
+/**
+ * Sets the PowerPoint host for the next deck (default: not available, so a deck shows its slide
+ * text and nothing starts PowerPoint). Loads pptx.js if it is not loaded, and keeps no reference.
+ */
+function setPptxHost(host = { kind: "unavailable", reason: "PowerPoint isn't available here (test)" }) {
+  require(path.join(tmp, "pptx.js")).setHostForTesting(host);
+}
+
+/**
+ * Open `file` in a preview panel. Returns what was posted, send(msg) (awaits the handler) and
+ * close(). `context` defaults to storage under the copies' folder.
+ */
+async function openPreview(file, context = { globalStorageUri: Uri.file(path.join(tmp, "gs")), extensionUri: Uri.file(root) }) {
+  const { PreviewProvider } = preview();
+  const posted = [];
+  let onMessage;
+  const disposers = [];
+  const panel = {
+    webview: {
+      html: "",
+      options: {},
+      cspSource: "vscode-resource:",
+      postMessage: async (m) => (posted.push(m), true),
+      asWebviewUri: (u) => ({ toString: () => `vscode-resource:${u.fsPath}` }),
+      onDidReceiveMessage: (fn) => ((onMessage = fn), { dispose: () => (onMessage = undefined) }),
+    },
+    onDidDispose: (f) => (disposers.push(f), { dispose() {} }),
+  };
+  const provider = new PreviewProvider(context);
+  await provider.resolveCustomEditor(provider.openCustomDocument(Uri.file(file)), panel);
+  return {
+    posted,
+    provider,
+    send: async (m) => onMessage && (await onMessage(m)),
+    close: () => disposers.forEach((f) => f()),
+  };
+}
+
 /**
  * Removes the copies. A reader child runs in their folder (its own), and Windows does not remove
  * a folder a process runs in: so first the reads end (stopped, and their children gone).
  */
 async function cleanup() {
-  workbook.stopAllReads();
-  for (let i = 0; i < 500 && (workbook.readState().running || workbook.readState().waiting); i++) await new Promise((r) => setTimeout(r, 10));
+  const workbook = require.cache[workbookFile]?.exports;
+  workbook?.stopAllReads();
+  for (let i = 0; workbook && i < 500 && (workbook.readState().running || workbook.readState().waiting); i++) await new Promise((r) => setTimeout(r, 10));
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
 
@@ -317,6 +416,8 @@ function resetFake() {
   fake.installed.clear();
   fake.readDelay = 0;
   fake.infos.length = 0;
+  fake.errors.length = 0;
+  fake.writeGate = undefined;
   fake.progress.length = 0;
   fake.postAsJson = false;
   fake.postedChars.length = 0;
@@ -324,4 +425,20 @@ function resetFake() {
   fake.postRejects = 0;
 }
 
-module.exports = { open, cleanup, fake, resetFake, workbook, tmp, Uri: vscodeStub.Uri, CancellationError };
+module.exports = {
+  open,
+  cleanup,
+  fake,
+  resetFake,
+  /** The workbook module as the provider has it now (see workbookNow). */
+  get workbook() {
+    return workbookNow();
+  },
+  workbookFile,
+  preview,
+  openPreview,
+  setPptxHost,
+  tmp,
+  Uri: vscodeStub.Uri,
+  CancellationError,
+};

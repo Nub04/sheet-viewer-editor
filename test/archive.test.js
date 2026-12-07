@@ -342,7 +342,7 @@ test("7z and rar Extract skips an entry over 512 MB and reads the rest, as for a
  * a.txt and `bBytes` bytes for b.bin (more than listed: its listing was wrong). Each call's
  * maxBuffer is recorded.
  */
-async function withStandIn7z(bBytes, fn) {
+async function withStandIn7z(bBytes, fn, { banner = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sve-7z-cap-"));
   const oldPath = process.env.PATH;
   const cp = require("child_process");
@@ -351,14 +351,15 @@ async function withStandIn7z(bBytes, fn) {
   try {
     const bin = path.join(dir, "bin");
     fs.mkdirSync(bin);
-    const listing = ["Path = t.7z", "Type = 7z", "", "----------", "Path = a.txt", "Size = 3", "Packed Size = 3", "", "Path = b.bin", "Size = 3", "Packed Size = 3", ""].join("\n");
+    const listing = ["Path = t.7z", "Type = 7z", "", "----------", "Path = a.txt", "Size = 3", "Packed Size = 3", "", "Path = b.bin", "Size = 3", "Packed Size = 3", "", "Path = e.txt", "Size = 0", "Packed Size = 0", ""].join("\n");
     fs.writeFileSync(path.join(dir, "listing.txt"), listing);
     const script = [
       "#!/bin/sh",
       'case "$1" in',
       "  i) exit 0 ;;",
       `  l) cat '${path.join(dir, "listing.txt")}' ;;`,
-      `  e) for a in "$@"; do case "$a" in a.txt) printf abc ;; b.bin) head -c ${bBytes} /dev/zero ;; esac; done ;;`,
+      // 7-Zip prints a banner on stderr (about 150 bytes), which Node counts against maxBuffer too.
+      `  e) ${banner ? "printf '%0200d' 0 >&2; " : ""}for a in "$@"; do case "$a" in a.txt) printf abc ;; b.bin) head -c ${bBytes} /dev/zero ;; esac; done ;;`,
       "esac",
       "",
     ].join("\n");
@@ -388,6 +389,22 @@ test("Extract from a .7z holds each 7-Zip process, a batch too, to the most one 
     assert.ok(caps.length >= 1, "7-Zip was run");
     for (const cap of caps) assert.ok(cap <= 512 * 1024 * 1024, `a 7-Zip process may give ${cap} bytes`);
   });
+});
+
+test("Extract from a .7z reads a batch of empty and tiny files in one 7-Zip process, though 7-Zip writes a banner on stderr", standIn, async () => {
+  await withStandIn7z(
+    3,
+    async (file, caps) => {
+      const a = await openArchive("7z", file, async () => new Uint8Array());
+      const written = {};
+      const result = await writeEntries(a, ["a.txt", "b.bin", "e.txt"], async (p, data) => void (written[p] = data.length));
+      assert.deepEqual(written, { "a.txt": 3, "b.bin": 3, "e.txt": 0 });
+      assert.equal(result.written, 3);
+      assert.equal(caps.length, 1, `7-Zip processes: ${caps.length}`);
+      assert.ok(caps[0] <= 512 * 1024 * 1024);
+    },
+    { banner: true },
+  );
 });
 
 test("Extract from a .7z skips a file found larger than the limit while it is read, reports it, and writes the rest", standIn, async () => {
