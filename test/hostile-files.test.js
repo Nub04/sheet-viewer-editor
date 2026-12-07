@@ -317,4 +317,130 @@ test("2d: a small compressed .mat matrix still opens as an editable grid", () =>
   assert.equal(sheet.cells[1023][1023], "0");
 });
 
+// ---------------------------------------------------------------------------
+// 2e. Shared formulas. Every shared-formula master was tokenized at open, with no length
+// limit, and the quoted-sheet-name part of the tokenizer was quadratic on a run of
+// apostrophes (357 ms at 40,000 characters, minutes at 1,000,000).
+// ---------------------------------------------------------------------------
+
+const formulaText = loadTs("src/sheet/formulaText.ts");
+
+/** A one-sheet .xlsx whose sheet XML is `sheetData`. */
+function xlsxWith(sheetData) {
+  const head = '<?xml version="1.0"?>';
+  const pkgRels = "http://schemas.openxmlformats.org/package/2006/relationships";
+  const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  return zipSync({
+    "[Content_Types].xml": strToU8(
+      `${head}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`,
+    ),
+    "_rels/.rels": strToU8(`${head}<Relationships xmlns="${pkgRels}"><Relationship Id="rId1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`),
+    "xl/workbook.xml": strToU8(
+      `${head}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${rel}"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+    ),
+    "xl/_rels/workbook.xml.rels": strToU8(`${head}<Relationships xmlns="${pkgRels}"><Relationship Id="rId1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`),
+    "xl/worksheets/sheet1.xml": strToU8(`${head}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${sheetData}</worksheet>`),
+  });
+}
+
+const xmlEscape = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+
+/** A master formula in A1 shared down to A2. */
+const sharedPair = (formula) =>
+  `<sheetData><row r="1"><c r="A1" t="str"><f t="shared" ref="A1:A2" si="0">${xmlEscape(formula)}</f><v>v</v></c></row>` +
+  `<row r="2"><c r="A2" t="str"><f t="shared" si="0"/><v>v</v></c></row></sheetData>`;
+
+test("2e: moving a formula of 200,000 apostrophes takes linear time, not minutes", () => {
+  const t = Date.now();
+  assert.equal(wb.shiftFormula("'".repeat(200_000), 1, 0).length, 200_000);
+  const took = Date.now() - t;
+  assert.ok(took < 500, `took ${took} ms`);
+  const t2 = Date.now();
+  assert.equal(formulaText.tokenizeFormula("'".repeat(1_000_000)).length, 1_000_000);
+  assert.ok(Date.now() - t2 < 3000, `1,000,000 apostrophes took ${Date.now() - t2} ms`);
+});
+
+test("2e: the review's sheet, a shared-formula master of 200,000 apostrophes, opens at once", () => {
+  const bytes = xlsxWith(sharedPair("'".repeat(200_000)));
+  const t = Date.now();
+  const model = wb.parseModel(bytes, "xlsx");
+  const took = Date.now() - t;
+  assert.equal(model.sheets[0].cells[1][0].length, 200_001);
+  assert.ok(took < 1000, `took ${took} ms`);
+});
+
+test("2e: a master longer than Excel's 8,192 characters is not read for its dependents; a real one still is", () => {
+  // SheetJS also moves "B1" inside the string literal; the sheet's own reader does not.
+  const short = `"B1"&B1&"${"x".repeat(10)}"`;
+  assert.ok(short.length <= formulaText.MAX_FORMULA_CHARS);
+  assert.equal(wb.parseModel(xlsxWith(sharedPair(short)), "xlsx").sheets[0].cells[1][0], `="B1"&B2&"${"x".repeat(10)}"`);
+  const long = `"B1"&B1&"${"x".repeat(9000)}"`;
+  assert.ok(long.length > formulaText.MAX_FORMULA_CHARS);
+  // Not tokenized: the dependent keeps the text SheetJS gave it.
+  const got = wb.parseModel(xlsxWith(sharedPair(long)), "xlsx").sheets[0].cells[1][0];
+  assert.equal(got.slice(0, 12), '="B2"&B2&"xx');
+  assert.equal(got, `="B2"&B2&"${"x".repeat(9000)}"`, "the rest of the text is as SheetJS gave it");
+});
+
+// The tokenizer's pattern before the fix, kept here to show the fix reads every formula the same.
+const OLD_KINDS = [
+  ["text", String.raw`"(?:[^"]|"")*"`],
+  ["struct", String.raw`\[[^[\]]*\]`],
+  ["error", String.raw`#(?:NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|GETTING_DATA|SPILL!|CALC!|FIELD!|BLOCKED!|CONNECT!|BUSY!|UNKNOWN!|EXTERNAL!|PYTHON!)`],
+  ["sheet", String.raw`'(?:[^']|'')*'!|[\p{L}_][\p{L}\p{N}_.]*!`],
+  ["cell", String.raw`\$?[A-Za-z]{1,3}\$?\d+(?![\p{L}\p{N}_.(!\[])`],
+  ["func", String.raw`\$?[\p{L}_\\][\p{L}\p{N}_.\\]*\(`],
+  ["name", String.raw`\$?[\p{L}_\\][\p{L}\p{N}_.?\\]*`],
+  ["number", String.raw`\$?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?|\.\d+(?:[Ee][+-]?\d+)?`],
+  ["space", String.raw`\s+`],
+  ["char", String.raw`[\s\S]`],
+];
+const OLD_TOKEN = new RegExp(OLD_KINDS.map(([, re]) => `(${re})`).join("|"), "giu");
+function oldTokenize(formula) {
+  const out = [];
+  for (const m of formula.matchAll(OLD_TOKEN)) {
+    let k = 1;
+    while (m[k] === undefined) k++;
+    out.push({ kind: OLD_KINDS[k - 1][0], text: m[0] });
+  }
+  return out;
+}
+
+test("2e: the tokenizer reads every formula exactly as the old pattern did", () => {
+  const fixed = [
+    "'Sheet 1'!A1",
+    "'It''s'!B2+'a''b'!C3",
+    "''!A1",
+    "'''!",
+    "''''!",
+    "'a'!'b'!",
+    "'x'y'!",
+    "SUM('My Sheet'!A1:B2)&\"'\"&'Q'!$A$1",
+    "'unclosed",
+    "'!",
+    "'",
+    "''",
+    "\"a\"\"b\"&'s'!A1",
+    "'é😀'!A1",
+    "'\ud800'!A1",
+    "[Table1[Col]]&'[x]'!A1",
+    "'a'''!A1",
+    "' '' '' ''!",
+  ];
+  for (const f of fixed) assert.deepEqual(formulaText.tokenizeFormula(f), oldTokenize(f), JSON.stringify(f));
+  // Random formulas over the characters each part of the pattern cares about.
+  const alphabet = ["'", "'", "'", "!", "!", '"', "[", "]", "a", "B", "x", "1", "9", "$", " ", "(", "#", ".", "_", "\\", "?", "é", "😀", "\n", ":", "+", "-", "E"];
+  let seed = 12345;
+  const rand = (n) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return seed % n;
+  };
+  for (let i = 0; i < 20000; i++) {
+    let f = "";
+    const len = rand(24);
+    for (let j = 0; j < len; j++) f += alphabet[rand(alphabet.length)];
+    assert.deepEqual(formulaText.tokenizeFormula(f), oldTokenize(f), JSON.stringify(f));
+  }
+});
+
 module.exports = { zip64CountBomb, timed };

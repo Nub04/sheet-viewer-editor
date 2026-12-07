@@ -8,7 +8,7 @@
 // never produces a corrupt file.
 import { zipSync } from "fflate";
 import { unzipSync } from "../zipGuard";
-import { expandThisRow, shiftFormula, storedFormula } from "./formulaText";
+import { expandThisRow, MAX_FORMULA_CHARS, shiftFormula, storedFormula } from "./formulaText";
 import { ZipFormatError, ZipPackage } from "./zipPackage";
 
 export { formulaProblem, shiftFormula, storedFormula, MAX_FORMULA_CHARS } from "./formulaText";
@@ -793,7 +793,11 @@ export function sharedFormulaTexts(files: Map<string, Uint8Array>, parts: (strin
       const xml = decodeXml(data, part!);
       const scanned = xml.includes("<!--") || xml.includes("<![CDATA[") ? sharedCellsByTree(xml) : sharedCellsByScan(xml);
       const masters = new Map<string, { row: number; col: number; text: string }>();
-      for (const cell of scanned) if (cell.master !== undefined) masters.set(cell.si, { row: cell.row, col: cell.col, text: cell.master });
+      // A master longer than Excel allows is not a formula Excel wrote; reading it for each
+      // dependent cost its length every time. Its dependents keep the text SheetJS gave.
+      for (const cell of scanned) {
+        if (cell.master !== undefined && cell.master.length <= MAX_FORMULA_CHARS) masters.set(cell.si, { row: cell.row, col: cell.col, text: cell.master });
+      }
       for (const dep of scanned) {
         if (dep.master !== undefined) continue;
         const master = masters.get(dep.si);

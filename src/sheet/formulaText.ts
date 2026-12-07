@@ -62,12 +62,17 @@ export interface FormulaToken {
  * One alternative per kind of formula token, tried in order. Identifiers are
  * consumed whole, so "LOG10(" is a function and "A1" inside a name is not a
  * reference. Anything else is taken one character at a time.
+ *
+ * A quoted sheet name ('My Sheet'!, '(?:[^']|'')*'!) is a "sheet" token too, but
+ * tokenizeFormula reads it itself (see quotedSheetEnds): as an alternative here it
+ * was tried again from every apostrophe of a run, each time to the end of the run,
+ * so a formula of n apostrophes took n * n steps.
  */
 const TOKEN_KINDS: [FormulaTokenKind, string][] = [
   ["text", String.raw`"(?:[^"]|"")*"`],
   ["struct", String.raw`\[[^[\]]*\]`],
   ["error", String.raw`#(?:NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|GETTING_DATA|SPILL!|CALC!|FIELD!|BLOCKED!|CONNECT!|BUSY!|UNKNOWN!|EXTERNAL!|PYTHON!)`],
-  ["sheet", String.raw`'(?:[^']|'')*'!|[\p{L}_][\p{L}\p{N}_.]*!`],
+  ["sheet", String.raw`[\p{L}_][\p{L}\p{N}_.]*!`],
   ["cell", String.raw`\$?[A-Za-z]{1,3}\$?\d+(?![\p{L}\p{N}_.(!\[])`],
   ["func", String.raw`\$?[\p{L}_\\][\p{L}\p{N}_.\\]*\(`],
   ["name", String.raw`\$?[\p{L}_\\][\p{L}\p{N}_.?\\]*`],
@@ -75,14 +80,74 @@ const TOKEN_KINDS: [FormulaTokenKind, string][] = [
   ["space", String.raw`\s+`],
   ["char", String.raw`[\s\S]`],
 ];
-const FORMULA_TOKEN = new RegExp(TOKEN_KINDS.map(([, re]) => `(${re})`).join("|"), "giu");
+// Sticky: each token starts where the last one ended. The last kind takes any character,
+// so there is always a match.
+const FORMULA_TOKEN = new RegExp(TOKEN_KINDS.map(([, re]) => `(${re})`).join("|"), "iuy");
+
+const APOSTROPHE = 39;
+const BANG = 33;
+
+/**
+ * For a formula, a function that gives where the quoted sheet name starting at an
+ * apostrophe ends, or 0 when none starts there. The name's text takes any character
+ * but an apostrophe, and apostrophes in pairs; it ends at an apostrophe that is not
+ * followed by another, and the token needs a "!" right after that. So, read from the
+ * start of a run of apostrophes, a run of even length is all pairs and the text goes
+ * on, and a run of odd length ends the text at its last apostrophe. The runs are
+ * found once, and the answers for one formula take one pass over them in all.
+ * Starts must be asked for in increasing order.
+ */
+function quotedSheetEnds(formula: string): (start: number) => number {
+  const n = formula.length;
+  const runStart: number[] = [];
+  const runEnd: number[] = [];
+  for (let i = 0; i < n; ) {
+    if (formula.charCodeAt(i) !== APOSTROPHE) {
+      i++;
+      continue;
+    }
+    let e = i + 1;
+    while (e < n && formula.charCodeAt(e) === APOSTROPHE) e++;
+    runStart.push(i);
+    runEnd.push(e);
+    i = e;
+  }
+  // stopFrom[r]: where text that enters run r at its start ends, the last apostrophe of
+  // the first run of odd length from r on, or -1 when the text runs to the end.
+  const stopFrom = new Array<number>(runStart.length + 1);
+  stopFrom[runStart.length] = -1;
+  for (let r = runStart.length - 1; r >= 0; r--) {
+    stopFrom[r] = (runEnd[r] - runStart[r]) % 2 === 1 ? runEnd[r] - 1 : stopFrom[r + 1];
+  }
+  let r = 0;
+  return (start) => {
+    while (runEnd[r] <= start) r++;
+    // The text starts right after `start`, inside run r: what is left of the run is pairs,
+    // or ends the text at the run's last apostrophe.
+    const rest = runEnd[r] - start - 1;
+    const stop = rest % 2 === 1 ? runEnd[r] - 1 : stopFrom[r + 1];
+    return stop >= 0 && formula.charCodeAt(stop + 1) === BANG ? stop + 2 : 0;
+  };
+}
 
 export function tokenizeFormula(formula: string): FormulaToken[] {
   const out: FormulaToken[] = [];
-  for (const m of formula.matchAll(FORMULA_TOKEN)) {
+  let sheetEnd: ((start: number) => number) | undefined;
+  for (let pos = 0; pos < formula.length; ) {
+    // No other kind starts with an apostrophe: it is a quoted sheet name or a lone character.
+    if (formula.charCodeAt(pos) === APOSTROPHE) {
+      sheetEnd ??= quotedSheetEnds(formula);
+      const end = sheetEnd(pos);
+      out.push(end ? { kind: "sheet", text: formula.slice(pos, end) } : { kind: "char", text: "'" });
+      pos = end || pos + 1;
+      continue;
+    }
+    FORMULA_TOKEN.lastIndex = pos;
+    const m = FORMULA_TOKEN.exec(formula)!;
     let k = 1;
     while (m[k] === undefined) k++;
     out.push({ kind: TOKEN_KINDS[k - 1][0], text: m[0] });
+    pos += m[0].length;
   }
   return out;
 }
