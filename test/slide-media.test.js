@@ -110,7 +110,10 @@ function deck(slides, files = {}) {
     out[`ppt/slides/_rels/slide${i + 1}.xml.rels`] = strToU8(relsXml(s.rels ?? []));
   });
   for (const [k, v] of Object.entries(files)) out[k] = typeof v === "string" ? strToU8(v) : v;
-  return zipSync(out);
+  const bytes = zipSync(out);
+  // Every deck built here also has a zip layout the PowerPoint check accepts (fix round 1, item 1).
+  assert.equal(require(path.join(__dirname, "..", "dist", "powerpoint.js")).zipLayoutProblem(bytes), undefined);
+  return bytes;
 }
 
 const frac = (v, total) => v / total;

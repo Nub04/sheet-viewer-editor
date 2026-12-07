@@ -77,13 +77,19 @@ after(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
 
+/** A deck written by a test here, after checking it has a zip layout the PowerPoint check accepts (fix round 1, item 1). */
+function layoutChecked(bytes) {
+  assert.equal(require(path.join(__dirname, "..", "dist", "powerpoint.js")).zipLayoutProblem(bytes), undefined);
+  return bytes;
+}
+
 function setup(name) {
   const dir = fs.mkdtempSync(path.join(tmpRoot, `${name}-`));
   fs.mkdirSync(path.join(dir, "ext", "dist"), { recursive: true });
   fs.copyFileSync(path.join(repo, "scripts", "export-slides.ps1"), path.join(dir, "ext", "dist", "export-slides.ps1"));
   const context = { globalStorageUri: Uri.file(path.join(dir, "gs")), extensionUri: Uri.file(path.join(dir, "ext")) };
   const deck = path.join(dir, "deck.pptx");
-  fs.writeFileSync(deck, PLAIN_DECK);
+  fs.writeFileSync(deck, layoutChecked(PLAIN_DECK));
   return { dir, context, deck };
 }
 
@@ -169,7 +175,7 @@ test("a changed file starts a new export and cancels the old one cooperatively",
     await until(() => p.types().includes("slide"));
     // Another deck, of another size: a new cache key.
     const { zipSync, strToU8 } = require("fflate");
-    fs.writeFileSync(ctx.deck, zipSync({ "ppt/presentation.xml": strToU8('<p:presentation xmlns:p="p"><p:sldIdLst/></p:presentation>'), "docProps/app.xml": strToU8("<Properties/>") }));
+    fs.writeFileSync(ctx.deck, layoutChecked(zipSync({ "ppt/presentation.xml": strToU8('<p:presentation xmlns:p="p"><p:sldIdLst/></p:presentation>'), "docProps/app.xml": strToU8("<Properties/>") })));
     await pv.load();
     await until(() => p.types().includes("slidesDone"));
     const last = p.posted.slice(p.posted.findLastIndex((m) => m.type === "slidesStart"));
@@ -204,7 +210,7 @@ test("without PowerPoint the outline is shown, and a webview reload replays it w
   const { zipSync, strToU8 } = require("fflate");
   fs.writeFileSync(
     ctx.deck,
-    zipSync({ "ppt/presentation.xml": strToU8('<p:presentation xmlns:p="p"><p:sldIdLst/></p:presentation>') }),
+    layoutChecked(zipSync({ "ppt/presentation.xml": strToU8('<p:presentation xmlns:p="p"><p:sldIdLst/></p:presentation>') })),
   );
   const reads = { n: 0 };
   const p = panel();

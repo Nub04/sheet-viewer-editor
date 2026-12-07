@@ -9,6 +9,7 @@ import * as os from "os";
 import * as path from "path";
 import { strFromU8 } from "fflate";
 import { unzipSync } from "../zipGuard";
+import { entryData, readZipLayout, type ZipEntry } from "./zipLayout";
 
 import { isProcessAlive } from "./sessionCache";
 export { isProcessAlive, sessionDir, sweepSessions } from "./sessionCache";
@@ -432,58 +433,41 @@ function readRelationships(part: string, bytes: Uint8Array): PackageRelationship
 }
 
 /**
- * Reads what checkPackage needs in one pass over the zip: every relationships part and
- * ppt/presentation.xml. Fails (undefined) when the package cannot be read as PowerPoint
- * reads it: an unreadable zip, two entries with the same part name (PowerPoint and this
- * reader might each take another), a part stored in pieces, or relationships parts larger
- * than MAX_PART_BYTES each or MAX_TOTAL_BYTES together.
+ * Reads what checkPackage needs from the entries of a zip with one reading: every
+ * relationships part and ppt/presentation.xml, and every part's entry by part name. Fails
+ * (undefined) when the package cannot be read as PowerPoint reads it: two entries with the
+ * same part name (PowerPoint and this reader might each take another), a part stored in
+ * pieces, a part of an unknown compression method, or relationships parts larger than
+ * MAX_PART_BYTES each or MAX_TOTAL_BYTES together.
  */
-function readPackageParts(bytes: Uint8Array): { rels: Map<string, Uint8Array>; presentation?: Uint8Array } | undefined {
-  const seen = new Set<string>();
-  const wanted = new Map<string, string>(); // zip entry name -> part name
+function readPackageParts(
+  bytes: Uint8Array,
+  entries: ZipEntry[],
+): { rels: Map<string, Uint8Array>; presentation?: Uint8Array; byName: Map<string, ZipEntry> } | undefined {
+  const byName = new Map<string, ZipEntry>();
+  const rels = new Map<string, Uint8Array>();
+  let presentation: Uint8Array | undefined;
   let total = 0;
-  let unreadable = false;
-  let files: Record<string, Uint8Array>;
   try {
-    files = unzipSync(bytes, {
-      filter: (f) => {
-        const name = partNameOf(f.name);
-        if (name === undefined || isPiece(name)) {
-          unreadable = true;
-          return false;
-        }
-        if (name.endsWith("/")) return false;
-        if (seen.has(name)) unreadable = true;
-        seen.add(name);
-        if (unreadable) return false;
-        if (name === "ppt/presentation.xml") {
-          // As before: too large to hold a password to modify worth finding.
-          if (f.originalSize > MAX_PART_BYTES) return false;
-        } else if (isRelsPart(name)) {
-          if (f.originalSize > MAX_PART_BYTES || total + f.originalSize > MAX_TOTAL_BYTES) {
-            unreadable = true;
-            return false;
-          }
-          total += f.originalSize;
-        } else {
-          return false;
-        }
-        wanted.set(f.name, name);
-        return true;
-      },
-    });
+    for (const entry of entries) {
+      const name = partNameOf(entry.name);
+      if (name === undefined || isPiece(name)) return undefined;
+      if (name.endsWith("/")) continue;
+      if (byName.has(name)) return undefined;
+      byName.set(name, entry);
+      if (name === "ppt/presentation.xml") {
+        // As before: too large to hold a password to modify worth finding.
+        if (entry.size <= MAX_PART_BYTES) presentation = entryData(bytes, entry);
+      } else if (isRelsPart(name)) {
+        if (entry.size > MAX_PART_BYTES || total + entry.size > MAX_TOTAL_BYTES) return undefined;
+        total += entry.size;
+        rels.set(name, entryData(bytes, entry));
+      }
+    }
   } catch {
     return undefined;
   }
-  if (unreadable) return undefined;
-  const rels = new Map<string, Uint8Array>();
-  let presentation: Uint8Array | undefined;
-  for (const [entry, data] of Object.entries(files)) {
-    const name = wanted.get(entry);
-    if (name === "ppt/presentation.xml") presentation = data;
-    else if (name !== undefined) rels.set(name, data);
-  }
-  return { rels, presentation };
+  return { rels, presentation, byName };
 }
 
 /** The elements that use a hyperlink as one: PowerPoint follows it on a click or a hover in a slide show. */
@@ -540,31 +524,20 @@ function usesOtherThanClick(bytes: Uint8Array, ids: Set<string>): boolean {
  * so does one whose parts with outside hyperlinks are too large to read. `bySource` maps
  * each part name to the ids of its outside hyperlinks; only those parts are read.
  */
-function misusesHyperlinks(bytes: Uint8Array, bySource: Map<string, Set<string>>): boolean {
+function misusesHyperlinks(bytes: Uint8Array, byName: Map<string, ZipEntry>, bySource: Map<string, Set<string>>): boolean {
   let total = 0;
-  let tooLarge = false;
-  const names = new Map<string, string>(); // zip entry name -> part name
-  let files: Record<string, Uint8Array>;
-  try {
-    files = unzipSync(bytes, {
-      filter: (f) => {
-        const name = partNameOf(f.name);
-        if (name === undefined || !bySource.has(name)) return false;
-        if (f.originalSize > MAX_PART_BYTES || total + f.originalSize > MAX_TOTAL_BYTES) {
-          tooLarge = true;
-          return false;
-        }
-        total += f.originalSize;
-        names.set(f.name, name);
-        return true;
-      },
-    });
-  } catch {
-    return true;
-  }
-  if (tooLarge) return true;
-  for (const [entry, data] of Object.entries(files)) {
-    if (usesOtherThanClick(data, bySource.get(names.get(entry)!)!)) return true;
+  for (const [source, ids] of bySource) {
+    const entry = byName.get(source);
+    if (!entry) continue;
+    if (entry.size > MAX_PART_BYTES || total + entry.size > MAX_TOTAL_BYTES) return true;
+    total += entry.size;
+    let data: Uint8Array;
+    try {
+      data = entryData(bytes, entry);
+    } catch {
+      return true;
+    }
+    if (usesOtherThanClick(data, ids)) return true;
   }
   return false;
 }
@@ -582,7 +555,9 @@ function misusesHyperlinks(bytes: Uint8Array, bySource: Map<string, Set<string>>
  *   relationships part is read, in any folder, and hyperlinks are the one external kind
  *   allowed, when they are used as hyperlinks (see misusesHyperlinks).
  * - A package this reader cannot read the way PowerPoint does is not checked, so it is
- *   not opened either.
+ *   not opened either. That includes a zip whose layout zip readers could read two ways
+ *   (two directories, a zip after a zip, a local header that names another file): which
+ *   one PowerPoint would read is not known (see zipLayout.ts).
  *
  * Such a file never reaches PowerPoint; the preview shows the slide text instead.
  */
@@ -590,7 +565,9 @@ export function checkPackage(bytes: Uint8Array): ExportError | undefined {
   const container = checkContainer(bytes);
   if (container) return container;
   const unchecked = (why: string) => new ExportError("invalid-package", `This file isn't a valid PowerPoint package: ${why}.`);
-  const parts = readPackageParts(bytes);
+  const layout = readZipLayout(bytes);
+  if ("problem" in layout) return unchecked(layout.problem);
+  const parts = readPackageParts(bytes, layout.entries);
   if (!parts) return unchecked("its zip entries could not all be read");
   const linksOut = () => new ExportError("external-links", "The presentation links to outside files.");
   const hyperlinks = new Map<string, Set<string>>();
@@ -604,12 +581,18 @@ export function checkPackage(bytes: Uint8Array): ExportError | undefined {
       if (source !== undefined) (hyperlinks.get(source) ?? hyperlinks.set(source, new Set()).get(source)!).add(r.id);
     }
   }
-  if (hyperlinks.size > 0 && misusesHyperlinks(bytes, hyperlinks)) return linksOut();
+  if (hyperlinks.size > 0 && misusesHyperlinks(bytes, parts.byName, hyperlinks)) return linksOut();
   const pres = parts.presentation;
   if (pres && /<(?:[\w.-]+:)?modifyVerifier[\s/>]/.test(strFromU8(pres))) {
     return new ExportError("write-protected", "The presentation has a password to modify.");
   }
   return undefined;
+}
+
+/** Why the zip layout of `bytes` can be read more than one way, or undefined when it cannot (for tests). */
+export function zipLayoutProblem(bytes: Uint8Array): string | undefined {
+  const layout = readZipLayout(bytes);
+  return "problem" in layout ? layout.problem : undefined;
 }
 
 /** The sentence the text outline shows for a deck that was not given to PowerPoint because of `err`, when it has its own. */

@@ -60,7 +60,12 @@ function deckParts({ slideRels = [], layoutRels = [], masterRels = [], rootRels 
     "ppt/slideMasters/_rels/slideMaster1.xml.rels": relsXml([{ id: "rId1", type: "slideLayout", target: "../slideLayouts/slideLayout1.xml" }, ...masterRels]),
   };
 }
-const pack = (parts) => zipSync(Object.fromEntries(Object.entries(parts).map(([k, v]) => [k, typeof v === "string" ? strToU8(v) : v])));
+/** The parts as a zip; every deck built here has a zip layout with one reading (fix round 1, item 1). */
+function pack(parts) {
+  const bytes = zipSync(Object.fromEntries(Object.entries(parts).map(([k, v]) => [k, typeof v === "string" ? strToU8(v) : v])));
+  assert.equal(lib.zipLayoutProblem(bytes), undefined);
+  return bytes;
+}
 const deck = (opts) => pack(deckParts(opts));
 
 /** A picture whose bytes PowerPoint would fetch through relationship `id`. */

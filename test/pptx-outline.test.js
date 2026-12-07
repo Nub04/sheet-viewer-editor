@@ -3,7 +3,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("path");
 const { zipSync, strToU8 } = require("fflate");
-const { extractOutline, MAX_PART_BYTES, MAX_TOTAL_BYTES } = require(path.join(__dirname, "..", "dist", "powerpoint.js"));
+const { extractOutline, MAX_PART_BYTES, MAX_TOTAL_BYTES, zipLayoutProblem } = require(path.join(__dirname, "..", "dist", "powerpoint.js"));
 
 const NS =
   'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ' +
@@ -47,7 +47,10 @@ function presentation(rids) {
 function pack(files) {
   const out = {};
   for (const [name, text] of Object.entries(files)) out[name] = typeof text === "string" ? strToU8(text) : text;
-  return zipSync(out);
+  const bytes = zipSync(out);
+  // Every deck built here also has a zip layout the PowerPoint check accepts (fix round 1, item 1).
+  assert.equal(zipLayoutProblem(bytes), undefined);
+  return bytes;
 }
 
 test("slides follow sldIdLst order, not file numbering, and both target forms resolve", async () => {

@@ -239,6 +239,7 @@ test("checkPackage: OLE containers are encrypted, non-zip bytes are invalid, a r
   assert.equal(lib.checkPackage(ole).code, "encrypted");
   assert.equal(lib.checkPackage(new Uint8Array([1, 2, 3, 4, 5])).code, "invalid-package");
   assert.equal(lib.checkPackage(PLAIN_DECK), undefined);
+  assert.equal(lib.zipLayoutProblem(PLAIN_DECK), undefined);
   // A zip header with nothing after it cannot be checked for outside links, so it is not opened.
   assert.equal(lib.checkPackage(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0, 0, 0])).code, "invalid-package");
 });
@@ -368,11 +369,13 @@ test("a deck with a password to modify is refused before PowerPoint, but its tex
     '<p:modifyVerifier p:cryptProviderType="rsaAES" p:hashValue="x" p:saltValue="y" p:spinValue="100000"/>' +
     "<p:sldIdLst/></p:presentation>";
   const bytes = zipSync({ "ppt/presentation.xml": strToU8(pres) });
+  assert.equal(lib.zipLayoutProblem(bytes), undefined);
   const bad = lib.checkPackage(bytes);
   assert.equal(bad && bad.code, "write-protected");
   assert.match(lib.describeExportError(bad), /password to modify/);
   assert.deepEqual(await lib.extractOutline(bytes), []);
   const plain = zipSync({ "ppt/presentation.xml": strToU8(pres.replace(/<p:modifyVerifier[^>]*\/>/, "")) });
+  assert.equal(lib.zipLayoutProblem(plain), undefined);
   assert.equal(lib.checkPackage(plain), undefined);
 });
 
