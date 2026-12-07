@@ -24,6 +24,7 @@ Fixes from a security review of files that come from someone else. Each item say
   - A `.tar.gz`, or a compressed element in a `.mat` file, of under 1 MB could unpack to gigabytes, all held in memory at once. Unpacking now stops at 512 MB.
   - A large `.mat` variable was built into the grid one cell at a time. One of more than 20,000,000 cells is now shown read-only and kept unchanged on save.
   - A shared formula made of a long run of apostrophes took time that grew with the square of its length: about 9 seconds for 200,000 characters. Formula text is now read in time that grows with its length, and a shared formula longer than Excel's 8,192 characters is not read again for each cell that shares it.
+- **PSD preview library.** `ag-psd` is updated from 31.0.3 to 34.2.4. Its releases since fix crashes, hangs and memory limits that malformed files could get past (RLE and zip image data, descriptors, text data), and read files the old one could not (CMYK, more than 16 channels, a single damaged layer no longer stops the whole file). For the test files, written field by field, the composite and every layer read the same pixels as before. The preview's script grows from 299 KB to 377 KB.
 - **Extract and symbolic links.** Extracting an archive into a folder that already held a symbolic link, at the place of one of the archive's folders or files, wrote through the link to wherever it pointed, outside the folder you chose. Such entries are now skipped, and the message says how many.
 
 ## 0.5.5
