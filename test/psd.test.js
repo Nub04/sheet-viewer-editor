@@ -1,22 +1,45 @@
 "use strict";
 // The PSD preview's reading (src/webview/psd.ts) of Photoshop files written field by field
 // (helpers/psd-fixtures.js): the composite, each layer's pixels and place, the group and the
-// hidden layer, read with the options the preview uses. The preview draws canvases; here the
-// library hands over the same pixels as image data.
+// hidden layer. Read twice: with the preview's own options, which make canvases (here a
+// stand-in that keeps the pixels put into it), and as image data.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("crypto");
 const { readPsd, initializeCanvas } = require("ag-psd");
 const { fixtures, rgba } = require("./helpers/psd-fixtures");
 
-initializeCanvas(
-  () => {
-    throw new Error("no canvas here");
-  },
-  (width, height) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) }),
-);
+const imageData = (width, height) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) });
+/** A canvas that keeps what is put into it whole; the library draws a layer with one putImageData at 0, 0. */
+function canvas(width, height) {
+  const c = { width, height, pixels: undefined };
+  c.getContext = () => ({
+    createImageData: imageData,
+    putImageData(image, x, y) {
+      assert.equal(x, 0);
+      assert.equal(y, 0);
+      assert.equal(image.width, c.width);
+      assert.equal(image.height, c.height);
+      c.pixels = { width: image.width, height: image.height, data: Uint8ClampedArray.from(image.data) };
+    },
+  });
+  return c;
+}
+initializeCanvas(canvas, imageData);
 
-const read = (bytes) => readPsd(bytes, { skipThumbnail: true, useImageData: true, throwForMissingFeatures: false, logMissingFeatures: false });
+/** As psd.ts reads (canvases), or as image data: each layer's and the composite's pixels either way. */
+const MODES = {
+  canvas: (bytes) => {
+    const psd = readPsd(bytes, { skipThumbnail: true, useImageData: false, throwForMissingFeatures: false, logMissingFeatures: false });
+    const pixelsOf = (o) => {
+      o.imageData = o.canvas?.pixels;
+      for (const child of o.children ?? []) pixelsOf(child);
+    };
+    pixelsOf(psd);
+    return psd;
+  },
+  "image data": (bytes) => readPsd(bytes, { skipThumbnail: true, useImageData: true, throwForMissingFeatures: false, logMissingFeatures: false }),
+};
 const sha = (data) => crypto.createHash("sha256").update(data).digest("hex");
 
 /** Compares pixels by size and hash: a diff of whole images is not worth making. */
@@ -26,8 +49,8 @@ function samePixels(image, expected, what) {
   assert.equal(sha(image.data), sha(expected), `${what}: pixels`);
 }
 
-for (const kind of ["raw", "rle"]) {
-  test(`a ${kind === "rle" ? "RLE-compressed" : "raw"} PSD: the composite, each layer's pixels and place, the group and the hidden layer`, () => {
+for (const [mode, read] of Object.entries(MODES)) for (const kind of ["raw", "rle"]) {
+  test(`a ${kind === "rle" ? "RLE-compressed" : "raw"} PSD read as ${mode}: the composite, each layer's pixels and place, the group and the hidden layer`, () => {
     const psd = read(fixtures()[kind]);
     assert.equal(psd.width, 40);
     assert.equal(psd.height, 30);
@@ -56,7 +79,9 @@ for (const kind of ["raw", "rle"]) {
   });
 }
 
-test("a PSD whose rows take more than one RLE run reads the same pixels", () => {
-  const psd = read(fixtures().wide);
-  samePixels(psd.children[0].imageData, rgba(5, 300, 2), "Wide");
-});
+for (const [mode, read] of Object.entries(MODES)) {
+  test(`a PSD whose rows take more than one RLE run reads the same pixels, as ${mode}`, () => {
+    const psd = read(fixtures().wide);
+    samePixels(psd.children[0].imageData, rgba(5, 300, 2), "Wide");
+  });
+}
