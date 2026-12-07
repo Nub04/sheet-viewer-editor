@@ -487,6 +487,69 @@ function readPackageParts(
   return { rels, presentation, byName };
 }
 
+/**
+ * Relationship types, by their last segment in lower case, of parts that run active content
+ * which can load from an address in its own data: ActiveX controls and web add-ins.
+ */
+const ACTIVE_CONTENT_TYPES = new Set(["control", "activexcontrolbinary", "webextension", "webextensiontaskpanes"]);
+/** The folders PowerPoint keeps those parts in (part names are folded to lower case). */
+const ACTIVE_CONTENT_FOLDERS = ["ppt/activex/", "ppt/webextensions/"];
+/** Relationship types, by their last segment in lower case, of parts that can hold an OLE object: slides, layouts, masters, notes. */
+const SLIDE_TYPES = new Set(["slide", "slidelayout", "slidemaster", "notesslide", "notesmaster", "handoutmaster"]);
+/** The folders PowerPoint keeps those parts in. */
+const SLIDE_PART = /^ppt\/(slides|slidelayouts|slidemasters|notesslides|notesmasters|handoutmasters)\/[^/]+\.xml$/;
+/** A linked OLE object's p:link element, under any prefix or none. */
+const LINK_ELEMENT = /<(?:[a-z_][\w.-]*:)?link[\s/>]/i;
+/** All the slide parts read for p:link, together. One part may be up to MAX_TOTAL_BYTES. */
+const MAX_SCANNED_BYTES = 256 * 1024 * 1024;
+
+const typeKind = (type: string): string => type.slice(type.lastIndexOf("/") + 1).toLowerCase();
+
+/**
+ * The part a relationship's internal `target` names, from the part `source` (undefined for the
+ * package's own relationships), folded as partNameOf folds; undefined when it leaves the package.
+ */
+function resolveTarget(source: string | undefined, target: string): string | undefined {
+  let t: string;
+  try {
+    t = decodeURIComponent(target.trim().split("#")[0]).replace(/\\/g, "/");
+  } catch {
+    return undefined;
+  }
+  const path = t.startsWith("/") ? [] : (source ?? "").split("/").slice(0, -1);
+  for (const segment of t.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment !== "..") path.push(segment);
+    else if (path.pop() === undefined) return undefined;
+  }
+  return path.join("/").toUpperCase().toLowerCase();
+}
+
+/**
+ * Whether one of the `names` parts has a p:link element: a linked OLE object, whose source
+ * address is inside the embedded object rather than in a relationship. "unreadable" when a
+ * part is too large to read, not UTF-8 or UTF-16, or has a document type declaration (an
+ * entity could hold the element). The parts are read one at a time.
+ */
+function linksObjects(bytes: Uint8Array, byName: Map<string, ZipEntry>, names: Set<string>): boolean | "unreadable" {
+  let total = 0;
+  for (const name of names) {
+    const entry = byName.get(name);
+    if (!entry) continue;
+    if (entry.size > MAX_TOTAL_BYTES || total + entry.size > MAX_SCANNED_BYTES) return "unreadable";
+    total += entry.size;
+    let text: string | undefined;
+    try {
+      text = xmlText(entryData(bytes, entry));
+    } catch {
+      return "unreadable";
+    }
+    if (text === undefined || /<!DOCTYPE|<!ENTITY/i.test(text)) return "unreadable";
+    if (LINK_ELEMENT.test(text)) return true;
+  }
+  return false;
+}
+
 /** The elements that use a hyperlink as one: PowerPoint follows it on a click or a hover in a slide show. */
 const CLICK_ELEMENTS = new Set(["hlinkClick", "hlinkHover", "hlinkMouseOver"]);
 
@@ -571,6 +634,12 @@ function misusesHyperlinks(bytes: Uint8Array, byName: Map<string, ZipEntry>, byS
  *   server the file was opened and can send the user's Windows sign-in to it. Every
  *   relationships part is read, in any folder, and hyperlinks are the one external kind
  *   allowed, when they are used as hyperlinks (see misusesHyperlinks).
+ * - Some outside addresses are not in a relationship: an ActiveX control or a web add-in
+ *   can load from one in its own data, and a linked OLE object (p:link) keeps its source's
+ *   address inside the embedded object. A deck with any part in ppt/activeX/ or
+ *   ppt/webextensions/, any relationship that loads such a part, or a p:link element in a
+ *   slide, layout, master or notes part (found by folder and by relationship) counts as
+ *   linking to outside files too.
  * - A package this reader cannot read the way PowerPoint does is not checked, so it is
  *   not opened either. That includes a zip whose layout zip readers could read two ways
  *   (two directories, a zip after a zip, a local header that names another file): which
@@ -588,17 +657,31 @@ export function checkPackage(bytes: Uint8Array): ExportError | undefined {
   if (!parts) return unchecked("its zip entries could not all be read");
   const linksOut = () => new ExportError("external-links", "The presentation links to outside files.");
   const hyperlinks = new Map<string, Set<string>>();
+  const slides = new Set<string>();
   for (const [name, data] of parts.rels) {
     const rels = readRelationships(name, data);
     if (!rels) return unchecked(`the relationships part ${name} could not be read`);
+    const source = sourceOf(name);
     for (const r of rels) {
-      if (!r.external) continue;
+      const kind = typeKind(r.type);
+      if (ACTIVE_CONTENT_TYPES.has(kind)) return linksOut();
+      if (!r.external) {
+        const target = SLIDE_TYPES.has(kind) ? resolveTarget(source, r.target) : undefined;
+        if (target !== undefined) slides.add(target);
+        continue;
+      }
       if (!HYPERLINK_TYPES.has(r.type)) return linksOut();
-      const source = sourceOf(name);
       if (source !== undefined) (hyperlinks.get(source) ?? hyperlinks.set(source, new Set()).get(source)!).add(r.id);
     }
   }
+  for (const name of parts.byName.keys()) {
+    if (ACTIVE_CONTENT_FOLDERS.some((folder) => name.startsWith(folder))) return linksOut();
+    if (SLIDE_PART.test(name)) slides.add(name);
+  }
   if (hyperlinks.size > 0 && misusesHyperlinks(bytes, parts.byName, hyperlinks)) return linksOut();
+  const linked = linksObjects(bytes, parts.byName, slides);
+  if (linked === "unreadable") return unchecked("a slide could not be read to check it for linked objects");
+  if (linked) return linksOut();
   const pres = parts.presentation;
   if (pres && /<(?:[\w.-]+:)?modifyVerifier[\s/>]/.test(strFromU8(pres))) {
     return new ExportError("write-protected", "The presentation has a password to modify.");

@@ -168,11 +168,132 @@ test("an outside hyperlink used by hlinkClick or hlinkHover passes, and so does 
 test("a part with an outside hyperlink that is too large to read, or cut short, counts as linking to outside files", () => {
   const huge = `<p:sp><p:nvSpPr><p:cNvPr id="5" name="Text 4"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:txBody><a:bodyPr/><a:p><a:r><a:t>${"x".repeat(2_200_000)}</a:t></a:r></a:p></p:txBody></p:sp>`;
   assert.equal(code(deck({ slideRels: outsideHyperlink, slideShapes: clickLink("rId9") + huge })), "external-links");
-  // The same large slide without an outside hyperlink is not read, and passes.
+  // The same large slide without an outside hyperlink passes (it is read only for p:link, item 3).
   assert.equal(code(deck({ slideShapes: huge })), undefined);
   const parts = deckParts({ slideRels: outsideHyperlink, slideShapes: clickLink("rId9") });
   parts["ppt/slides/slide1.xml"] = parts["ppt/slides/slide1.xml"].replace("</p:sld>", "");
   assert.equal(code(pack(parts)), "external-links");
+});
+
+// ---------------------------------------------------------------------------- outside addresses not in a .rels file
+
+// Fix round 1, item 3. An ActiveX control or a web add-in can load from an address in its own
+// data, and a linked OLE object (p:link) keeps the address of its source inside the embedded
+// object, so none of these show up as an External relationship.
+
+test("a deck with an ActiveX control or a web add-in is shown as text", () => {
+  for (const name of ["ppt/activeX/activeX1.xml", "ppt/activeX/activeX1.bin", "ppt/webextensions/webextension1.xml", "ppt/webextensions/taskpanes.xml", "PPT/ActiveX/activeX2.xml"]) {
+    const parts = deckParts();
+    parts[name] = "<x/>";
+    assert.equal(code(pack(parts)), "external-links", name);
+  }
+  // Found by the relationship that loads it too, wherever the part is stored.
+  const loaded = (where, rel, name) => {
+    const parts = deckParts({ [where]: [rel] });
+    parts[name] = "<x/>";
+    return code(pack(parts));
+  };
+  assert.equal(loaded("slideRels", { id: "rId5", type: "control", target: "../controls/control1.xml" }, "ppt/controls/control1.xml"), "external-links");
+  assert.equal(
+    loaded("slideRels", { id: "rId5", type: "http://schemas.microsoft.com/office/2006/relationships/activeXControlBinary", target: "../controls/control1.bin" }, "ppt/controls/control1.bin"),
+    "external-links",
+  );
+  assert.equal(
+    loaded("rootRels", { id: "rId5", type: "http://schemas.microsoft.com/office/2011/relationships/webextensiontaskpanes", target: "ppt/addins/taskpanes.xml" }, "ppt/addins/taskpanes.xml"),
+    "external-links",
+  );
+});
+
+/** An OLE object in a slide; `inner` is <p:link/> (linked) or <p:embed/> (embedded). */
+const oleFrame = (id, inner) =>
+  '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="6" name="Object 5"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></p:xfrm>' +
+  `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/presentationml/2006/ole"><p:oleObj name="Worksheet" r:id="${id}" progId="Excel.Sheet.12">${inner}</p:oleObj></a:graphicData></a:graphic></p:graphicFrame>`;
+const oleRels = [{ id: "rId5", type: "oleObject", target: "../embeddings/oleObject1.bin" }];
+/** The deck with an OLE object whose bytes are inside the package. */
+function oleDeck(inner, { shapes } = {}) {
+  const parts = deckParts({ slideRels: oleRels, slideShapes: shapes ?? oleFrame("rId5", inner) });
+  parts["ppt/embeddings/oleObject1.bin"] = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0]);
+  return parts;
+}
+const shapesIn = (root, shapes) => `<p:${root} xmlns:p="${P}" xmlns:a="${A}" xmlns:r="${REL}"><p:cSld><p:spTree>${shapes}</p:spTree></p:cSld></p:${root}>`;
+
+test("a linked OLE object (p:link) in a slide, layout or master is shown as text; an embedded one is not", () => {
+  assert.equal(code(pack(oleDeck("<p:embed/>"))), undefined);
+  assert.equal(code(pack(oleDeck('<p:embed followColorScheme="full"/>'))), undefined);
+  assert.equal(code(pack(oleDeck('<p:link updateAutomatic="1"/>'))), "external-links");
+  for (const [part, root] of [
+    ["ppt/slideLayouts/slideLayout1.xml", "sldLayout"],
+    ["ppt/slideMasters/slideMaster1.xml", "sldMaster"],
+  ]) {
+    const parts = oleDeck("<p:embed/>");
+    parts[part] = shapesIn(root, oleFrame("rId5", "<p:link/>"));
+    assert.equal(code(pack(parts)), "external-links", part);
+  }
+  // Under another prefix, the default namespace, or the fallback of an AlternateContent block.
+  for (const inner of [`<q:link xmlns:q="${P}"/>`, `<link xmlns="${P}"/>`, "<p:link\n/>"]) {
+    assert.equal(code(pack(oleDeck(inner))), "external-links", inner);
+  }
+  const mc = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+  const alternate = `<mc:AlternateContent xmlns:mc="${mc}"><mc:Choice Requires="p14">${oleFrame("rId5", "<p:embed/>")}</mc:Choice><mc:Fallback>${oleFrame("rId5", "<p:link/>")}</mc:Fallback></mc:AlternateContent>`;
+  assert.equal(code(pack(oleDeck(null, { shapes: alternate }))), "external-links");
+});
+
+test("a slide stored under another name, or a notes page, is read for p:link too", () => {
+  // The presentation's relationship, not the folder, says which part is a slide.
+  const parts = oleDeck('<p:link updateAutomatic="1"/>');
+  parts["ppt/content/page1.xml"] = parts["ppt/slides/slide1.xml"];
+  parts["ppt/content/_rels/page1.xml.rels"] = parts["ppt/slides/_rels/slide1.xml.rels"];
+  delete parts["ppt/slides/slide1.xml"];
+  delete parts["ppt/slides/_rels/slide1.xml.rels"];
+  parts["ppt/_rels/presentation.xml.rels"] = relsXml([
+    { id: "rId1", type: "slide", target: "content/page1.xml" },
+    { id: "rId2", type: "slideMaster", target: "slideMasters/slideMaster1.xml" },
+  ]);
+  assert.equal(code(pack(parts)), "external-links");
+  // A notes page with a linked object.
+  const notes = oleDeck("<p:embed/>");
+  notes["ppt/notesSlides/notesSlide1.xml"] = shapesIn("notes", oleFrame("rId5", "<p:link/>"));
+  assert.equal(code(pack(notes)), "external-links");
+});
+
+test("a slide that cannot be read for p:link is not opened: a document type declaration, or too large to check", () => {
+  const dtd = oleDeck("<p:embed/>");
+  dtd["ppt/slides/slide1.xml"] = '<!DOCTYPE p:sld [<!ENTITY e "x">]>' + dtd["ppt/slides/slide1.xml"];
+  assert.equal(code(pack(dtd)), "invalid-package");
+  // The slide's declared size over the limit for one part (32 MiB), in its directory record.
+  const bytes = new Uint8Array(pack(oleDeck("<p:embed/>")));
+  const view = new DataView(bytes.buffer);
+  const name = strToU8("ppt/slides/slide1.xml");
+  for (let i = 0; i + 46 + name.length <= bytes.length; i++) {
+    if (view.getUint32(i, true) === 0x02014b50 && view.getUint16(i + 28, true) === name.length && name.every((b, k) => bytes[i + 46 + k] === b)) {
+      view.setUint32(i + 24, lib.MAX_TOTAL_BYTES + 1, true);
+    }
+  }
+  assert.equal(code(bytes), "invalid-package");
+});
+
+test("a part whose stated size is not its real size is not read (fflate would cut it before a p:link)", () => {
+  const parts = oleDeck('<p:link updateAutomatic="1"/>');
+  const text = parts["ppt/slides/slide1.xml"];
+  const bytes = new Uint8Array(pack(parts));
+  const view = new DataView(bytes.buffer);
+  const name = strToU8("ppt/slides/slide1.xml");
+  for (let i = 0; i + 46 + name.length <= bytes.length; i++) {
+    if (view.getUint32(i, true) === 0x02014b50 && view.getUint16(i + 28, true) === name.length && name.every((b, k) => bytes[i + 46 + k] === b)) {
+      view.setUint32(i + 24, text.indexOf("<p:graphicFrame>"), true);
+    }
+  }
+  assert.equal(code(bytes), "invalid-package");
+  // A stored entry whose two sizes differ: fflate reads the compressed size, others the other.
+  const stored = zipSync({ ...Object.fromEntries(Object.entries(deckParts()).map(([k, v]) => [k, strToU8(v)])) }, { level: 0 });
+  const sv = new DataView(stored.buffer);
+  for (let i = 0; i + 46 <= stored.length; i++) {
+    if (sv.getUint32(i, true) === 0x02014b50) {
+      sv.setUint32(i + 24, sv.getUint32(i + 24, true) + 1, true);
+      break;
+    }
+  }
+  assert.equal(code(stored), "invalid-package");
 });
 
 // ---------------------------------------------------------------------------- read as PowerPoint reads
@@ -351,6 +472,18 @@ test("a deck with only hyperlinks is still exported by PowerPoint", posixOnly, a
   await withEnv({ FAKE_LOG: log, FAKE_SLIDES: "1" }, async () => {
     const a = recorder();
     newCache("ok").open({ key: key("hyperlinks"), ext: "pptx", force: false, read: async () => bytes }, a);
+    assert.equal(await a.ended, "done");
+    assert.equal(a.slides().length, 1);
+  });
+  assert.deepEqual(lines(log), ["spawned"]);
+});
+
+test("a deck with an embedded (not linked) OLE object is still exported by PowerPoint", posixOnly, async () => {
+  const log = path.join(tmpRoot, "embedded.log");
+  const bytes = pack(oleDeck("<p:embed/>"));
+  await withEnv({ FAKE_LOG: log, FAKE_SLIDES: "1" }, async () => {
+    const a = recorder();
+    newCache("ok").open({ key: key("embedded"), ext: "pptx", force: false, read: async () => bytes }, a);
     assert.equal(await a.ended, "done");
     assert.equal(a.slides().length, 1);
   });

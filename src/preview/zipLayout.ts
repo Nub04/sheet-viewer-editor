@@ -21,7 +21,10 @@ import { inflateSync } from "fflate";
  * - the lowest local header offset is 0, and each local header has its signature and the
  *   same name as its directory record;
  * - entry names are ASCII, or UTF-8 marked as UTF-8 in both headers, with no control
- *   characters (a reader written in C may end a name at a NUL byte).
+ *   characters (a reader written in C may end a name at a NUL byte);
+ * - a stored entry's two sizes are equal (fflate reads one, other readers the other).
+ *
+ * entryData then reads an entry only when it holds exactly the size its record declares.
  *
  * Decks that ordinary writers save meet all of these (see test/pptx-zip-layout.test.js).
  */
@@ -183,6 +186,7 @@ export function readZipLayout(bytes: Uint8Array): { entries: ZipEntry[] } | { pr
       return fail("an entry's local header names another file than its directory record");
     }
     if (!/^[\x20-\x7e]*$/.test(name) && !(u16(local + 6) & UTF8_FLAG)) return fail("an entry's local header does not mark its name UTF-8");
+    if (method === 0 && compressedSize !== size) return fail("a stored entry gives two sizes");
     const dataStart = local + 30 + localNameLength + u16(local + 28);
     if (dataStart + compressedSize > directoryOffset) return fail("an entry's data runs into the central directory");
     entries.push({ name, method, compressedSize, size, dataStart });
@@ -194,13 +198,17 @@ export function readZipLayout(bytes: Uint8Array): { entries: ZipEntry[] } | { pr
 }
 
 /**
- * The data of one entry, read as fflate's unzipSync reads it: a stored entry by its compressed
- * size, a deflated one into a buffer of its declared size (cut there, without an error, if it
- * holds more). Throws for any other method. The caller caps `entry.size` first.
+ * The data of one entry. Throws for a method other than stored or deflated, and for a
+ * deflated entry that does not hold exactly the size its record declares: fflate's
+ * unzipSync cuts such an entry at that size without an error, so this check could read
+ * less of a part than PowerPoint does. The caller caps `entry.size` first.
  */
 export function entryData(bytes: Uint8Array, entry: ZipEntry): Uint8Array {
   const data = bytes.subarray(entry.dataStart, entry.dataStart + entry.compressedSize);
   if (entry.method === 0) return data.slice();
-  if (entry.method === 8) return inflateSync(data, { out: new Uint8Array(entry.size) });
-  throw new Error(`unknown compression method ${entry.method}`);
+  if (entry.method !== 8) throw new Error(`unknown compression method ${entry.method}`);
+  // One byte more than declared: a stream that fills it holds more than its record says.
+  const out = inflateSync(data, { out: new Uint8Array(entry.size + 1) });
+  if (out.length !== entry.size) throw new Error("an entry does not hold the size its record declares");
+  return out;
 }
