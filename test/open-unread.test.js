@@ -171,3 +171,39 @@ test("Cancel in the reading notification opens a calm editor that says the read 
   doc.dispose();
   await readsDone();
 });
+
+test("a file that is there but cannot be read opens as an editor that says why, and Read Again reads it", async () => {
+  sp.resetFake();
+  await readsDone();
+  sp.fake.onRead = () => {
+    throw Object.assign(new Error("EACCES: permission denied"), { code: "NoPermissions" });
+  };
+  let s;
+  try {
+    s = await sp.open(fx.buildWorkbook(), "denied.xlsx", { unread: true });
+  } finally {
+    sp.fake.onRead = undefined;
+  }
+  assert.deepEqual(s.doc.unread, { message: `Sheet Editor could not read "${path.basename(s.file)}": EACCES: permission denied`, cancelled: false });
+  await assertUnread(s, /could not read/);
+  await s.send({ type: "readAgain" });
+  for (let t = Date.now(); s.doc.unread && Date.now() - t < 10000; ) await wait(20);
+  assert.equal(s.posts.at(-1).type, "init");
+  s.close();
+  await readsDone();
+});
+
+test("a backup that is not read still fails its open, so VS Code keeps the backup", async () => {
+  sp.resetFake();
+  await readsDone();
+  const file = path.join(sp.tmp, "restored-refused.xlsx");
+  const backup = path.join(sp.tmp, "restored-refused.backup");
+  fs.writeFileSync(file, fx.buildWorkbook());
+  fs.writeFileSync(backup, fx.buildWorkbook());
+  const provider = new (require(path.join(sp.tmp, "provider.js")).SheetEditorProvider)({ extensionUri: sp.Uri.file(path.join(__dirname, "..")) });
+  await withReader('process.send({ limit: "heap" });', () =>
+    assert.rejects(provider.openCustomDocument(sp.Uri.file(file), { backupId: "file://" + backup }), { name: "ReadRefused" }),
+  );
+  assert.ok(fs.existsSync(backup));
+  await readsDone();
+});

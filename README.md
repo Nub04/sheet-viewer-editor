@@ -296,8 +296,11 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
       of cells, bounds them. An 18 MB file of 4,000,000 rows of a short shared
       formula raised the peak by 2,590 MB, kept 1,366 MB and stopped the host
       for 18 seconds. One of 4,500,000 rows was refused at the memory limit.
+      (Since the bound on what the grid is sent, below, this file is refused
+      after it is read.)
     - A file of 243,000,000 characters of long text (27,000 cells of a
       9,006-character formula) raised the peak by 633 MB and kept 241 MB.
+      (This one too is now refused after it is read.)
     - Sheets of 1,000,000 rows of one formula, of 1,000,000 rows of four
       columns and of 880,000 rows of 20 columns of numbers raised the peak by
       865 MB, 1,044 MB and 1,190 MB, and stopped the host for 3.3, 3.4 and 1.4
@@ -320,17 +323,21 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     1,024 MB applies to each read of up to 64 MB of files, not to the whole
     archive, so an archive of any total size extracts in full.
   - A workbook with more than 65,535 sheets is refused.
-  - The grid is sent the whole sheet in one message, which VS Code turns into
+  - The grid is sent the whole file in one message, which VS Code turns into
     one piece of text. That text may take at most 256 MB (counted in
-    characters, before the message is built). A workbook past it is refused
-    with a message, and one that edits make larger says so in place of the
-    grid. Measured on smaller copies and scaled: 1,000,000 rows of four
-    columns come to about 116 MB, 1,000,000 rows of one formula to about
+    characters, before the message is built). A file of any type the sheet
+    editor opens (a CSV too) that is past it is refused with a message, and
+    one that edits make larger says so in place of the grid. Measured on
+    copies of a tenth or a twentieth of the size and scaled: 1,000,000 rows of
+    four columns come to about 116 MB, 1,000,000 rows of one formula to about
     99 MB, and 20,000,000 short cells to about 120 MB. Files whose cells share
-    one long formula come to far more than they hold, and are refused here:
+    one long formula come to far more than they hold. By the same scaling,
+    two of the files measured above come to more and are now refused:
     4,000,000 rows of a 30-character shared formula (about 398 MB) and 27,000
-    cells of a 9,006-character one (about 487 MB). Previews of other files are
-    held to the same bound.
+    cells of a 9,006-character one (about 487 MB). Counting takes about as
+    long as building the text would: by the same scaling, about 0.4 to 0.7
+    seconds for 1,000,000 rows. The previews of other files (archives, Word,
+    PowerPoint) are held to the same bound.
 - **Extract** skips any file that would be written through a symbolic link
   already in the chosen folder, and the message says how many were skipped.
 

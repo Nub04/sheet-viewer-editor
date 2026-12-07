@@ -2,6 +2,8 @@
 // Slides come from the user's installed PowerPoint (exported as PNG). Without it,
 // the webview gets the slide text instead.
 import * as vscode from "vscode";
+import { MAX_POST_CHARS, countText } from "../sheet/limits";
+import { jsonChars } from "../postSize";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -191,7 +193,19 @@ export class PptxPreview {
 
   private post(msg: unknown): void {
     if (this.disposed) return;
-    Promise.resolve(this.panel.webview.postMessage(msg)).catch(() => undefined);
+    // Counted before VS Code turns it into JSON (see MAX_POST_CHARS); one past the bound, or
+    // whose post fails, is replaced by a notice that says so.
+    const notice = (why: string) =>
+      Promise.resolve(this.panel.webview.postMessage({ type: "notice", message: `This part of the deck could not be shown: ${why}.` })).catch(() => undefined);
+    if (jsonChars(msg, MAX_POST_CHARS) > MAX_POST_CHARS) {
+      void notice(`it would take more than ${countText(MAX_POST_CHARS / (1024 * 1024))} MB of text to send to the preview`);
+      return;
+    }
+    try {
+      Promise.resolve(this.panel.webview.postMessage(msg)).catch(() => undefined);
+    } catch (err) {
+      void notice(err instanceof Error ? err.message : String(err));
+    }
   }
 
   /** Post and remember, so a rebuilt webview gets the same messages again. */

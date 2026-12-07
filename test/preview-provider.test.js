@@ -115,6 +115,9 @@ after(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
 
+/** How many posts to the next panels fail. */
+let failPosts = 0;
+
 /** Open `file` in a fake panel; returns the posted messages and a way to send messages. */
 async function openPanel(file) {
   const dir = fs.mkdtempSync(path.join(tmpRoot, "panel-"));
@@ -126,7 +129,15 @@ async function openPanel(file) {
       html: "",
       options: {},
       cspSource: "vscode-resource:",
-      postMessage: async (m) => (posted.push(m), true),
+      // Throws, as VS Code's does for a message it cannot turn into JSON, while `failPosts` is set.
+      postMessage: (m) => {
+        if (failPosts > 0) {
+          failPosts--;
+          throw new RangeError("Invalid string length");
+        }
+        posted.push(m);
+        return Promise.resolve(true);
+      },
       asWebviewUri: (u) => ({ toString: () => `vscode-resource:${u.fsPath}` }),
       onDidReceiveMessage: (fn) => ((onMessage = fn), { dispose() {} }),
     },
@@ -143,6 +154,18 @@ function writeZip(name, files) {
   fs.writeFileSync(file, zipSync(files));
   return file;
 }
+
+test("a post that fails is replaced by the reason, which the preview shows", async () => {
+  const zip = writeZip("fails.zip", { "a.txt": strToU8("hello") });
+  const { posted, send } = await openPanel(zip);
+  failPosts = 1;
+  try {
+    await send({ type: "ready" });
+  } finally {
+    failPosts = 0;
+  }
+  assert.deepEqual(posted, [{ type: "error", message: "This file is too large to show here: Invalid string length." }]);
+});
 
 test("entry replies echo the request number; a missing entry is an entry error, not a panel error", async () => {
   const zip = writeZip("a.zip", { "a.txt": strToU8("hello"), "img/b.png": new Uint8Array([137, 80, 78, 71]) });

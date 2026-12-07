@@ -265,6 +265,29 @@ async function holdReader() {
   };
 }
 
+/**
+ * Another program writes `bytes` to `s.file`, with a change event; resolves once the sheet's
+ * look has read those bytes (so its read is queued, or the look stopped), or after 3 s.
+ */
+async function writeAndRead(s, bytes) {
+  const want = sha1(bytes);
+  let seen = false;
+  const before = fake.onRead;
+  fake.onRead = (read) => {
+    before?.(read);
+    if (sha1(read) === want) seen = true;
+  };
+  try {
+    fs.writeFileSync(s.file, bytes);
+    watcherOf(s.file).change.fire(Uri.file(s.file));
+    for (let t = Date.now(); !seen && Date.now() - t < 3000; ) await wait(5);
+    assert.ok(seen, "the change was read");
+    await wait(50);
+  } finally {
+    fake.onRead = before;
+  }
+}
+
 /** Waits until `n` reads wait behind the running one (or 3 s), then a little longer. */
 async function untilWaiting(n) {
   const { workbook } = require("./helpers/sheet-provider.js");
@@ -361,10 +384,7 @@ async function changesDuringRead(s, versions, between = async () => {}) {
   const release = await holdReader();
   let most = 0;
   for (const bytes of versions) {
-    fs.writeFileSync(s.file, bytes);
-    watcherOf(s.file).change.fire(Uri.file(s.file));
-    await wait(SETTLE + 100);
-    await untilWaiting(1);
+    await writeAndRead(s, bytes);
     most = Math.max(most, workbook.readState().waiting);
   }
   await between();
@@ -476,13 +496,9 @@ test("a program that keeps writing the file: one reload waits for the document, 
   let most = 0;
   // Every 400 ms, past the settle time: each write is a change event of its own.
   for (let i = 1; i <= versions; i++) {
-    fs.writeFileSync(s.file, otherVersion(`v${i}`));
-    watcherOf(s.file).change.fire(Uri.file(s.file));
-    await wait(SETTLE + 100);
+    await writeAndRead(s, otherVersion(`v${i}`));
     most = Math.max(most, workbook.readState().waiting);
   }
-  await untilWaiting(1);
-  most = Math.max(most, workbook.readState().waiting);
   await wait(10);
   gc();
   await wait(10);
@@ -532,6 +548,29 @@ test("a look started by the one-second retry that finds another half-written ver
   reads();
   assert.deepEqual(fake.warnings.map((w) => w.message), [], "a new half-written version gets its own second look");
   assert.equal(s.doc.model.sheets[0].cells[0][0], "done");
+});
+
+test("a file that could not be read once, then could, gets a second try the next time it cannot be read", async () => {
+  resetFake();
+  const s = await open(fx.buildWorkbook(), "locked-twice.xlsx");
+  await s.send({ type: "ready" });
+  await readsDone();
+  // The next read of the file fails, as a locked file's does; the retry a second later reads it.
+  const lockOnce = () => {
+    let left = 1;
+    fake.onRead = () => {
+      if (left-- > 0) throw Object.assign(new Error("locked"), { code: "EBUSY" });
+    };
+  };
+  for (const text of ["first", "second"]) {
+    lockOnce();
+    fs.writeFileSync(s.file, otherVersion(text));
+    watcherOf(s.file).change.fire(Uri.file(s.file));
+    for (let t = Date.now(); s.doc.model.sheets[0].cells[0][0] !== text && fake.warnings.length === 0 && Date.now() - t < 8000; ) await wait(20);
+    assert.deepEqual(fake.warnings.map((w) => w.message), [], `${text}: retried, not reported`);
+    assert.equal(s.doc.model.sheets[0].cells[0][0], text);
+  }
+  fake.onRead = undefined;
 });
 
 test("undo after a reload from another program leaves the new content alone", async () => {

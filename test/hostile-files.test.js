@@ -354,7 +354,8 @@ test("zip: a record that repeats an earlier one (same name, same data) reads as 
   const got = {};
   await a.readMany(listed.filter((e) => !e.dir).map((e) => e.path), (p, d) => (got[p] = d.length));
   assert.deepEqual(got, { "META-INF/MANIFEST.MF": 22, "a/B.class": 3000 });
-  // A workbook (.ods, read through the guard), a Word document, a PowerPoint deck.
+  // A workbook (.ods, read through the guard) and a Word document. The .xlsx package check, PowerPoint,
+  // EPUB and XMind readers are not run here.
   const XLSX = require("xlsx");
   const book = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["a", 1], ["b", 2]]), "S");

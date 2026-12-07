@@ -133,12 +133,14 @@ test("a sheet that grows past the bound by edits says so in the editor area when
   const s = await sp.open(Buffer.from("a,b\n1,2\n"), "grows.csv");
   await s.send({ type: "ready" });
   const { setPostLimit } = require(path.join(sp.tmp, "provider.js"));
+  await s.edit(0, 1, 1, "22");
   try {
     setPostLimit(40);
     await s.send({ type: "ready" });
   } finally {
     setPostLimit();
   }
+  // The edit came from the grid, which has it: only the grid sent again is counted.
   assert.deepEqual(s.posts.map((m) => m.type), ["init", "unshown"]);
   assert.match(s.posts[1].message, /^"(?:[a-z0-9]+-)?grows\.csv" is too large to show here \(its grid would take more than [0-9.]+ MB of text to send to the editor\)\. Undo the last edits to show it again\.$/);
   assert.deepEqual(sp.fake.warnings, []);

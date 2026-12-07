@@ -237,6 +237,8 @@ export class SheetDocument implements vscode.CustomDocument {
   unread: { message: string; cancelled: boolean } | undefined;
   /** True while "Read again" reads the file. */
   readingAgain = false;
+  /** The change stamp at which the model was last found small enough to send to the grid (see checkShowable), so it is not counted again for the same model. */
+  checked: number | undefined;
   /** The reload of this document (see diskChanged): whether it runs, and whether it must look at the disk again. */
   readonly reload: { running: boolean; again: boolean; read?: ReloadRead; failed?: string } = { running: false, again: false };
   /** A version on disk the user declined to save over: later saves of it stop without asking again (auto-save). */
@@ -259,7 +261,13 @@ export class SheetDocument implements vscode.CustomDocument {
     try {
       bytes = await vscode.workspace.fs.readFile(source);
     } catch (err) {
-      if (!backupId) throw err;
+      if (!backupId) {
+        // A file that is there but cannot be read (locked, no permission) says so in the
+        // editor, as one that is refused does; a missing file is VS Code's to report.
+        const code = (err as { code?: string })?.code;
+        if (code === "FileNotFound" || code === "ENOENT") throw err;
+        return SheetDocument.unreadDocument(uri, notRead(uri, err), undefined);
+      }
       bytes = await vscode.workspace.fs.readFile(uri);
       restored = false;
     }
@@ -277,18 +285,17 @@ export class SheetDocument implements vscode.CustomDocument {
       checkShowable(model, uri);
     } catch (err) {
       if (token?.isCancellationRequested || (isCancelled(err) && !(err instanceof CancelledInNotification))) throw new vscode.CancellationError();
+      // A backup that is not read fails the open, as before: VS Code then keeps the backup,
+      // where an editor of nothing that is closed or saved could let it go.
+      if (restored) throw err;
       model = undefined;
       unread = notRead(uri, err);
     } finally {
       cancelled?.dispose();
     }
-    if (!model || unread) {
-      const doc = new SheetDocument(uri, { fileType: workbook().fileTypeOf(uri.path), sheets: [{ name: "", cells: [[""]], editable: false }] });
-      doc.unread = unread;
-      doc.diskHash = hashOf(bytes);
-      return doc;
-    }
+    if (!model || unread) return SheetDocument.unreadDocument(uri, unread!, hashOf(bytes));
     const doc = new SheetDocument(uri, model);
+    doc.checked = doc.changes;
     if (restored) {
       doc.savedEditId = -1;
       // The version on disk the backup was based on, so a change made while VS Code was closed
@@ -305,6 +312,14 @@ export class SheetDocument implements vscode.CustomDocument {
     } else {
       doc.diskHash = hashOf(bytes);
     }
+    return doc;
+  }
+
+  /** A document for a file that was not read (see unread): no cells, and the reason. */
+  private static unreadDocument(uri: vscode.Uri, unread: NonNullable<SheetDocument["unread"]>, diskHash: string | undefined): SheetDocument {
+    const doc = new SheetDocument(uri, { fileType: workbook().fileTypeOf(uri.path), sheets: [{ name: "", cells: [[""]], editable: false }] });
+    doc.unread = unread;
+    doc.diskHash = diskHash;
     return doc;
   }
 
@@ -351,6 +366,7 @@ export class SheetDocument implements vscode.CustomDocument {
     this.diskHash = hash;
     this.keptHash = undefined;
     this.savedEditId = now;
+    this.checked = this.changes;
     this._onModelChanged.fire(undefined);
     return true;
   }
@@ -665,7 +681,12 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         return;
       }
       const msg = gridMessage(doc.model, doc.uri);
-      if (!tooLarge(msg)) post(msg);
+      // Counted once for each state of the model: the open and each reload counted it already.
+      const at = doc.changeStamp();
+      if (doc.checked === at || !tooLarge(msg)) {
+        doc.checked = at;
+        post(msg);
+      }
     };
 
     const modelSub = doc.onModelChanged((diff) => {
@@ -925,6 +946,8 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       if (!reload.again) this.unreadable(doc, panel, name, "");
       return;
     }
+    // Readable again: a later failure to read it gets its own second try.
+    if (reload.failed === "") reload.failed = undefined;
     // A newer change came while the file was read: look again rather than read what may be older.
     if (reload.again) return;
     const hash = hashOf(bytes);
@@ -943,6 +966,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       // because an edit came, the user is asked against what is on disk, not what was read.
       // When the sheet saved meanwhile, the look finds its own save and stops.
       const loaded = await doc.loadFromDisk(bytes, at, false, read);
+      reload.failed = undefined;
       reload.again = true;
       if (loaded) vscode.window.setStatusBarMessage(`Reloaded "${name}": it changed on disk.`, 4000);
     } catch (err) {
