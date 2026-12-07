@@ -956,8 +956,16 @@ function takenFields(sent: Model, bad: (why: string) => never): Model {
     ) {
       bad("its package layout is not one");
     }
-    model.xlsx = { fileType: x.fileType, bytes: new Uint8Array(0), sheetNames: x.sheetNames, sheetParts: x.sheetParts, workbookPart: x.workbookPart, snapshot: [], formulas: x.formulas };
-    if (x.layoutError !== undefined) model.xlsx.layoutError = x.layoutError;
+    model.xlsx = {
+      fileType: x.fileType,
+      bytes: new Uint8Array(0),
+      sheetNames: x.sheetNames,
+      sheetParts: x.sheetParts,
+      workbookPart: x.workbookPart,
+      layoutError: x.layoutError,
+      snapshot: [],
+      formulas: x.formulas,
+    };
   }
   return model;
 }

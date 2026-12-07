@@ -212,10 +212,10 @@ test("2b: a zip with data in front of it (a self-extractor, a script stub) still
 
 /**
  * A zip of one deflated entry, `raw` bytes of zeros, listed `records` times in its directory
- * under names f0, f1, ... that all point at that one entry's data. The file is a few hundred
+ * under names f0, f1, ... (or `nameOf(i)`) that all point at that one entry's data. The file is a few hundred
  * KB at most; fflate would unpack the entry once for each record.
  */
-function sharedEntryZip(raw, records) {
+function sharedEntryZip(raw, records, nameOf = (i) => `f${i}`) {
   const zlib = require("zlib");
   const data = zlib.deflateRawSync(Buffer.alloc(raw), { level: 9 });
   const crc = zlib.crc32(Buffer.alloc(raw));
@@ -230,7 +230,7 @@ function sharedEntryZip(raw, records) {
   local.writeUInt16LE(name.length, 26);
   const dir = [];
   for (let i = 0; i < records; i++) {
-    const n = Buffer.from(`f${i}`);
+    const n = Buffer.from(nameOf(i));
     const r = Buffer.alloc(46);
     r.writeUInt32LE(0x02014b50, 0);
     r.writeUInt16LE(20, 4);
@@ -308,16 +308,81 @@ function oneEntryZip(name, data, raw) {
 
 const GUARD = `const guard = loadTs("src/zipGuard.ts");`;
 
-test("zip: eight directory records that point at one 32 MB entry are refused before it is unpacked even once", () => {
-  const bomb = sharedEntryZip(32 * 1024 * 1024, 8);
+/**
+ * `zip` (with a 32-bit end record) with the central directory record of `name` listed once more
+ * at the end of the directory, as some JAR and installer tools write: two records, one name, one data.
+ */
+function duplicateRecord(zip, name) {
+  const b = Buffer.from(zip);
+  const e = b.length - 22;
+  assert.equal(b.readUInt32LE(e), 0x06054b50);
+  const count = b.readUInt16LE(e + 10);
+  const size = b.readUInt32LE(e + 12);
+  const offset = b.readUInt32LE(e + 16);
+  let copy;
+  for (let at = offset, i = 0; i < count; i++) {
+    const len = 46 + b.readUInt16LE(at + 28) + b.readUInt16LE(at + 30) + b.readUInt16LE(at + 32);
+    if (b.toString("utf8", at + 46, at + 46 + b.readUInt16LE(at + 28)) === name) copy = b.subarray(at, at + len);
+    at += len;
+  }
+  assert.ok(copy, `${name} is in the zip`);
+  const end = Buffer.from(b.subarray(e));
+  end.writeUInt16LE(count + 1, 8);
+  end.writeUInt16LE(count + 1, 10);
+  end.writeUInt32LE(size + copy.length, 12);
+  return new Uint8Array(Buffer.concat([b.subarray(0, offset + size), copy, end]));
+}
+
+const digest = (files) => Object.fromEntries(Object.entries(files).map(([n, d]) => [n, require("crypto").createHash("sha1").update(d).digest("hex")]));
+
+test("zip: a record that repeats an earlier one (same name, same data) reads as plain fflate reads it, in each kind of caller", async () => {
+  // The guard itself, on stored and deflated entries.
+  for (const level of [0, 6]) {
+    const zip = zipSync({ "META-INF/MANIFEST.MF": strToU8("Manifest-Version: 1.0\n"), "a/B.class": new Uint8Array(3000).fill(7), "c.txt": strToU8("c") }, { level });
+    const dup = duplicateRecord(duplicateRecord(zip, "a/B.class"), "META-INF/MANIFEST.MF");
+    assert.deepEqual(digest(guard.unzipSync(dup)), digest(unzipSync(dup)), `level ${level}`);
+    const seen = [];
+    guard.unzipSync(dup, { filter: (f) => (seen.push(f.name), false) });
+    assert.equal(seen.length, 5, "the filter still sees every record");
+  }
+  // The archive preview (a .jar): list, one entry, and Extract's reads.
+  const jar = duplicateRecord(zipSync({ "META-INF/MANIFEST.MF": strToU8("Manifest-Version: 1.0\n"), "a/B.class": new Uint8Array(3000).fill(7) }), "a/B.class");
+  const a = await archive.openArchive("jar", undefined, async () => jar);
+  const listed = await a.list();
+  assert.ok(listed.some((e) => e.path === "a/B.class"));
+  assert.equal((await a.read("a/B.class")).length, 3000);
+  const got = {};
+  await a.readMany(listed.filter((e) => !e.dir).map((e) => e.path), (p, d) => (got[p] = d.length));
+  assert.deepEqual(got, { "META-INF/MANIFEST.MF": 22, "a/B.class": 3000 });
+  // A workbook (.ods, read through the guard), a Word document, a PowerPoint deck.
+  const XLSX = require("xlsx");
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["a", 1], ["b", 2]]), "S");
+  const ods = new Uint8Array(XLSX.write(book, { type: "array", bookType: "ods" }));
+  const odsDup = duplicateRecord(ods, "content.xml");
+  assert.deepEqual(readModel(odsDup, "ods").sheets.map((s) => s.cells), readModel(ods, "ods").sheets.map((s) => s.cells));
+  assert.deepEqual(readModel(odsDup, "ods").sheets[0].cells[1], ["b", "2"]);
+  const docx = require("./docx-fixtures.js").buildDocx(require("./docx-fixtures.js").para(require("./docx-fixtures.js").run("Hello")));
+  assert.deepEqual(await edit.listDocument(duplicateRecord(docx, "word/document.xml")), await edit.listDocument(docx));
+});
+
+test("zip: eight records of one name that point at one 16 MB entry unpack it once", () => {
+  const raw = 16 * 1024 * 1024;
+  const bomb = sharedEntryZip(raw, 8, () => "f0");
   assert.ok(bomb.length < 64 * 1024, `${bomb.length} bytes`);
-  const run = inFreshProcess(bomb, GUARD, "const files = guard.unzipSync(bytes); return Object.keys(files).length;");
-  assert.ok(run.grewMb < 48, `the process's peak rose by ${Math.round(run.grewMb)} MB (${run.how}); ${JSON.stringify(run.result ?? run.error)}`);
-  assert.equal(run.error, "This file is damaged: two of its zip entries share their data.");
-  // Listing it unpacks nothing, so it lists as before.
-  const seen = [];
-  guard.unzipSync(bomb, { filter: (f) => (seen.push(f.name), false) });
-  assert.equal(seen.length, 8);
+  const run = inFreshProcess(bomb, GUARD, "const files = guard.unzipSync(bytes); return Object.keys(files).map((n) => [n, files[n].length]);");
+  assert.deepEqual(run.result, [["f0", raw]], JSON.stringify(run.error));
+  // Once: 16 MB and the work around it. Unpacked for each record it rose by about 128 MB.
+  assert.ok(run.grewMb < 48, `the process's peak rose by ${Math.round(run.grewMb)} MB (${run.how})`);
+});
+
+test("zip: eight names that share one entry's data are each unpacked and counted, so the call's total budget bounds them", () => {
+  const raw = 1024 * 1024;
+  const shared = sharedEntryZip(raw, 8);
+  const budget = { entryBytes: 2 * raw, totalBytes: 4 * raw };
+  assert.throws(() => guard.unzipSync(shared, undefined, budget), { name: "ZipSizeError", message: "This file cannot be read here: its parts unpack to more than 4 MB together." });
+  // Within the budget they unpack as fflate unpacks them.
+  assert.deepEqual(digest(guard.unzipSync(shared, undefined, { entryBytes: 2 * raw, totalBytes: 8 * raw })), digest(unzipSync(shared)));
 });
 
 test("zip: an entry that unpacks to more than 512 MB is refused before room is made for it", async () => {
@@ -339,6 +404,9 @@ test("zip: a call's budget bounds each entry and all it unpacks together, by the
   assert.throws(() => guard.unzipSync(declaring(zip, "b", 600 * 1024 * 1024)), { message: /one of its parts unpacks to more than 512 MB/ });
   assert.equal(guard.unzipSync(declaring(zip, "b", 600 * 1024 * 1024), { filter: (f) => f.name === "a" }).a.length, 600);
   assert.deepEqual(guard.ZIP_BUDGET, { entryBytes: 512 * 1024 * 1024, totalBytes: 1024 * 1024 * 1024 });
+  // The default budget's messages give their MB as the other limits do.
+  const big = declaring(declaring(declaring(zip, "a", 500 * 1024 * 1024), "b", 500 * 1024 * 1024), "c", 500 * 1024 * 1024);
+  assert.throws(() => guard.unzipSync(big), { message: "This file cannot be read here: its parts unpack to more than 1,024 MB together." });
 });
 
 // ---------------------------------------------------------------------------

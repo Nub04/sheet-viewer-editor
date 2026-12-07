@@ -11,6 +11,7 @@
 //
 // No Node.js imports: the EPUB and XMind webviews use this file too.
 import { unzipSync as fflateUnzipSync, UnzipOptions, Unzipped } from "fflate";
+import { countText } from "./sheet/limits";
 
 /** The fixed part of a central directory record; its name, extra field and comment come after. */
 const CD_RECORD_BYTES = 46;
@@ -207,6 +208,9 @@ const MB = 1024 * 1024;
  */
 export const ZIP_BUDGET: ZipBudget = { entryBytes: 512 * MB, totalBytes: 1024 * MB };
 
+/** "1,024": `bytes` in MB as the messages show it (a budget that is not whole MB, as in tests, to three places). */
+const mbText = (bytes: number): string => (Number.isInteger(bytes / MB) ? countText(bytes / MB) : String(Math.round((bytes / MB) * 1000) / 1000));
+
 export class ZipSizeError extends Error {
   constructor(message: string) {
     super(message);
@@ -214,44 +218,21 @@ export class ZipSizeError extends Error {
   }
 }
 
-export class ZipOverlapError extends Error {
-  constructor() {
-    super("This file is damaged: two of its zip entries share their data.");
-    this.name = "ZipOverlapError";
-  }
-}
-
 /**
- * For each entry of `entries`, whether its data overlaps the data of an entry that starts
- * before it (or at the same place, listed earlier). Of entries whose data overlap, only the
- * first by its start is not marked, so any two that overlap include one that is.
- */
-function overlapping(entries: readonly ZipDirectoryEntry[]): boolean[] {
-  const marked = new Array<boolean>(entries.length).fill(false);
-  const order = entries.map((_, i) => i).filter((i) => entries[i].compressedSize > 0);
-  order.sort((a, b) => entries[a].dataStart - entries[b].dataStart || a - b);
-  let end = -1;
-  for (const i of order) {
-    const e = entries[i];
-    if (e.dataStart < end) marked[i] = true;
-    end = Math.max(end, e.dataStart + e.compressedSize);
-  }
-  return marked;
-}
-
-/**
- * fflate's unzipSync, after checkZipDirectory, within `budget`. Every entry it would unpack
- * (each one `opts.filter` takes) is counted at the size fflate makes for it, duplicates
- * included, and the call throws ZipSizeError before it unpacks an entry past either limit. It
- * throws ZipOverlapError before it unpacks an entry whose data overlaps another's: no zip
- * writer shares data between entries, and a directory of many records that point at one large
- * entry would unpack it once for each (the count check above does not see it, as the records
- * are there). Entries it skips are not counted or checked, so listing a zip is as before.
+ * fflate's unzipSync, after checkZipDirectory, within `budget`. A record that repeats one
+ * already taken (the same name, data start, method and sizes: some JAR and installer tools list
+ * an entry twice) is skipped: fflate would unpack the same bytes again under the same name, so
+ * the result is the same without it. Every other entry it would unpack (each one `opts.filter`
+ * takes) is counted at the size fflate makes for it, and the call throws ZipSizeError before it
+ * unpacks an entry past either limit. So records of other names that point at one large entry's
+ * data are each counted, and the total bounds them. Entries the filter skips are not counted,
+ * so listing a zip is as before.
  */
 export function unzipSync(bytes: Uint8Array, opts?: UnzipOptions, budget: ZipBudget = ZIP_BUDGET): Unzipped {
   checkZipDirectory(bytes);
   const wanted = opts?.filter;
-  let marked: boolean[] | undefined;
+  let entries: ZipDirectoryEntry[] | undefined;
+  const taken = new Set<string>();
   let index = 0;
   let total = 0;
   return fflateUnzipSync(bytes, {
@@ -259,17 +240,20 @@ export function unzipSync(bytes: Uint8Array, opts?: UnzipOptions, budget: ZipBud
     filter: (file) => {
       const i = index++;
       if (wanted && !wanted(file)) return false;
+      // Read once, and only when an entry is unpacked.
+      entries ??= zipDirectory(bytes);
+      const e = entries[i];
+      const key = JSON.stringify([file.name, e.dataStart, e.compression, e.compressedSize, e.originalSize]);
+      if (taken.has(key)) return false;
+      taken.add(key);
       const size = file.compression === 0 ? file.size : file.originalSize;
       if (size > budget.entryBytes) {
-        throw new ZipSizeError(`This file cannot be read here: one of its parts unpacks to more than ${budget.entryBytes / MB} MB.`);
+        throw new ZipSizeError(`This file cannot be read here: one of its parts unpacks to more than ${mbText(budget.entryBytes)} MB.`);
       }
       total += size;
       if (total > budget.totalBytes) {
-        throw new ZipSizeError(`This file cannot be read here: its parts unpack to more than ${budget.totalBytes / MB} MB together.`);
+        throw new ZipSizeError(`This file cannot be read here: its parts unpack to more than ${mbText(budget.totalBytes)} MB together.`);
       }
-      // Read once, and only when an entry is unpacked.
-      marked ??= overlapping(zipDirectory(bytes));
-      if (marked[i]) throw new ZipOverlapError();
       return true;
     },
   });
