@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'build/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One group per branch, named with the repository the branch is in: a newer push cancels
+# the run it replaces, and a pull request from a branch of this repository shares the group
+# of the branch's push, so the two do not both run. A pull request from a fork has a group
+# named with the fork, so a branch there named like one here cannot cancel a run here. A tag
+# has a group of its own, and its runs are never cancelled.
+concurrency:
+  group: ci-${{ startsWith(github.ref, 'refs/tags/') && github.ref || format('{0}:{1}', github.event.pull_request.head.repo.full_name || github.repository, github.head_ref || github.ref_name) }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, windows-11-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      # Check out the sources with the line endings they were committed with,
+      # on Windows too.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - run: npm ci
+      # On Windows npm runs the scripts under cmd.exe, which looks in the current folder
+      # first and counts .JS as a program: a bare "esbuild" there can start esbuild.js
+      # with Windows Script Host instead of the esbuild package. The build and test
+      # scripts run "node esbuild.js".
+      - run: npm run build
+      - run: npm test
+
+  package:
+    name: Package
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - run: npm ci
+      # vsce runs the production build (vscode:prepublish) before packaging. The bundles hold
+      # the dependencies; .vscodeignore leaves node_modules out.
+      - run: npx --no-install vsce package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sheet-viewer-editor-vsix
+          path: '*.vsix'
+          if-no-files-found: error
+          retention-days: 14
