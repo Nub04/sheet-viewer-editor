@@ -393,16 +393,49 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
       process.platform === "win32" || process.platform === "darwin" || /^\/mnt\/[a-z]\//i.test(dest.path);
     const plan = planExtract(all, paths, foldsCase);
     const { unsafe, duplicates } = plan;
-    let jobs = plan.jobs.map((job) => ({ entry: job.entry, target: vscode.Uri.joinPath(dest, ...job.segments) }));
-
+    // A folder or file below the destination that is already a symbolic link would take the
+    // write somewhere else (a link to another folder, say), so entries through one are skipped.
+    // Each folder is looked at once; nothing below a folder that does not exist yet can be a link.
+    const folders = new Map<string, "link" | "missing" | "folder">();
+    const throughLink = async (segments: string[]): Promise<boolean> => {
+      for (let i = 1; i < segments.length; i++) {
+        const key = segments.slice(0, i).join("/");
+        let kind = folders.get(key);
+        if (kind === undefined) {
+          try {
+            const st = await vscode.workspace.fs.stat(vscode.Uri.joinPath(dest, ...segments.slice(0, i)));
+            kind = st.type & vscode.FileType.SymbolicLink ? "link" : "folder";
+          } catch {
+            kind = "missing";
+          }
+          folders.set(key, kind);
+        }
+        if (kind === "link") return true;
+        if (kind === "missing") return false;
+      }
+      return false;
+    };
+    let linked = 0;
+    let jobs: { entry: (typeof plan.jobs)[number]["entry"]; target: vscode.Uri }[] = [];
     const exists = new Set<(typeof jobs)[number]>();
-    for (const job of jobs) {
+    for (const { entry, segments } of plan.jobs) {
+      if (await throughLink(segments)) {
+        linked++;
+        continue;
+      }
+      const job = { entry, target: vscode.Uri.joinPath(dest, ...segments) };
       try {
-        await vscode.workspace.fs.stat(job.target);
+        const st = await vscode.workspace.fs.stat(job.target);
+        // A file that is a link, even to nothing, would have its target written.
+        if (st.type & vscode.FileType.SymbolicLink) {
+          linked++;
+          continue;
+        }
         exists.add(job);
       } catch {
         /* does not exist */
       }
+      jobs.push(job);
     }
     const existing = exists.size;
     let overwrite = true;
@@ -439,6 +472,9 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
       : "";
     if (duplicates) {
       skipped += ` Skipped ${duplicates} entr${duplicates === 1 ? "y" : "ies"} whose name matched another one's on this file system.`;
+    }
+    if (linked) {
+      skipped += ` Skipped ${linked} entr${linked === 1 ? "y" : "ies"} that would have been written through a symbolic link.`;
     }
     if (failed) {
       skipped += ` ${failed} file${failed === 1 ? "" : "s"} could not be written (first error: ${firstError}).`;

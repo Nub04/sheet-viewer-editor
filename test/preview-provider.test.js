@@ -38,15 +38,33 @@ class Uri {
 
 const notices = [];
 let pickedFolder;
+/** The answer the next modal warning gets (undefined closes it). */
+let warningAnswer;
+const FileType = { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 };
 const vscodeStub = {
   Uri,
+  FileType,
   RelativePattern: class {},
   ProgressLocation: { Notification: 15 },
   workspace: {
     fs: {
+      // As VS Code's: a link is followed for File or Directory and also carries SymbolicLink;
+      // a link to nothing is SymbolicLink alone; a missing path throws.
       stat: async (u) => {
-        const st = fs.statSync(u.fsPath);
-        return { mtime: st.mtimeMs, size: st.size, type: 1 };
+        const own = fs.lstatSync(u.fsPath);
+        let st = own;
+        let type = FileType.Unknown;
+        if (own.isSymbolicLink()) {
+          type = FileType.SymbolicLink;
+          try {
+            st = fs.statSync(u.fsPath);
+          } catch {
+            st = undefined;
+          }
+        }
+        if (st?.isFile()) type |= FileType.File;
+        else if (st?.isDirectory()) type |= FileType.Directory;
+        return { mtime: (st ?? own).mtimeMs, size: (st ?? own).size, type };
       },
       readFile: async (u) => new Uint8Array(fs.readFileSync(u.fsPath)),
       writeFile: async (u, data) => {
@@ -60,7 +78,10 @@ const vscodeStub = {
   window: {
     showErrorMessage: async (m) => void notices.push(["error", m]),
     showInformationMessage: async (m) => void notices.push(["info", m]),
-    showWarningMessage: async (m) => void notices.push(["warning", m]),
+    showWarningMessage: async (m, ...rest) => {
+      notices.push(["warning", m]);
+      return typeof rest[0] === "object" && rest[0]?.modal ? warningAnswer : undefined;
+    },
     showOpenDialog: async () => [pickedFolder],
     withProgress: async (_opts, task) => task({ report: () => {} }, { isCancellationRequested: false }),
   },
@@ -164,6 +185,42 @@ test("Extract of a folder selection writes the selected files", async () => {
   assert.equal(fs.readFileSync(path.join(dir, "out", "folder", "b.txt"), "utf8"), "B");
   assert.equal(fs.existsSync(path.join(dir, "out", "other.txt")), false);
   assert.deepEqual(notices, [["info", "Extracted 2 files."]]);
+});
+
+const posixOnly = process.platform === "win32" ? { skip: "symbolic links need extra rights on Windows" } : {};
+
+test("Extract skips entries that would be written through a symbolic link already in the folder, and says how many", posixOnly, async () => {
+  const zip = writeZip("links.zip", {
+    "docs/authorized_keys": strToU8("key"),
+    "docs/sub/x.txt": strToU8("x"),
+    "linked.txt": strToU8("new"),
+    "gone/x.txt": strToU8("g"),
+    "plain/ok.txt": strToU8("ok"),
+  });
+  const { send, dir } = await openPanel(zip);
+  const out = path.join(dir, "out");
+  const elsewhere = path.join(dir, "elsewhere");
+  fs.mkdirSync(out);
+  fs.mkdirSync(elsewhere);
+  fs.writeFileSync(path.join(elsewhere, "target.txt"), "keep");
+  // A link to a folder outside, a link to a file outside, and a link to nothing.
+  fs.symlinkSync(elsewhere, path.join(out, "docs"));
+  fs.symlinkSync(path.join(elsewhere, "target.txt"), path.join(out, "linked.txt"));
+  fs.symlinkSync(path.join(dir, "nowhere"), path.join(out, "gone"));
+  pickedFolder = Uri.file(out);
+  notices.length = 0;
+  warningAnswer = "Overwrite";
+  try {
+    await send({ type: "ready" });
+    await send({ type: "extract" });
+  } finally {
+    warningAnswer = undefined;
+  }
+  assert.deepEqual(fs.readdirSync(elsewhere), ["target.txt"], "nothing was written into the linked folder");
+  assert.equal(fs.readFileSync(path.join(elsewhere, "target.txt"), "utf8"), "keep", "the linked file is unchanged");
+  assert.equal(fs.existsSync(path.join(dir, "nowhere")), false);
+  assert.equal(fs.readFileSync(path.join(out, "plain", "ok.txt"), "utf8"), "ok");
+  assert.deepEqual(notices, [["info", "Extracted 1 file. Skipped 4 entries that would have been written through a symbolic link."]]);
 });
 
 test("the HEIC page fetches libheif.wasm itself: CSP allows it, and loads no longer carry it", async () => {
