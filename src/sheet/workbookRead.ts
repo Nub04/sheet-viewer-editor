@@ -198,7 +198,7 @@ function read(bytes: Uint8Array, fileType: LibraryFileType): Model {
   if (sheets.length === 0) sheets.push({ name: "Sheet1", cells: [[""]], editable: true });
   const model: Model = { fileType, sheets };
   if (date1904) model.date1904 = true;
-  const names = definedNames(wb);
+  const names = definedNames(wb, sheets.length);
   if (names.length > 0) model.names = names;
   if (lineBreaks?.unreadable) model.lineBreaksLost = true;
   if (fileType === "xlsx" || fileType === "xlsm") {
@@ -226,12 +226,16 @@ function eachGridCell(
 }
 
 /** The defined names of a workbook, without Excel's hidden filter ranges. */
-function definedNames(wb: XLSX.WorkBook): DefinedName[] {
+function definedNames(wb: XLSX.WorkBook, sheetCount: number): DefinedName[] {
   const out: DefinedName[] = [];
   for (const n of wb.Workbook?.Names ?? []) {
     if (!n || typeof n.Name !== "string" || typeof n.Ref !== "string" || n.Name.startsWith("_xlnm._FilterDatabase")) continue;
     const name: DefinedName = { Name: n.Name, Ref: n.Ref };
-    if (typeof n.Sheet === "number") name.Sheet = n.Sheet;
+    // A sheet index the workbook does not have (a damaged file) is dropped: the host refuses one.
+    if (typeof n.Sheet === "number") {
+      if (!(Number.isInteger(n.Sheet) && n.Sheet >= 0 && n.Sheet < sheetCount)) continue;
+      name.Sheet = n.Sheet;
+    }
     if (typeof n.Comment === "string") name.Comment = n.Comment;
     out.push(name);
   }
@@ -267,7 +271,8 @@ function openedPackage(
     sheetNames: layout?.sheetNames ?? sheets.map((s) => s.name),
     sheetParts: layout?.sheetParts ?? [],
     workbookPart: layout?.workbookPart ?? "",
-    layoutError,
+    // Cut, as the host takes at most MAX_PART_NAME characters of it.
+    layoutError: layoutError?.slice(0, 1000),
     // Built where the model is kept: the extension host builds it as the model arrives (see
     // receivedModel), so the reader neither builds nor sends it.
     snapshot: [],

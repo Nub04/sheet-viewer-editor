@@ -845,6 +845,9 @@ export function sentModel(model: Model, maxChars = Infinity): SentModel | undefi
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
 
+/** The longest part name, sheet name or layout message the host takes from the reader. */
+const MAX_PART_NAME = 4096;
+
 /**
  * Throws unless `sent` has the form sentModel gives, with every length and index in range: at
  * most MAX_WORKBOOK_CELLS cells in all the grids, formula caches and formula texts at cells of
@@ -883,6 +886,12 @@ function checkSent(sent: SentModel): void {
     const fc = (sheet as Sheet).fc;
     if (fc !== undefined && !isObject(fc)) bad("a formula cache is not one");
     const kept = (sheet as Sheet).kept;
+    // Every kept cell inside the grid as opened: a position is row * width + col.
+    const inGrid = (at: ArrayLike<number>) => {
+      const end = cells.length * (kept?.width ?? 0);
+      for (let i = 0; i < at.length; i++) if (!(Number.isInteger(at[i]) && at[i] >= 0 && at[i] < end)) return false;
+      return true;
+    };
     if (kept !== undefined) {
       const typed = (a: unknown) => ArrayBuffer.isView(a) && !(a instanceof DataView);
       const texts = (a: unknown) => Array.isArray(a) && a.every((t) => typeof t === "string");
@@ -901,7 +910,8 @@ function checkSent(sent: SentModel): void {
         kept.format.length !== kept.valueAt.length ||
         kept.formulaFormat.length !== kept.formulaAt.length ||
         kept.format.some((i) => i >= kept.formats.length) ||
-        kept.formulaFormat.some((i) => i >= kept.formats.length)
+        kept.formulaFormat.some((i) => i >= kept.formats.length) ||
+        ![kept.textAt, kept.valueAt, kept.formulaAt].every(inGrid)
       ) {
         bad("its kept cells do not match");
       }
@@ -938,21 +948,29 @@ function takenFields(sent: Model, bad: (why: string) => never): Model {
       isObject(n) &&
       typeof n.Name === "string" &&
       typeof n.Ref === "string" &&
-      (n.Sheet === undefined || Number.isInteger(n.Sheet)) &&
+      // A name local to a sheet names one the workbook has (the reader drops any other).
+      (n.Sheet === undefined || (Number.isInteger(n.Sheet) && (n.Sheet as number) >= 0 && (n.Sheet as number) < sent.sheets.length)) &&
       (n.Comment === undefined || typeof n.Comment === "string");
     if (!Array.isArray(sent.names) || !sent.names.every(named)) bad("its defined names are not names");
     model.names = sent.names.map(({ Name, Ref, Sheet, Comment }) => ({ Name, Ref, ...(Sheet !== undefined && { Sheet }), ...(Comment !== undefined && { Comment }) }));
   }
   const x = sent.xlsx;
   if (x !== undefined) {
-    const texts = (a: unknown) => Array.isArray(a) && a.every((t) => typeof t === "string");
+    // Part names of the package, which a save reads (see patchPackage): one that is not there
+    // throws XlsxPatchError, and the save rebuilds the workbook from its cells instead. Here
+    // only their form: texts of a part name's length, and one part for each sheet name, or
+    // none when the layout could not be read.
+    const partName = (p: unknown) => typeof p === "string" && p.length <= MAX_PART_NAME;
+    const texts = (a: unknown) => Array.isArray(a) && a.every((t) => typeof t === "string" && t.length <= MAX_PART_NAME);
     if (
       (x.fileType !== "xlsx" && x.fileType !== "xlsm") ||
       !texts(x.sheetNames) ||
+      x.sheetNames.length > MAX_WORKBOOK_SHEETS ||
       !Array.isArray(x.sheetParts) ||
-      !x.sheetParts.every((p) => p === null || typeof p === "string") ||
-      typeof x.workbookPart !== "string" ||
-      (x.layoutError !== undefined && typeof x.layoutError !== "string")
+      (x.sheetParts.length !== 0 && x.sheetParts.length !== x.sheetNames.length) ||
+      !x.sheetParts.every((p) => p === null || partName(p)) ||
+      !partName(x.workbookPart) ||
+      (x.layoutError !== undefined && (typeof x.layoutError !== "string" || x.layoutError.length > MAX_PART_NAME))
     ) {
       bad("its package layout is not one");
     }

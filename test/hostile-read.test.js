@@ -513,7 +513,7 @@ test("a workbook of more than 65,535 sheets is refused with a plain message, not
   });
 });
 
-test("every list in the reader's answer counts against the answer's size, named or not, and fields the reader never sends are dropped", () => {
+test("every list in the reader's answer counts against the answer's size, named or not, and fields the reader never sends refuse it", () => {
   const { serialize } = require("v8");
   const sparse = (fill) => {
     const a = [];
@@ -548,26 +548,30 @@ test("every list in the reader's answer counts against the answer's size, named 
     if (!UNREADABLE.test(error?.message ?? "") || ms >= 1000) wrong.push(`${what} (${reply.length} bytes): ${error ? error.message : "taken"} after ${ms} ms`);
   }
   assert.deepEqual(wrong, []);
-  // Fields the reader never sends are not taken; those it sends are.
+  // Fields the reader never sends refuse the answer (fix round 2, B1: the reader sends one
+  // known shape); those it sends are taken.
   const model = {
     fileType: "xls",
-    sheets: [sheet({ moves: [{ kind: "row", at: 0, count: 1 }], shifts: 1, note: "n", other: [1] })],
+    sheets: [sheet()],
     names: [{ Name: "n", Ref: "S!A1", Sheet: 0 }],
     date1904: true,
     lineBreaksLost: true,
-    keptLost: true,
-    convertedFrom: "csv",
-    runnable: ["A1"],
-    other: [1],
   };
   const answer = wb.readerAnswer({ reply: serialize({ model, strings: [] }) }, 256);
   const back = wb.receivedModel(answer.sent, new Uint8Array(4));
   assert.deepEqual(Object.keys(back).sort(), ["date1904", "fileType", "lineBreaksLost", "names", "sheets"]);
   assert.deepEqual(Object.keys(back.sheets[0]).sort(), ["cells", "editable", "fc", "name"]);
   assert.deepEqual(back.names, [{ Name: "n", Ref: "S!A1", Sheet: 0 }]);
-  // A defined name that is not one is refused.
-  const odd = wb.readerAnswer({ reply: serialize({ model: { ...model, names: [{ Name: 1, Ref: "S!A1" }] }, strings: [] }) }, 256);
-  assert.throws(() => wb.receivedModel(odd.sent, new Uint8Array(4)), { message: UNREADABLE });
+  for (const odd of [
+    { ...model, keptLost: true },
+    { ...model, convertedFrom: "csv" },
+    { ...model, runnable: ["A1"] },
+    { ...model, sheets: [sheet({ moves: [{ kind: "row", at: 0, count: 1 }], shifts: 1 })] },
+    { ...model, sheets: [sheet({ note: "n" })] },
+    { ...model, names: [{ Name: 1, Ref: "S!A1" }] },
+  ]) {
+    assert.match(wb.readerAnswer({ reply: serialize({ model: odd, strings: [] }) }, 256).error, UNREADABLE);
+  }
 });
 
 test("once the answer is whole, or refused, the host takes nothing more from that reader: no new size makes it make room", () => {

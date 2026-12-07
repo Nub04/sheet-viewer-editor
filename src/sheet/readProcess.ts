@@ -86,57 +86,159 @@ export function readerAnswer(message: unknown, replyMb: number): ReaderAnswer {
   } catch (err) {
     return unreadable(err instanceof Error ? err.message : String(err));
   }
-  if (typeof reply !== "object" || reply === null) return unreadable("it is not an object");
-  if (!placesWithin(reply, bytes.byteLength)) return unreadable("it holds lists longer than the answer itself");
-  if ("model" in reply) return { sent: reply as SentModel };
-  if ("replyOver" in reply) return { limit: "reply" };
-  if ("error" in reply && typeof reply.error === "string") return { error: reply.error };
+  // Inside a try too: nothing the answer holds may end the read with another message.
+  let why: string | undefined;
+  try {
+    why = answerShapeError(reply, bytes.byteLength);
+  } catch (err) {
+    why = err instanceof Error ? err.message : String(err);
+  }
+  if (why !== undefined) return unreadable(why);
+  const r = reply as Record<string, unknown>;
+  if ("model" in r) return { sent: r as unknown as SentModel };
+  if ("replyOver" in r) return { limit: "reply" };
+  if (typeof r.error === "string") return { error: r.error };
   return unreadable("it holds no model and no error");
 }
 
 /**
- * Whether the places of every list, map and object in `value` (a list's length, a map's
- * entries, an object's keys; each counted every time it is reached, and each container as one
- * more) come to at most `budget`. Typed arrays are not counted: their bytes are in the answer.
+ * Why the deserialized answer `value` is not one the reader sends, or undefined when it is.
+ * The reader sends one known shape (see sentModel in workbook.ts): `{ model, strings }`,
+ * `{ replyOver: true }` or `{ error }`. Each value of it is checked for its type here: plain
+ * objects with only the reader's keys, lists, Maps and the typed arrays each field holds.
+ * Anything else that v8 can carry (a boxed string, whose Object.keys gives one key per
+ * character; a Date; a Set; an object of another prototype) is refused before it is looked
+ * into. Field values the reader computes (lengths against each other, indices in range) are
+ * checked after this, by checkSent and receivedModel.
  *
- * Every place of an honest answer costs at least one byte of it, so its places stay under its
- * size. A deserialized list can be far longer than its bytes (a sparse list of 4,294,967,295
- * places takes a few bytes, and a minute to walk), and one list can be reached many times
- * (each reference takes a few bytes, and JSON.stringify or a copy goes through it every time).
- * Checked before anything else walks the answer, in one walk that stops as soon as the count
- * passes the budget: so it takes at most `budget` steps, and a list is never walked before its
- * length is counted.
+ * Its cost has a bound: every place of every list, Map, object and typed array is counted each
+ * time it is reached, against `budget` (the answer's bytes). Deserializing keeps identity, so
+ * one list or typed array can be reached from many places for the bytes of one; each place of
+ * an honest answer costs at least one byte of it, and honest answers share nothing, so their
+ * count stays under their size. A length is counted before its list is walked, and the walk
+ * follows the shape with loops as deep as it is: it holds nothing per place it has seen.
  */
-export function placesWithin(value: unknown, budget: number): boolean {
+export function answerShapeError(value: unknown, budget: number): string | undefined {
   let left = budget;
-  const stack: object[] = [];
-  const reach = (v: unknown) => {
-    if (typeof v === "object" && v !== null && !ArrayBuffer.isView(v)) stack.push(v);
+  /** Counts `n` places; false once past the budget. */
+  const spend = (n: number) => (left -= n + 1) >= 0;
+  const over = "it holds more than its size in places";
+  const plain = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && Object.getPrototypeOf(v) === Object.prototype;
+  const list = (v: unknown): v is unknown[] => Array.isArray(v) && Object.getPrototypeOf(v) === Array.prototype;
+  const typed = (v: unknown, ...kinds: { prototype: object }[]): boolean => kinds.some((k) => typeof v === "object" && v !== null && Object.getPrototypeOf(v) === k.prototype);
+  const index = (v: unknown) => typeof v === "number" && Number.isInteger(v) && v >= 0;
+  /** Whether the plain object `v` has only the keys in `known` (counted); `why` when not. */
+  const keysOf = (v: Record<string, unknown>, known: readonly string[], why: string): string | undefined => {
+    const keys = Object.keys(v);
+    if (!spend(keys.length)) return over;
+    for (const k of keys) if (!known.includes(k)) return why;
+    return undefined;
   };
-  reach(value);
-  while (stack.length > 0) {
-    const v = stack.pop()!;
-    if (Array.isArray(v)) {
-      left -= v.length + 1;
-      if (left < 0) return false;
-      for (let i = 0; i < v.length; i++) reach(v[i]);
-    } else if (v instanceof Map || v instanceof Set) {
-      left -= v.size + 1;
-      if (left < 0) return false;
-      for (const entry of v) {
-        if (v instanceof Map) {
-          reach((entry as [unknown, unknown])[0]);
-          reach((entry as [unknown, unknown])[1]);
-        } else reach(entry);
+  /** A list of texts (counted), or why not. */
+  const texts = (v: unknown, why: string): string | undefined => {
+    if (!list(v)) return why;
+    if (!spend(v.length)) return over;
+    for (let i = 0; i < v.length; i++) if (typeof v[i] !== "string") return why;
+    return undefined;
+  };
+  /** A typed array of one of `kinds` (its bytes counted), or why not. */
+  const array = (v: unknown, why: string, ...kinds: { prototype: object }[]): string | undefined => {
+    if (!typed(v, ...kinds)) return why;
+    return spend((v as ArrayBufferView).byteLength) ? undefined : over;
+  };
+  /** A packed text: a text, the index of a shared one, or null for "as the cell". */
+  const packedText = (v: unknown) => v === null || typeof v === "string" || index(v);
+
+  if (!plain(value)) return "it is not an object";
+  let why = keysOf(value, ["model", "strings", "replyOver", "error"], "it holds a field the reader does not send");
+  if (why) return why;
+  if ("error" in value) return typeof value.error === "string" && !("model" in value) ? undefined : "its error is not text";
+  if ("replyOver" in value) return value.replyOver === true && !("model" in value) ? undefined : "it says its reply is over the limit in another way";
+  if ((why = texts(value.strings, "its shared texts are not texts"))) return why;
+  const model = value.model;
+  if (!plain(model)) return "it holds no model";
+  if ((why = keysOf(model, ["fileType", "sheets", "names", "xlsx", "date1904", "lineBreaksLost"], "its model holds a field the reader does not send"))) return why;
+  if (typeof model.fileType !== "string") return "its file type is not text";
+  if (model.date1904 !== undefined && typeof model.date1904 !== "boolean") return "its date system is not true or false";
+  if (model.lineBreaksLost !== undefined && typeof model.lineBreaksLost !== "boolean") return "its line breaks are not true or false";
+  const sheets = model.sheets;
+  if (!list(sheets)) return "its sheets are not a list";
+  if (!spend(sheets.length)) return over;
+  for (let n = 0; n < sheets.length; n++) {
+    const sheet = sheets[n];
+    if (!plain(sheet)) return "a sheet is not one";
+    if ((why = keysOf(sheet, ["name", "cells", "editable", "fc", "kept", "truncated"], "a sheet holds a field the reader does not send"))) return why;
+    if (typeof sheet.name !== "string" || typeof sheet.editable !== "boolean") return "a sheet has no name";
+    if (sheet.truncated !== undefined && typeof sheet.truncated !== "string") return "a sheet's notice is not text";
+    const cells = sheet.cells;
+    if (!list(cells)) return "a sheet has no cells";
+    if (!spend(cells.length)) return over;
+    for (let r = 0; r < cells.length; r++) {
+      const row = cells[r];
+      if (!list(row)) return "a row is not a row";
+      if (!spend(row.length)) return over;
+      for (let c = 0; c < row.length; c++) {
+        const cell = row[c];
+        if (typeof cell !== "string" && !index(cell) && !(cell === undefined && !(c in row))) return "a cell is not text";
       }
-    } else {
-      const keys = Object.keys(v);
-      left -= keys.length + 1;
-      if (left < 0) return false;
-      for (const key of keys) reach((v as Record<string, unknown>)[key]);
+    }
+    const fc = sheet.fc;
+    if (fc !== undefined) {
+      if (!plain(fc)) return "a formula cache is not one";
+      const keys = Object.keys(fc);
+      if (!spend(keys.length)) return over;
+      for (const key of keys) {
+        const cached = fc[key];
+        if (!list(cached) || cached.length !== 2 || !spend(2)) return "a formula cache entry is not one";
+        const stored = cached[1];
+        if (!packedText(cached[0]) || !(stored === undefined || stored === null || ["string", "number", "boolean"].includes(typeof stored))) return "a formula cache entry is not one";
+      }
+    }
+    const kept = sheet.kept;
+    if (kept !== undefined) {
+      const bad = "its kept cells do not match";
+      if (!plain(kept)) return bad;
+      if ((why = keysOf(kept, ["width", "textAt", "text", "valueAt", "valueText", "value", "format", "formats", "formulaAt", "formulaFormat"], bad))) return why;
+      if (!index(kept.width)) return bad;
+      for (const at of [kept.textAt, kept.valueAt, kept.formulaAt]) if ((why = array(at, bad, Uint32Array, Float64Array))) return why;
+      if ((why = array(kept.value, bad, Float64Array))) return why;
+      for (const f of [kept.format, kept.formulaFormat]) if ((why = array(f, bad, Uint16Array, Uint32Array))) return why;
+      for (const t of [kept.text, kept.valueText, kept.formats]) if ((why = texts(t, bad))) return why;
     }
   }
-  return true;
+  if (model.names !== undefined) {
+    const names = model.names;
+    const bad = "its defined names are not names";
+    if (!list(names)) return bad;
+    if (!spend(names.length)) return over;
+    for (let i = 0; i < names.length; i++) {
+      const n = names[i];
+      if (!plain(n) || (why = keysOf(n, ["Name", "Ref", "Sheet", "Comment"], bad))) return why ?? bad;
+      if (typeof n.Name !== "string" || typeof n.Ref !== "string" || (n.Sheet !== undefined && !index(n.Sheet)) || (n.Comment !== undefined && typeof n.Comment !== "string")) return bad;
+    }
+  }
+  if (model.xlsx !== undefined) {
+    const x = model.xlsx;
+    const bad = "its package layout is not one";
+    if (!plain(x)) return bad;
+    if ((why = keysOf(x, ["fileType", "bytes", "sheetNames", "sheetParts", "workbookPart", "layoutError", "snapshot", "formulas"], bad))) return why;
+    if (typeof x.fileType !== "string" || typeof x.workbookPart !== "string" || (x.layoutError !== undefined && typeof x.layoutError !== "string")) return bad;
+    if ((why = array(x.bytes, bad, Uint8Array))) return why;
+    if ((why = texts(x.sheetNames, bad))) return why;
+    const parts = x.sheetParts;
+    if (!list(parts) || !spend(parts.length)) return bad;
+    for (let i = 0; i < parts.length; i++) if (parts[i] !== null && typeof parts[i] !== "string") return bad;
+    if (!list(x.snapshot) || x.snapshot.length !== 0) return bad;
+    const formulas = x.formulas;
+    if (!list(formulas) || !spend(formulas.length)) return "its formula texts are not a list of at most one for each sheet";
+    for (let i = 0; i < formulas.length; i++) {
+      const texts = formulas[i];
+      if (!(texts instanceof Map) || Object.getPrototypeOf(texts) !== Map.prototype) return "its formula texts are not a list of at most one for each sheet";
+      if (!spend(texts.size)) return over;
+      for (const [key, text] of texts) if (typeof key !== "string" || !packedText(text)) return "a formula text is not text";
+    }
+  }
+  return undefined;
 }
 
 type ReaderAnswer = { sent: SentModel } | { limit: "heap" | "reply" } | { error: string };
