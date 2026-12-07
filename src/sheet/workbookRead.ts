@@ -17,7 +17,6 @@ import {
   cellText,
   dateKind,
   gridOf,
-  snapshotOf,
   withPrototypeGuard,
 } from "./workbook";
 import { checkWorkbookZip, readsAsZip } from "./workbookZip";
@@ -263,7 +262,9 @@ function openedPackage(
     sheetParts: layout?.sheetParts ?? [],
     workbookPart: layout?.workbookPart ?? "",
     layoutError,
-    snapshot: snapshotOf(sheets),
+    // Built where the model is kept: the extension host builds it as the model arrives (see
+    // receivedModel), so the reader neither builds nor sends it.
+    snapshot: [],
     formulas,
   };
 }
