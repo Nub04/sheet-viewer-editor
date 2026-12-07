@@ -260,7 +260,7 @@ function child(el: Elem, name: string): Elem | undefined {
 
 // ------------------------------------------------------------ text helpers
 
-const INVALID_XML_CHAR = /[^\t\n\r\x20-퟿-�\u{10000}-\u{10FFFF}]/u;
+const INVALID_XML_CHAR = /[^\t\n\r\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u;
 /** Characters XML 1.0 cannot hold but Excel's _xHHHH_ escape can. */
 const ESCAPABLE_CONTROL = /[\x00-\x08\x0B\x0C\x0E-\x1F￾￿]/g;
 
