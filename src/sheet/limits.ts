@@ -114,3 +114,16 @@ export const MAX_WORKBOOK_UNPACKED_BYTES = 1024 * 1024 * 1024;
 export function countText(n: number): string {
   return String(n).replace(/\B(?=(\d{3})+$)/g, ",");
 }
+
+/**
+ * Most characters of JSON the grid's message (the model sent to the sheet's webview) may take.
+ * VS Code turns each message to a webview into one JSON string in the extension host. A model
+ * whose cells share one long text is small in the host and its message is not: the test
+ * helpers' shared .xls of 50,000 cells of a 7,739-character formula comes to about 781,000,000
+ * characters, more than one string can hold (536,870,888); in VS Code the host rose from 207 to
+ * 745 MB and the post failed. The message is counted before it is built (see postSize.ts).
+ * Measured at a tenth or a twentieth of their size and scaled: 1,000,000 rows of four columns
+ * take about 116,000,000 characters, 1,000,000 rows of one formula about 99,000,000, and
+ * 20,000,000 short cells about 120,000,000.
+ */
+export const MAX_POST_CHARS = 256 * 1024 * 1024;

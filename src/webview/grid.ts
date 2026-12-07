@@ -988,6 +988,31 @@ window.addEventListener("message", (ev) => {
   editing = null;
 });
 
+// The file was not read (refused, unreadable, or its read cancelled), or its grid could not be
+// sent: the reason shows in place of the grid, with Read Again when the host offers it. An init
+// puts the grid back.
+const unshownText = document.getElementById("unshownText") as HTMLParagraphElement | null;
+const readAgainBtn = document.getElementById("readAgain") as HTMLButtonElement | null;
+if (readAgainBtn) {
+  readAgainBtn.onclick = () => {
+    readAgainBtn.disabled = true;
+    vscode.postMessage({ type: "readAgain" });
+  };
+}
+window.addEventListener("message", (ev) => {
+  const msg = ev.data;
+  if (msg?.type === "unshown") {
+    if (unshownText) unshownText.textContent = typeof msg.message === "string" ? msg.message : "";
+    if (readAgainBtn) {
+      readAgainBtn.style.display = msg.readAgain === true ? "" : "none";
+      readAgainBtn.disabled = false;
+    }
+    document.body.classList.add("unshown");
+  } else if (msg?.type === "init") {
+    document.body.classList.remove("unshown");
+  }
+});
+
 window.addEventListener("message", (ev) => {
   const msg = ev.data;
   if (!msg || msg.type !== "init") return;

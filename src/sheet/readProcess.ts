@@ -217,7 +217,8 @@ export class ReadCancelled extends Error {
 
 /**
  * The error a read ends with when the file reached one of its limits: the heap limit, the time
- * limit, or the reply limit. Reading the same bytes again would end the same way.
+ * limit, the reply limit, or (set by the editor) the size of the grid it would send. Reading
+ * the same bytes again would end the same way.
  */
 export class ReadRefused extends Error {
   /**
@@ -226,7 +227,7 @@ export class ReadRefused extends Error {
    */
   constructor(
     message: string,
-    readonly limit: "heap" | "time" | "reply",
+    readonly limit: "heap" | "time" | "reply" | "grid",
     readonly temporary = false,
   ) {
     super(message);

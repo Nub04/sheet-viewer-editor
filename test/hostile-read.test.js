@@ -187,7 +187,7 @@ test("bytes that are not a zip go to SheetJS as before: a password-protected pac
   XLSX.CFB.utils.cfb_add(cfb, "EncryptionInfo", info);
   XLSX.CFB.utils.cfb_add(cfb, "EncryptedPackage", Buffer.alloc(4096, 7));
   const sp = require("./helpers/sheet-provider");
-  await assert.rejects(sp.open(new Uint8Array(XLSX.CFB.write(cfb, { type: "buffer" })), "locked.xlsx"), { message: "File is password-protected" });
+  await assert.rejects(sp.open(new Uint8Array(XLSX.CFB.write(cfb, { type: "buffer" })), "locked.xlsx"), { message: /^Sheet Editor could not read "[^"]*locked\.xlsx": File is password-protected$/ });
 });
 
 // ---------------------------------------------------------------------------- limits
@@ -1113,9 +1113,9 @@ test("a read that runs or waits 2 s shows a notification with the file's name, w
     assert.deepEqual(running.messages, ["Reading the file."]);
     assert.equal(waiting.title, 'Sheet Editor: "quick-progress.xlsx"');
     assert.deepEqual(waiting.messages, ['Waiting for "slow-progress.xlsx" to be read first.']);
-    // The first one cancelled: the second reads, says so, and opens.
+    // The first one cancelled: it opens as an editor that says so; the second reads, says so, and opens.
     running.cancel();
-    await assert.rejects(first, sp.CancellationError);
+    assert.equal((await first).unread?.cancelled, true);
     const doc = await second;
     assert.equal(doc.model.sheets[0].cells[0][0], "1");
     assert.deepEqual(waiting.messages, ['Waiting for "slow-progress.xlsx" to be read first.', "Reading the file."]);
@@ -1141,7 +1141,7 @@ test("a read that runs or waits 2 s shows a notification with the file's name, w
   await settled(5000, sp.workbook);
 });
 
-test("Cancel on a read that waits takes it out of the queue: the open is cancelled, quietly, and the read ahead goes on", async () => {
+test("Cancel on a read that waits takes it out of the queue: it opens as a calm editor that says so, and the read ahead goes on", async () => {
   const sp = require("./helpers/sheet-provider");
   sp.resetFake();
   await settled(5000, sp.workbook);
@@ -1154,7 +1154,8 @@ test("Cancel on a read that waits takes it out of the queue: the open is cancell
   const ahead = sp.workbook.readState().pid;
   const t = Date.now();
   sp.fake.progress[0].cancel();
-  await assert.rejects(opening, sp.CancellationError);
+  // It opens as an editor that says the read was cancelled (test/open-unread.test.js).
+  assert.equal((await opening).unread?.cancelled, true);
   assert.ok(Date.now() - t < 1000, `cancelled after ${Date.now() - t} ms`);
   assert.deepEqual(sp.workbook.readState(), { running: true, pid: ahead, waiting: 0 });
   assert.ok(!sp.fake.warnings.some((w) => !w.modal), JSON.stringify(sp.fake.warnings));
@@ -1163,7 +1164,7 @@ test("Cancel on a read that waits takes it out of the queue: the open is cancell
   await settled(5000, sp.workbook);
 });
 
-test("Cancel on a read that runs ends its child: the open is cancelled, quietly", async () => {
+test("Cancel on a read that runs ends its child: it opens as a calm editor that says so", async () => {
   const sp = require("./helpers/sheet-provider");
   sp.resetFake();
   await settled(5000, sp.workbook);
@@ -1174,7 +1175,7 @@ test("Cancel on a read that runs ends its child: the open is cancelled, quietly"
   assert.deepEqual(sp.fake.progress[0].messages, ["Reading the file."]);
   const pid = sp.workbook.readState().pid;
   sp.fake.progress[0].cancel();
-  await assert.rejects(opening, sp.CancellationError);
+  assert.equal((await opening).unread?.cancelled, true);
   await gone(pid, 5000);
   await settled(5000, sp.workbook);
   assert.ok(!sp.fake.warnings.some((w) => !w.modal), JSON.stringify(sp.fake.warnings));

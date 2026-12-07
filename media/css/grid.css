@@ -274,3 +274,24 @@ table.sheet td.match {
 table.sheet td.err {
   color: var(--vscode-errorForeground, #f48771);
 }
+
+/* The file was not read, or its grid could not be sent: the reason in place of the grid. */
+#unshown {
+  display: none;
+  padding: 16px;
+}
+#unshownText {
+  margin: 0 0 12px;
+  white-space: pre-wrap;
+}
+body.unshown #unshown {
+  display: block;
+}
+body.unshown #fbar,
+body.unshown #grid-wrap,
+body.unshown #tabs,
+body.unshown #toolbar > button,
+body.unshown #search,
+body.unshown #matches {
+  display: none;
+}

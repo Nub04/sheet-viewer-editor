@@ -260,7 +260,11 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     in a separate process, one file at a time, never in the extension host.
     A read that has run or waited for 2 seconds shows a notification with the
     file's name, the file it waits for if it waits, and **Cancel**, which stops
-    that read or takes it out of the queue.
+    that read or takes it out of the queue. A file that is not read (refused at
+    a limit below, not readable, or its read cancelled) opens as an editor that
+    says why in place of the grid, with **Read Again**. Nothing in it can be
+    edited or saved, and nothing reads the file again until you press that
+    button.
     That process may take 120 seconds. Its memory limit is a quarter of the
     machine's memory (or of a container's lower memory limit), between 1,024 MB
     and 3,072 MB. On Windows and Linux it is
@@ -316,6 +320,17 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     1,024 MB applies to each read of up to 64 MB of files, not to the whole
     archive, so an archive of any total size extracts in full.
   - A workbook with more than 65,535 sheets is refused.
+  - The grid is sent the whole sheet in one message, which VS Code turns into
+    one piece of text. That text may take at most 256 MB (counted in
+    characters, before the message is built). A workbook past it is refused
+    with a message, and one that edits make larger says so in place of the
+    grid. Measured on smaller copies and scaled: 1,000,000 rows of four
+    columns come to about 116 MB, 1,000,000 rows of one formula to about
+    99 MB, and 20,000,000 short cells to about 120 MB. Files whose cells share
+    one long formula come to far more than they hold, and are refused here:
+    4,000,000 rows of a 30-character shared formula (about 398 MB) and 27,000
+    cells of a 9,006-character one (about 487 MB). Previews of other files are
+    held to the same bound.
 - **Extract** skips any file that would be written through a symbolic link
   already in the chosen folder, and the message says how many were skipped.
 

@@ -212,7 +212,7 @@ test("extract keeps going after a file that cannot be written and reports it", a
     written.push(path);
   });
   assert.deepEqual(written, ["1.txt", "3.txt"]);
-  assert.deepEqual(result, { written: 2, failed: 1, firstError: "ENAMETOOLONG: name too long" });
+  assert.deepEqual(result, { written: 2, tooLarge: 0, tooLargeNames: [], failed: 1, firstError: "ENAMETOOLONG: name too long" });
   // Cancelling stops before the next file.
   let n = 0;
   const cancelled = await writeEntries(a, ["1.txt", "2.txt", "3.txt"], async () => void n++, () => n >= 1);
@@ -453,7 +453,7 @@ test("entries after a __proto__ entry in one batch are read, including length an
   const seen = [];
   const counts = await writeEntries(small, ["__proto__", "100", "x.txt"], async (path) => void seen.push(path));
   assert.deepEqual(seen.sort(), ["100", "__proto__", "x.txt"]);
-  assert.deepEqual(counts, { written: 3, failed: 0 });
+  assert.deepEqual(counts, { written: 3, tooLarge: 0, tooLargeNames: [], failed: 0 });
 
   const bytes = zipWithProtoAnd100({
     __proto_X: strToU8("pppp"),
@@ -470,7 +470,7 @@ test("entries after a __proto__ entry in one batch are read, including length an
   const result = await writeEntries(a, names, async (path, data) => {
     written.push([path, new TextDecoder().decode(data)]);
   });
-  assert.deepEqual(result, { written: names.length, failed: 0 });
+  assert.deepEqual(result, { written: names.length, tooLarge: 0, tooLargeNames: [], failed: 0 });
   assert.deepEqual(
     written.sort(),
     [["100", "h"], ["__proto__", "pppp"], ["buffer", "F"], ["byteLength", "B"], ["length", "L"], ["x.txt", "x"]],

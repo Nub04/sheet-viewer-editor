@@ -66,6 +66,13 @@ const fake = {
   infos: [],
   /** Progress notifications shown: { title, cancellable, messages, cancel(), done }. */
   progress: [],
+  /**
+   * Posts to the webview are turned into JSON as VS Code does (and fail as it does when too
+   * large); the lengths are kept in `postedChars`. `postThrows` makes the next posts throw.
+   */
+  postAsJson: false,
+  postedChars: [],
+  postThrows: 0,
 };
 
 /** VS Code's error for a cancelled operation, as the API makes it. */
@@ -190,15 +197,22 @@ const { SheetEditorProvider } = require(path.join(tmp, "provider.js"));
 const workbook = require(path.join(tmp, "workbook.js"));
 
 /**
- * Open a copy of `bytes` as `name` and return helpers:
+ * Open a copy of `bytes` as `name` and return helpers (a file that is not read throws its
+ * reason, unless `unread` asks for the document that shows it):
  * send(msg) posts a webview message, undo()/redo() run the last VS Code edit
  * steps, save() runs the real save and returns the written bytes.
  */
-async function open(bytes, name) {
+async function open(bytes, name, { unread = false } = {}) {
   const file = path.join(tmp, `${Math.random().toString(36).slice(2)}-${name}`);
   fs.writeFileSync(file, bytes);
   const provider = new SheetEditorProvider({ extensionUri: Uri.file(root) });
   const doc = await provider.openCustomDocument(Uri.file(file), {});
+  // A file that was not read opens as a document that says why (see SheetDocument.unread). Most
+  // tests want that reason as the open's error; those about that document ask for it.
+  if (doc.unread && !unread) {
+    doc.dispose();
+    throw Object.assign(new Error(doc.unread.message), { unread: doc.unread });
+  }
   const edits = [];
   doc.onDidChangeCustomDocument((e) => edits.push(e));
   const onMessage = new EventEmitter();
@@ -211,6 +225,11 @@ async function open(bytes, name) {
       cspSource: "vscode-resource:",
       asWebviewUri: (u) => u,
       postMessage: (m) => {
+        if (fake.postThrows > 0) {
+          fake.postThrows--;
+          throw new RangeError("Invalid string length");
+        }
+        if (fake.postAsJson) fake.postedChars.push(JSON.stringify(m).length);
         posts.push(m);
         return Promise.resolve(true);
       },
@@ -290,6 +309,9 @@ function resetFake() {
   fake.readDelay = 0;
   fake.infos.length = 0;
   fake.progress.length = 0;
+  fake.postAsJson = false;
+  fake.postedChars.length = 0;
+  fake.postThrows = 0;
 }
 
 module.exports = { open, cleanup, fake, resetFake, workbook, tmp, Uri: vscodeStub.Uri, CancellationError };

@@ -7,7 +7,8 @@ import { createHash } from "crypto";
 import { Archive, openArchive, planExtract, retryingOpener, safeSegments, textPreview, writeEntries } from "./archive";
 import { extensionOf, isObject, nonce } from "../util";
 import { ZIP_BUDGET } from "../zipGuard";
-import { countText } from "../sheet/limits";
+import { MAX_POST_CHARS, countText } from "../sheet/limits";
+import { jsonChars } from "../postSize";
 import type * as DocxEdit from "../docx/edit";
 import { pptxModule, pptxResourceRoots, shutdownPptxSession, sweepPptxAtStartup } from "./pptxHost";
 import { isProcessAlive, sessionDir, sweepSessions } from "./sessionCache";
@@ -91,7 +92,17 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     );
     const getArchive = () => archive.get();
     let archiveListing = 0;
-    const post: Post = (msg) => panel.webview.postMessage(msg);
+    // Each message is counted before VS Code turns it into JSON (see MAX_POST_CHARS): one past
+    // the bound, or one whose post fails, is replaced by the reason, which the page shows.
+    const post: Post = (msg) => {
+      const instead = (why: string) => panel.webview.postMessage({ type: "error", message: `This file is too large to show here: ${why}.` });
+      if (jsonChars(msg, MAX_POST_CHARS) > MAX_POST_CHARS) return instead(`it would take more than ${countText(MAX_POST_CHARS / (1024 * 1024))} MB of text to send to the preview`);
+      try {
+        return panel.webview.postMessage(msg);
+      } catch (err) {
+        return instead(err instanceof Error ? err.message : String(err));
+      }
+    };
     const postError = (err: unknown) => post({ type: "error", message: err instanceof Error ? err.message : String(err) });
     // PowerPoint decks: slides arrive as PNG URLs, so the deck bytes never reach the webview.
     // The controller is a separate file (dist/pptx.js), loaded with the first deck.
