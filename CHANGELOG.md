@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.6
+
+- **Open in Data Wrangler.** With Microsoft's Data Wrangler installed, `.csv`, `.tsv`, `.xls` and `.xlsx` sheets have an **Open in Data Wrangler** button in the title bar. With unsaved edits it asks first: save them, or open the saved version and keep the edits here. The `sheetEditor.dataWrangler.showButton` setting hides the button; the command stays in the Command Palette.
+- **Sheets follow their file on disk.** When another program rewrites an open file (Data Wrangler, Excel, a script), a sheet with no unsaved edits reloads. A sheet with unsaved edits asks once per change whether to load the version on disk or keep the edits. The sheet's own saves are not reloaded, an edit made while the new version is being read is kept (and the question asked), and a workbook caught mid-write is read again a second later, then reported if it still cannot be read.
+- **Saving asks before replacing a version it never saw.** If another program changed the file since the sheet last read or wrote it (and you did not choose to keep your edits over that version), saving asks first. Changes are recognized by the file's bytes, not its modification time, so a quick same-size rewrite is not missed. If you decline, later saves of that version (auto-save) stop without asking again, and a message offers **Replace on Disk**. A sheet restored after VS Code restarts remembers which version on disk its edits were based on, so a change made while VS Code was closed asks too.
+
 ## 0.5.5
 
 - The extension's details page links to its GitHub repository and issue tracker.

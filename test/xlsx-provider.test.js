@@ -71,7 +71,19 @@ const vscodeStub = {
         fs.writeFileSync(u.fsPath, b);
       },
       delete: async (u) => fs.unlinkSync(u.fsPath),
+      stat: async (u) => {
+        const st = fs.statSync(u.fsPath);
+        return { mtime: st.mtimeMs, size: st.size, type: 1 };
+      },
     },
+    // Each open sheet watches its folder; these tests never fire it.
+    createFileSystemWatcher: () => ({ onDidChange: () => ({ dispose() {} }), onDidCreate: () => ({ dispose() {} }), dispose() {} }),
+  },
+  RelativePattern: class {
+    constructor(base, pattern) {
+      this.baseUri = base;
+      this.pattern = pattern;
+    }
   },
   window: {
     showWarningMessage: async (message, ...rest) => {

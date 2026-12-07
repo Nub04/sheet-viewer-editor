@@ -2,7 +2,7 @@
   "name": "sheet-viewer-editor",
   "displayName": "Sheet Viewer & Editor",
   "description": "Edit Excel, ODS, CSV/TSV and MATLAB .mat files in a spreadsheet grid with Excel-style formulas, and preview Word, PowerPoint, EPUB, TIFF/HEIC/PSD/ICNS images, fonts, XMind maps and archives right inside VS Code.",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "publisher": "Nub04",
   "license": "Apache-2.0",
   "homepage": "https://github.com/Nub04/sheet-viewer-editor#readme",
@@ -175,8 +175,24 @@
         "command": "sheetEditor.loadInMatlab",
         "title": "Load into MATLAB workspace",
         "category": "Sheet Editor"
+      },
+      {
+        "command": "sheetEditor.openInDataWrangler",
+        "title": "Open in Data Wrangler",
+        "category": "Sheet Editor",
+        "icon": "$(table)"
       }
     ],
+    "configuration": {
+      "title": "Sheet Viewer & Editor",
+      "properties": {
+        "sheetEditor.dataWrangler.showButton": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show an **Open in Data Wrangler** button on .csv, .tsv, .xls and .xlsx sheets when the Data Wrangler extension is installed. The command stays in the Command Palette either way."
+        }
+      }
+    },
     "menus": {
       "explorer/context": [
         {
@@ -194,6 +210,17 @@
         {
           "command": "sheetEditor.loadInMatlab",
           "when": "sheetEditor.activeIsMat"
+        },
+        {
+          "command": "sheetEditor.openInDataWrangler",
+          "when": "activeCustomEditorId == sheetEditor.grid && resourceExtname =~ /^\\.(csv|tsv|xlsx|xls)$/i && sheetEditor.dataWranglerInstalled"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "sheetEditor.openInDataWrangler",
+          "when": "activeCustomEditorId == sheetEditor.grid && resourceExtname =~ /^\\.(csv|tsv|xlsx|xls)$/i && sheetEditor.dataWranglerInstalled && config.sheetEditor.dataWrangler.showButton",
+          "group": "navigation"
         }
       ]
     }

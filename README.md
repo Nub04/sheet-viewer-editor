@@ -123,6 +123,26 @@ This extension is designed to sit next to the official
 A typical loop: edit values in the grid → `Ctrl+S` → **▶ Load in MATLAB** to pull
 the updated `.mat` into your workspace.
 
+## Works alongside Data Wrangler
+
+Microsoft's **[Data Wrangler](https://marketplace.visualstudio.com/items?itemName=ms-toolsai.datawrangler)**
+(`ms-toolsai.datawrangler`) cleans and reshapes data with pandas. It needs Python with
+pandas and runs a Python kernel, so it is the heavier tool. This extension stays the
+default editor for spreadsheets and hands a file over when you want Data Wrangler:
+
+- On a `.csv`, `.tsv`, `.xls` or `.xlsx` sheet, an **Open in Data Wrangler** button
+  appears in the editor's title bar while Data Wrangler is installed. Data Wrangler
+  reads the file on disk, so with unsaved edits you choose: save them first, or open
+  the saved version and keep your edits here.
+- Turn the button off with the `sheetEditor.dataWrangler.showButton` setting. The
+  *Sheet Editor: Open in Data Wrangler* command stays in the Command Palette.
+- When another program changes an open file on disk (Data Wrangler, Excel, a
+  script), the sheet reloads. If you have unsaved edits, it asks whether to load the
+  version on disk or keep your edits. Saving also asks before it replaces a version
+  on disk that the sheet never saw.
+- To open `.csv` files in Data Wrangler by default instead, right-click one →
+  **Open With…** → **Configure default editor for '*.csv'…** → Data Wrangler.
+
 ## Supported formats
 
 | Type | Extensions | Read | Edit + Save |
@@ -156,7 +176,7 @@ In VS Code: open the Extensions view → `…` menu → **Install from VSIX…**
 Or from a terminal:
 
 ```bash
-code --install-extension sheet-viewer-editor-0.5.5.vsix
+code --install-extension sheet-viewer-editor-0.5.6.vsix
 ```
 
 ## Notes & limitations

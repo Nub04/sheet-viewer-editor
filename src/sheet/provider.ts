@@ -7,6 +7,7 @@ import type * as WorkbookModule from "./workbook";
 import type { CellNote, Model } from "./workbook";
 import { loadInMatlab, setActiveMat } from "../matlab";
 import { isIndex, isObject, nonce } from "../util";
+import { hashOf, watchFile } from "./diskWatch";
 
 // SheetJS is ~500 KB, so it lives in dist/workbook.js and loads on first use.
 let workbookModule: typeof WorkbookModule | undefined;
@@ -30,6 +31,15 @@ interface Edit {
 /** Most cells one paste may carry, to bound the work a webview can trigger. */
 const MAX_PASTE_CELLS = 1_000_000;
 
+/** Where a backup keeps the hash of the version on disk its edits are based on. */
+function baseOf(backup: vscode.Uri): vscode.Uri {
+  return vscode.Uri.parse(backup.toString() + ".base");
+}
+
+/** Data Wrangler's extension id and its editor for .csv .tsv .xls .xlsx. */
+export const DATA_WRANGLER = "ms-toolsai.datawrangler";
+const DATA_WRANGLER_EDITOR = "jupyter-data-wrangler";
+
 export class SheetDocument implements vscode.CustomDocument {
   private readonly _onDidChange = new vscode.EventEmitter<vscode.CustomDocumentEditEvent<SheetDocument>>();
   readonly onDidChangeCustomDocument = this._onDidChange.event;
@@ -52,6 +62,31 @@ export class SheetDocument implements vscode.CustomDocument {
   /** The sheet on screen, as the webview last reported it: Save As .csv writes this one. */
   activeSheet = 0;
 
+  /**
+   * Unsaved state, kept the way VS Code keeps it: each edit gets an id, undo and redo move along
+   * them, and the document is clean when the current id is the one it was saved or reverted at.
+   * A document restored from a backup starts unsaved (-1 matches no id).
+   */
+  private readonly editIds: number[] = [];
+  private editPos = 0;
+  private nextEditId = 1;
+  private savedEditId = 0;
+  /**
+   * Bumped when the model is replaced with different content from disk. Undo and redo steps from
+   * an older generation still move along VS Code's stack but leave the cells alone: they were made
+   * on content that is gone. (File: Revert of an unchanged file keeps the generation, so its steps
+   * still apply.)
+   */
+  private generation = 0;
+  /** Hash of the file's bytes as this document last read or wrote them. */
+  diskHash: string | undefined;
+  /** A version on disk the user chose to keep their edits over: saving over it does not ask. */
+  keptHash: string | undefined;
+  /** The version on disk already asked about, so one change asks once. */
+  askedHash: string | undefined;
+  /** A version on disk the user declined to save over: later saves of it stop without asking again (auto-save). */
+  private declinedHash: string | undefined;
+
   private constructor(
     readonly uri: vscode.Uri,
     public model: Model,
@@ -60,24 +95,81 @@ export class SheetDocument implements vscode.CustomDocument {
   static async create(uri: vscode.Uri, backupId: string | undefined): Promise<SheetDocument> {
     const source = backupId ? vscode.Uri.parse(backupId) : uri;
     let bytes: Uint8Array;
+    // Restored from a backup: VS Code shows it as unsaved, so it is.
+    let restored = !!backupId;
     try {
       bytes = await vscode.workspace.fs.readFile(source);
     } catch (err) {
       if (!backupId) throw err;
       bytes = await vscode.workspace.fs.readFile(uri);
+      restored = false;
     }
-    return new SheetDocument(uri, workbook().parseModel(bytes, workbook().fileTypeOf(uri.path)));
+    const doc = new SheetDocument(uri, workbook().parseModel(bytes, workbook().fileTypeOf(uri.path)));
+    if (restored) {
+      doc.savedEditId = -1;
+      // The version on disk the backup was based on, so a change made while VS Code was closed
+      // still asks before it is saved over. Older backups have none: the file as it is now.
+      try {
+        doc.diskHash = new TextDecoder().decode(await vscode.workspace.fs.readFile(baseOf(source))).trim() || undefined;
+      } catch {
+        try {
+          doc.diskHash = hashOf(await vscode.workspace.fs.readFile(uri));
+        } catch {
+          /* the file is gone: a save writes it again */
+        }
+      }
+    } else {
+      doc.diskHash = hashOf(bytes);
+    }
+    return doc;
+  }
+
+  /** Where this document is on its undo stack; compare before and after an await to see whether an edit arrived. */
+  currentEditId(): number {
+    return this.editPos > 0 ? this.editIds[this.editPos - 1] : 0;
+  }
+
+  /** True when the document has edits that are not on disk. */
+  get isDirty(): boolean {
+    return this.currentEditId() !== this.savedEditId;
+  }
+
+  /**
+   * Replace the model with `bytes` read from disk, as of edit `at`. Returns false and changes
+   * nothing when an edit arrived after `at` (while the file was read): that edit would be wiped.
+   * Throws, changing nothing, when the bytes do not parse.
+   */
+  loadFromDisk(bytes: Uint8Array, at: number): boolean {
+    if (this.currentEditId() !== at) return false;
+    const model = workbook().parseModel(bytes, workbook().fileTypeOf(this.uri.path));
+    const hash = hashOf(bytes);
+    if (hash !== this.diskHash) this.generation++;
+    this.model = model;
+    this.diskHash = hash;
+    this.keptHash = undefined;
+    this.savedEditId = at;
+    this._onModelChanged.fire(undefined);
+    return true;
   }
 
   applyEdit(edit: Edit): void {
     edit.redo();
+    // A new edit drops the steps that were undone, as VS Code's undo stack does.
+    this.editIds.length = this.editPos;
+    this.editIds.push(this.nextEditId++);
+    this.editPos++;
+    const generation = this.generation;
     this._onDidChange.fire({
       document: this,
       label: edit.label,
       undo: () => {
+        this.editPos = Math.max(0, this.editPos - 1);
+        if (generation !== this.generation) return;
         this._onModelChanged.fire(edit.undo() || undefined);
       },
       redo: () => {
+        this.editPos = Math.min(this.editIds.length, this.editPos + 1);
+        if (generation !== this.generation) return;
         this._onModelChanged.fire(edit.redo() || undefined);
       },
     });
@@ -117,6 +209,8 @@ export class SheetDocument implements vscode.CustomDocument {
     const wb = workbook();
     const type = wb.fileTypeOf(target.path);
     const model = wb.FILE_TYPES.has(type) ? wb.retarget(this.model, type, this.activeSheet) : this.model;
+    // What this save writes is the model as of now; an edit made while a question is open is not in it.
+    const writtenAt = this.currentEditId();
     const result = wb.serializeModel(model);
     // A save that loses formatting asks first; nothing is written if the user says no.
     const kind = model.convertedFrom ? `convert:${model.fileType}` : "rewrite";
@@ -142,7 +236,18 @@ export class SheetDocument implements vscode.CustomDocument {
     if (notes.reread && !(await this.confirmCells(`reread:${target.toString()}`, notes.reread))) {
       throw new Error("Save cancelled: the file was left unchanged.");
     }
+    // Another program may have rewritten the file since this document read or wrote it (a change
+    // the watcher missed or the user dismissed): ask before replacing that version.
+    if (inPlace && !(await this.confirmOverwrite())) {
+      throw new Error("Save cancelled: the file on disk was left unchanged.");
+    }
     await vscode.workspace.fs.writeFile(target, result.bytes);
+    // Its own write is not a change on disk to reload.
+    if (inPlace) {
+      this.savedEditId = writtenAt;
+      this.diskHash = hashOf(result.bytes);
+      this.keptHash = undefined;
+    }
     // The file is now in that encoding, so later saves write it the same way.
     if (inPlace && result.encoding && this.model.delimited) this.model.delimited.format.encoding = result.encoding;
     // Each note names the cells it has not named before for this file.
@@ -182,23 +287,70 @@ export class SheetDocument implements vscode.CustomDocument {
     void vscode.window.showWarningMessage(note.text(keys));
   }
 
+  /** True when the file on disk is the version this document last read or wrote, or the user agrees to replace it. */
+  private async confirmOverwrite(): Promise<boolean> {
+    let onDisk: string;
+    try {
+      onDisk = hashOf(await vscode.workspace.fs.readFile(this.uri));
+    } catch {
+      return true; // gone or unreadable: writing it is what a save does
+    }
+    if (onDisk === this.diskHash || onDisk === this.keptHash) return true;
+    const name = path.basename(this.uri.path);
+    // Declined once already: auto-save would ask every few seconds, so stop quietly. The message
+    // from that first answer offers the way out.
+    if (onDisk === this.declinedHash) {
+      throw new Error(`"${name}" was changed on disk by another program, so it was not saved. Choose Replace on Disk in the message about it, or use File: Revert to load that version.`);
+    }
+    const choice = await vscode.window.showWarningMessage(
+      `"${name}" was changed on disk by another program since it was opened or last saved here. ` +
+        "Save anyway and replace that version?",
+      { modal: true },
+      "Save Anyway",
+    );
+    if (choice === "Save Anyway") return true;
+    this.declinedHash = onDisk;
+    void vscode.window
+      .showWarningMessage(
+        `"${name}" was not saved: another program changed it on disk. Your edits are still here. ` +
+          "Replace on Disk makes the next save write over that version; File: Revert loads it instead.",
+        "Replace on Disk",
+      )
+      .then((pick) => {
+        if (pick !== "Replace on Disk") return;
+        this.keptHash = onDisk;
+        vscode.window.setStatusBarMessage(`The next save of "${name}" replaces the version on disk.`, 6000);
+      });
+    return false;
+  }
+
+  /** File: Revert. VS Code drops whatever edits it holds, so the file replaces the model unconditionally. */
   async revert(): Promise<void> {
+    const before = this.currentEditId();
     const bytes = await vscode.workspace.fs.readFile(this.uri);
-    this.model = workbook().parseModel(bytes, workbook().fileTypeOf(this.uri.path));
-    this._onModelChanged.fire(undefined);
+    const now = this.currentEditId();
+    this.loadFromDisk(bytes, now);
+    // An edit typed while the file was read is gone from the model but still on VS Code's
+    // stack: keep the sheet unsaved rather than call it clean.
+    if (now !== before) this.savedEditId = -1;
   }
 
   async backup(destination: vscode.Uri): Promise<vscode.CustomDocumentBackup> {
     // An .xlsx/.xlsm backup holds the original package and the cell text, so restoring it is exact
     // and later saves still keep the formatting. Other formats back up as a normal save.
     await vscode.workspace.fs.writeFile(destination, workbook().backupBytes(this.model));
+    // Next to it, the version on disk the edits are based on (see create).
+    const base = baseOf(destination);
+    await vscode.workspace.fs.writeFile(base, new TextEncoder().encode(this.diskHash ?? ""));
     return {
       id: destination.toString(),
       delete: async () => {
-        try {
-          await vscode.workspace.fs.delete(destination);
-        } catch {
-          /* already gone */
+        for (const u of [destination, base]) {
+          try {
+            await vscode.workspace.fs.delete(u);
+          } catch {
+            /* already gone */
+          }
         }
       },
     };
@@ -213,6 +365,8 @@ export class SheetDocument implements vscode.CustomDocument {
 type StructuralOp = "addRow" | "addCol" | "delRow" | "delCol";
 
 export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDocument> {
+  /** Open sheets and their panels (one panel per document), by URI. */
+  private readonly open = new Map<string, { doc: SheetDocument; panel: vscode.WebviewPanel }>();
   static readonly viewType = "sheetEditor.grid";
 
   private readonly _onDidChangeCustomDocument = new vscode.EventEmitter<
@@ -307,7 +461,14 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     updateMatContext();
     const viewStateSub = panel.onDidChangeViewState(updateMatContext);
 
+    // Another program (Data Wrangler, Excel, a script) may rewrite the file while it is open here.
+    this.open.set(doc.uri.toString(), { doc, panel });
+    const diskSub = watchFile(doc.uri, () => void this.diskChanged(doc, panel));
+
     panel.onDidDispose(() => {
+      // Only this panel's entry: another panel may have opened the same file since.
+      if (this.open.get(doc.uri.toString())?.panel === panel) this.open.delete(doc.uri.toString());
+      diskSub.dispose();
       messageSub.dispose();
       modelSub.dispose();
       viewStateSub.dispose();
@@ -449,6 +610,128 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       },
     });
     doc.notifyModelChanged();
+  }
+
+  /**
+   * The file changed on disk. With no unsaved edits the sheet reloads; with unsaved edits (or an
+   * edit that arrives while the file is read) the user chooses, once per version on disk. A file
+   * that is mid-write or locked is read again once a second later, then the user is told.
+   */
+  async diskChanged(doc: SheetDocument, panel: vscode.WebviewPanel, retry = true): Promise<void> {
+    const name = path.basename(doc.uri.path);
+    const at = doc.currentEditId();
+    let bytes: Uint8Array;
+    try {
+      bytes = await vscode.workspace.fs.readFile(doc.uri);
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === "FileNotFound" || code === "ENOENT") return; // moved or deleted
+      this.unreadable(doc, panel, name, retry);
+      return;
+    }
+    const hash = hashOf(bytes);
+    // This document's own save, a version already kept over, or one already asked about.
+    if (hash === doc.diskHash || hash === doc.keptHash || hash === doc.askedHash) return;
+    if (!doc.isDirty) {
+      try {
+        if (doc.loadFromDisk(bytes, at)) {
+          vscode.window.setStatusBarMessage(`Reloaded "${name}": it changed on disk.`, 4000);
+          return;
+        }
+        // An edit arrived while the file was read: keep it and ask.
+      } catch {
+        this.unreadable(doc, panel, name, retry);
+        return;
+      }
+    }
+    doc.askedHash = hash;
+    const choice = await vscode.window.showWarningMessage(
+      `"${name}" was changed on disk by another program, and you have unsaved edits here. ` +
+        "Load the version on disk (your edits are dropped), or keep your edits (saving writes them over that version)?",
+      "Load from Disk",
+      "Keep My Edits",
+    );
+    if (choice === "Keep My Edits") {
+      doc.keptHash = hash;
+    } else if (choice === "Load from Disk") {
+      await this.loadFromDisk(doc, panel, name);
+    }
+  }
+
+  /** Load from Disk: the sheet reloads itself, then File: Revert clears VS Code's unsaved mark. */
+  private async loadFromDisk(doc: SheetDocument, panel: vscode.WebviewPanel, name: string): Promise<void> {
+    try {
+      doc.loadFromDisk(await vscode.workspace.fs.readFile(doc.uri), doc.currentEditId());
+    } catch (err) {
+      void vscode.window.showWarningMessage(
+        `"${name}" could not be read, so your edits were kept: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
+    }
+    // Revert reads the same bytes again, so the model and its undo steps stay as just loaded.
+    if (await this.activate(panel)) {
+      await vscode.commands.executeCommand("workbench.action.files.revert");
+    } else {
+      void vscode.window.showInformationMessage(
+        `Loaded "${name}" from disk. Its tab may still show unsaved changes; File: Revert on that tab clears the mark.`,
+      );
+    }
+  }
+
+  /** The changed file could not be read or parsed: once more a second later, then say so. */
+  private unreadable(doc: SheetDocument, panel: vscode.WebviewPanel, name: string, retry: boolean): void {
+    if (retry) {
+      setTimeout(() => void this.diskChanged(doc, panel, false), 1000);
+      return;
+    }
+    void vscode.window.showWarningMessage(
+      `"${name}" changed on disk but could not be read (another program may still have it open). ` +
+        "The sheet shows the earlier version; saving asks before it replaces the file.",
+    );
+  }
+
+  /** Bring `panel` to the front and wait (up to a second) until it is the active editor. */
+  private async activate(panel: vscode.WebviewPanel): Promise<boolean> {
+    if (panel.active) return true;
+    panel.reveal();
+    for (let i = 0; i < 20 && !panel.active; i++) await new Promise((r) => setTimeout(r, 50));
+    return panel.active;
+  }
+
+  /**
+   * Open the sheet in Data Wrangler. Data Wrangler reads the file on disk, so unsaved edits are
+   * saved first or left out, as the user chooses.
+   */
+  async openInDataWrangler(uri?: vscode.Uri): Promise<void> {
+    const entry = uri
+      ? this.open.get(uri.toString())
+      : [...this.open.values()].find((e) => e.panel.active);
+    const target = uri ?? entry?.doc.uri;
+    if (!target) return;
+    if (!vscode.extensions.getExtension(DATA_WRANGLER)) {
+      void vscode.window.showWarningMessage("Data Wrangler is not installed.");
+      return;
+    }
+    if (entry?.doc.isDirty) {
+      const name = path.basename(target.path);
+      const choice = await vscode.window.showWarningMessage(
+        `"${name}" has unsaved edits. Data Wrangler reads the file on disk.`,
+        { modal: true },
+        "Save and Open",
+        "Open Saved Version",
+      );
+      if (!choice) return;
+      if (choice === "Save and Open") {
+        if (await this.activate(entry.panel)) await vscode.commands.executeCommand("workbench.action.files.save");
+        // The save was cancelled (a question answered no): open nothing.
+        if (entry.doc.isDirty) return;
+      }
+    }
+    try {
+      await vscode.commands.executeCommand("vscode.openWith", target, DATA_WRANGLER_EDITOR);
+    } catch (err) {
+      void vscode.window.showWarningMessage(`Data Wrangler could not open the file: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   saveCustomDocument(doc: SheetDocument): Thenable<void> {

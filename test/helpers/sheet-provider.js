@@ -45,31 +45,85 @@ class EventEmitter {
   }
 }
 
-const fake = { warnings: [], answers: [] };
+const fake = {
+  warnings: [],
+  answers: [],
+  /** Answers for the next non-modal messages with buttons, in order; undefined dismisses. */
+  toastAnswers: [],
+  /** Every file watcher created: { folder, glob, change, create } with change/create EventEmitters. */
+  watchers: [],
+  /** Status bar messages shown. */
+  status: [],
+  /** Every executeCommand call: [id, ...args]. */
+  commands: [],
+  /** Handlers a test installs for commands, by id. */
+  handlers: {},
+  /** Extensions a test marks as installed, by id. */
+  installed: new Set(),
+  /** Milliseconds each readFile waits after reading. */
+  readDelay: 0,
+  /** Information messages shown. */
+  infos: [],
+};
+
+class RelativePattern {
+  constructor(base, pattern) {
+    this.baseUri = base;
+    this.pattern = pattern;
+  }
+}
 
 const vscodeStub = {
   Uri,
   EventEmitter,
   workspace: {
     fs: {
-      readFile: async (u) => new Uint8Array(fs.readFileSync(u.fsPath)),
+      readFile: async (u) => {
+        // A test can make reads slow, to land an edit while one is in flight.
+        const bytes = new Uint8Array(fs.readFileSync(u.fsPath));
+        if (fake.readDelay) await new Promise((r) => setTimeout(r, fake.readDelay));
+        return bytes;
+      },
       writeFile: async (u, b) => fs.writeFileSync(u.fsPath, b),
       delete: async (u) => fs.unlinkSync(u.fsPath),
+      stat: async (u) => {
+        const st = fs.statSync(u.fsPath);
+        return { mtime: st.mtimeMs, size: st.size, type: 1 };
+      },
+    },
+    createFileSystemWatcher: (pattern) => {
+      const w = { folder: pattern.baseUri.fsPath, glob: pattern.pattern, change: new EventEmitter(), create: new EventEmitter(), disposed: false };
+      fake.watchers.push(w);
+      return { onDidChange: w.change.event, onDidCreate: w.create.event, dispose: () => (w.disposed = true) };
     },
   },
+  RelativePattern,
   window: {
     showWarningMessage: async (message, ...rest) => {
       const modal = typeof rest[0] === "object" && rest[0] !== null && rest[0].modal === true;
-      fake.warnings.push({ message, modal });
+      fake.warnings.push({ message, modal, items: rest.filter((x) => typeof x === "string") });
       // Modal questions are answered "yes" (the action button) unless a test queued another answer.
-      if (!modal) return undefined;
+      if (!modal) return fake.toastAnswers.shift();
       if (fake.answers.length > 0) return fake.answers.shift();
       return rest.find((x) => typeof x === "string");
     },
     terminals: [],
+    showInformationMessage: async (message) => {
+      fake.infos.push(message);
+      return undefined;
+    },
+    setStatusBarMessage: (text) => {
+      fake.status.push(text);
+      return { dispose() {} };
+    },
   },
-  commands: { executeCommand: async () => {} },
-  extensions: { getExtension: () => undefined },
+  commands: {
+    executeCommand: async (id, ...args) => {
+      fake.commands.push([id, ...args]);
+      if (fake.handlers[id]) return fake.handlers[id](...args);
+    },
+  },
+  extensions: { getExtension: (id) => (fake.installed.has(id) ? { id } : undefined) },
   env: {},
 };
 
@@ -125,9 +179,16 @@ async function open(bytes, name) {
       onDidReceiveMessage: onMessage.event,
     },
     active: true,
+    reveal() {
+      this.active = true;
+    },
     onDidChangeViewState: () => ({ dispose() {} }),
-    onDidDispose: () => ({ dispose() {} }),
+    onDidDispose: (f) => {
+      disposers.push(f);
+      return { dispose() {} };
+    },
   };
+  const disposers = [];
   await provider.resolveCustomEditor(doc, panel);
   // Undo pointer: VS Code undoes the newest step that has not been undone.
   let done = 0;
@@ -135,7 +196,13 @@ async function open(bytes, name) {
     file,
     doc,
     provider,
+    panel,
     posts,
+    edits,
+    /** Close the editor tab, as VS Code does. */
+    close() {
+      for (const f of disposers) f();
+    },
     async send(msg) {
       onMessage.fire(msg);
       await new Promise((r) => setImmediate(r));
@@ -166,4 +233,18 @@ function cleanup() {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
-module.exports = { open, cleanup, fake, workbook, tmp };
+/** Clear what the fake vscode recorded. */
+function resetFake() {
+  fake.warnings.length = 0;
+  fake.answers.length = 0;
+  fake.toastAnswers.length = 0;
+  fake.watchers.length = 0;
+  fake.status.length = 0;
+  fake.commands.length = 0;
+  fake.handlers = {};
+  fake.installed.clear();
+  fake.readDelay = 0;
+  fake.infos.length = 0;
+}
+
+module.exports = { open, cleanup, fake, resetFake, workbook, tmp, Uri: vscodeStub.Uri };
