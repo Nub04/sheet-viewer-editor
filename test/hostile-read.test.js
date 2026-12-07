@@ -354,6 +354,7 @@ test("short of free memory, a file that needs more is refused with a message tha
       message:
         'Sheet Editor cannot open "big.xlsx": reading it needs more memory than is free right now. It used more than 1,024 MB, ' +
         "the most a read may use while 1,800 MB are free. Close other programs and open it again. The file is unchanged.",
+      temporary: true,
     });
   } finally {
     wb.setReadLimits(DEFAULTS);
@@ -454,6 +455,69 @@ test("the host checks the form of the reader's answer, and the lengths and index
   assert.deepEqual(wb.receivedModel(fine.sent, new Uint8Array(4)).sheets[0].cells, [["a long text", "b"]]);
 });
 
+test("the host refuses an answer with more sheets than a workbook has, and lists longer than they can be, before it walks them", () => {
+  const { serialize } = require("v8");
+  const cap = 65535;
+  const sheet = (i) => ({ name: `S${i}`, cells: [], editable: true });
+  const sparse = (fill) => {
+    const a = [];
+    a[2 ** 32 - 2] = fill;
+    return a;
+  };
+  const noKept = { textAt: new Uint32Array(0), text: [], valueAt: new Uint32Array(0), valueText: [], value: new Float64Array(0), format: new Uint16Array(0), formats: [""], formulaAt: new Uint32Array(0), formulaFormat: new Uint16Array(0) };
+  const xlsx = (formulas) => ({ fileType: "xlsx", bytes: new Uint8Array(0), sheetNames: ["S"], sheetParts: [null], workbookPart: "", snapshot: [], formulas });
+  const cases = {
+    "one sheet more than the cap": { fileType: "xls", sheets: Array.from({ length: cap + 1 }, (_, i) => sheet(i)) },
+    "a list of formula texts of 4,294,967,295 sheets": { fileType: "xlsx", sheets: [sheet(0)], xlsx: xlsx(sparse(new Map())) },
+    "kept texts of 4,294,967,295": { fileType: "xls", sheets: [{ ...sheet(0), cells: [["a"]], kept: { width: 1, ...noKept, text: sparse("x") } }] },
+    "kept value texts of 4,294,967,295": { fileType: "xls", sheets: [{ ...sheet(0), cells: [["a"]], kept: { width: 1, ...noKept, valueText: sparse("x") } }] },
+    "kept formats of 4,294,967,295": { fileType: "xls", sheets: [{ ...sheet(0), cells: [["a"]], kept: { width: 1, ...noKept, formats: sparse("x") } }] },
+  };
+  const wrong = [];
+  for (const [what, model] of Object.entries(cases)) {
+    const answer = wb.readerAnswer({ reply: serialize({ model, strings: [] }) }, 256);
+    assert.ok(answer.sent, what);
+    const t = Date.now();
+    let error;
+    try {
+      wb.receivedModel(answer.sent, new Uint8Array(4));
+    } catch (err) {
+      error = err;
+    }
+    const ms = Date.now() - t;
+    if (!UNREADABLE.test(error?.message ?? "") || ms >= 1000) wrong.push(`${what}: ${error ? error.message : "taken"} after ${ms} ms`);
+  }
+  assert.deepEqual(wrong, []);
+  // At the cap, taken.
+  const most = wb.readerAnswer({ reply: serialize({ model: { fileType: "xls", sheets: Array.from({ length: cap }, (_, i) => sheet(i)) }, strings: [] }) }, 256);
+  assert.equal(wb.receivedModel(most.sent, new Uint8Array(4)).sheets.length, cap);
+  assert.equal(limitsTs.MAX_WORKBOOK_SHEETS, cap);
+});
+
+test("once the answer is whole, or refused, the host takes nothing more from that reader: no new size makes it make room", () => {
+  const { serialize } = require("v8");
+  const whole = serialize({ model: { fileType: "xls", sheets: [{ name: "S", cells: [["a"]], editable: true }] }, strings: [] });
+  const ends = {
+    "a whole answer": [{ replyBytes: whole.length }, { part: whole }],
+    "the heap limit": [{ limit: "heap" }],
+    "a part before its size": [{ part: whole }],
+    "a size that is not a count": [{ replyBytes: -1 }],
+  };
+  for (const [what, messages] of Object.entries(ends)) {
+    const parts = wb.replyParts(16);
+    let answer;
+    for (const m of messages) answer = parts(m);
+    assert.ok(answer !== undefined, `${what}: answered`);
+    // Messages already read from the channel still arrive after it is closed.
+    const external = process.memoryUsage().arrayBuffers;
+    const late = parts({ replyBytes: 12 * MB });
+    const grew = process.memoryUsage().arrayBuffers - external;
+    assert.ok(grew < 4 * MB, `${what}: ${Math.round(grew / MB)} MB made for a size given after the answer`);
+    assert.ok(late !== undefined && "error" in late, `${what}: a size after the answer is ${late === undefined ? "taken" : JSON.stringify(late)}`);
+    assert.ok(parts({ part: new Uint8Array(4) }) !== undefined, `${what}: a part after the answer is taken`);
+  }
+});
+
 test("a reader that sends anything but its answer ends the read with a plain error, at once, and the host goes on", async () => {
   await assert.rejects(wb.parseModel(small(), "xls", { readerFile: fakeReader("five.js", "process.send(5);") }), { message: UNREADABLE });
   const sparse = fakeReader("sparse.js", 'const row = []; row[2 ** 32 - 2] = "x"; answer({ fileType: "xls", sheets: [{ name: "S", cells: [row], editable: true }] });');
@@ -483,21 +547,25 @@ test("a formula crosses once for its cell, its formula cache and its formula tex
   await settled();
 });
 
-test("what a file can make the host take: just under the reply limit it opens within the stated bound, just over it is refused", async () => {
+test("what a file can make the host take: just under the reply limit it opens within the stated bound, just over it is refused", async (t) => {
   // Long text, as the readme measured it at full size: 243,000,000 characters raised the host's
   // peak by 633 MB, 2.6 times the text, and the open document held about the text in heap.
   // Here at 16 MB, with 1,800 and 1,900 cells of a 9,006-character shared formula: 16,200,000
-  // and 17,100,000 characters. The answer comes in parts (see readProcess.ts), whose buffers
-  // stay until the next collection, and at this size none runs while it comes in: up to the
-  // answer once more. Measured on Linux: 64 MB, against 55 MB when it came in one message;
-  // on macOS (CI) 77 MB. So 4.3 times the limit here.
+  // and 17,100,000 characters. The answer comes in parts of 256 KB (see readProcess.ts). Node
+  // joins each message with Buffer.concat and hands the part over as a view of it, so once the
+  // part is copied into the answer those buffers are garbage outside the heap, which V8 collects
+  // only when external memory crosses its own threshold: at 16 MB none runs while the answer
+  // comes in, and the host can hold about one more copy of the answer for a moment. So the
+  // bound is 2.6 times the limit, plus the limit, plus 24 MB. Measured on Linux: 64 MB, against
+  // 55 MB when the answer came in one message; on macOS (CI) 77 MB.
   // (Many short cells and formula cells cost the host more per MB sent; the cell cap and the
   // reader's heap limit bound them, as measured at full size in the readme.)
   const limits = { heapMb: 512, timeoutMs: 20000, replyMb: 16 };
   const under = await openFresh(books.sharedForm("upperSI", 1800), "under.xlsx", 60000, limits);
   assert.equal(under.error, undefined);
   assert.ok(under.opened);
-  assert.ok(under.peakGrewMb < 4.3 * 16 + 24, `the host's peak memory rose by ${Math.round(under.peakGrewMb)} MB`);
+  t.diagnostic(`just under the 16 MB reply limit the host's peak rose by ${under.peakGrewMb.toFixed(1)} MB (bound ${2.6 * 16 + 16 + 24} MB)`);
+  assert.ok(under.peakGrewMb < 2.6 * 16 + 16 + 24, `the host's peak memory rose by ${Math.round(under.peakGrewMb)} MB`);
   assert.ok(under.heldMb < 16 + 8, `the open document holds ${Math.round(under.heldMb)} MB of heap and outside it: ${JSON.stringify({ held: under.held, atOpen: under.atOpen })}`);
   assert.ok(under.held.externalMb < 4, `the open document holds ${Math.round(under.held.externalMb)} MB outside the heap: ${JSON.stringify({ held: under.held, atOpen: under.atOpen })}`);
   const over = await openFresh(books.sharedForm("upperSI", 1900), "over.xlsx", 60000, limits);
@@ -1088,6 +1156,58 @@ test("a reload cancelled in its notification keeps the sheet as it was, says so 
   assert.equal(sp.workbook.readState().running, false, "not read again");
   assert.equal(s.doc.model.sheets[0].cells[0][0], "1");
   assert.ok(!sp.fake.warnings.some((w) => !w.modal), JSON.stringify(sp.fake.warnings));
+  s.close();
+  s.doc.dispose();
+});
+
+test("Load from Disk cancelled in its notification is quiet: no error message, and the edits are kept", async () => {
+  const sp = require("./helpers/sheet-provider");
+  sp.resetFake();
+  await settled(5000, sp.workbook);
+  const s = await sp.open(small(), "cancel-load.xlsx");
+  const watcher = sp.fake.watchers.find((w) => w.folder === path.dirname(s.file) && !w.disposed);
+  await s.edit(0, 0, 0, "mine");
+  sp.fake.toastAnswers.push("Load from Disk");
+  fs.writeFileSync(s.file, books.sharedForm("farCell"));
+  watcher.change.fire(sp.Uri.file(s.file));
+  await until(() => sp.fake.progress.length === 1, 8000, "the notification");
+  const pid = sp.workbook.readState().pid;
+  sp.fake.progress[0].cancel();
+  await gone(pid, 5000);
+  await new Promise((r) => setTimeout(r, 500));
+  const told = sp.fake.warnings.filter((w) => !/you have unsaved edits/.test(w.message)).map((w) => w.message);
+  assert.deepEqual(told, [], "no message after the question");
+  assert.equal(s.doc.model.sheets[0].cells[0][0], "mine");
+  assert.equal(s.doc.isDirty, true);
+  s.close();
+  s.doc.dispose();
+});
+
+test("a new version on disk refused for want of free memory says how to read it again", async () => {
+  const sp = require("./helpers/sheet-provider");
+  sp.resetFake();
+  await settled(5000, sp.workbook);
+  const s = await sp.open(small(), "short-reload.xlsx");
+  const watcher = sp.fake.watchers.find((w) => w.folder === path.dirname(s.file) && !w.disposed);
+  // A reader that reaches its heap limit at once, as one that needs more than the memory free
+  // would: the reads of this provider fork the reader in its folder.
+  const reader = path.join(sp.tmp, "workbookReader.js");
+  const real = fs.readFileSync(reader);
+  fs.writeFileSync(reader, 'process.once("message", () => process.send({ limit: "heap" }));');
+  try {
+    sp.workbook.setReadLimits({ memory: machine(1800) });
+    fs.writeFileSync(s.file, books.sharedForm("upperSI", 10));
+    watcher.change.fire(sp.Uri.file(s.file));
+    await until(() => sp.fake.warnings.some((w) => !w.modal), 8000, "the message");
+  } finally {
+    fs.writeFileSync(reader, real);
+    sp.workbook.setReadLimits(DEFAULTS);
+  }
+  const told = sp.fake.warnings.map((w) => w.message);
+  assert.equal(told.length, 1, JSON.stringify(told));
+  assert.match(told[0], /needs more memory than is free right now\..* The sheet shows the earlier version; saving asks before it replaces the file\. To read it once more memory is free, use File: Revert, or close the file and open it again\.$/);
+  assert.equal(s.doc.model.sheets[0].cells[0][0], "1");
+  await settled(5000, sp.workbook);
   s.close();
   s.doc.dispose();
 });

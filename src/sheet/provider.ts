@@ -796,10 +796,13 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
           return;
         }
         if (err instanceof workbook().ReadRefused) {
-          // Too large or complex to read here: reading it again would end the same way.
+          // Too large or complex to read here: reading it again would end the same way. Short of
+          // free memory it may not, but it is still not read again for another event, which
+          // would refuse it again while memory stays short: the message says how to retry.
           doc.askedHash = hash;
+          const retryHow = err.temporary ? " To read it once more memory is free, use File: Revert, or close the file and open it again." : "";
           void vscode.window.showWarningMessage(
-            `"${name}" changed on disk, and the new version was not loaded. ${err.message} The sheet shows the earlier version; saving asks before it replaces the file.`,
+            `"${name}" changed on disk, and the new version was not loaded. ${err.message} The sheet shows the earlier version; saving asks before it replaces the file.${retryHow}`,
           );
           return;
         }
@@ -828,7 +831,8 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     try {
       await doc.loadFromDisk(await vscode.workspace.fs.readFile(doc.uri), doc.changeStamp(), true);
     } catch (err) {
-      if (doc.isClosed) return;
+      // Closed, or the read cancelled in its notification: the edits stay, and nothing needs saying.
+      if (doc.isClosed || isCancelled(err)) return;
       void vscode.window.showWarningMessage(
         `"${name}" could not be read, so your edits were kept: ${err instanceof Error ? err.message : String(err)}`,
       );

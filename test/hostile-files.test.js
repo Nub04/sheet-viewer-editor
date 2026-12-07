@@ -656,6 +656,18 @@ test("item 11: all the sheets of a workbook together show at most 20,000,000 cel
   assert.throws(() => wb.serializeModel(model), { message: /^Sheet Editor cannot save this workbook: the sheet "Big" is larger than the grid holds/ });
 });
 
+test("a workbook whose first cut sheet shows nothing says that sheet is not shown, not that part of it is", () => {
+  const full = { name: "Full", cells: [["a"]], editable: true, truncated: undefined };
+  const last = { name: "Last", cells: [], editable: true, truncated: "This sheet is not shown: it holds 1 row by 1 column." };
+  assert.equal(
+    wb.readOnlyReason({ fileType: "xlsx", sheets: [full, last] }),
+    'This workbook is read-only: its sheet "Last" is not shown, because the sheets before it take all the cells the grid holds, and a save would drop it.',
+  );
+  // A sheet that shows its first rows still says part of it is shown.
+  const part = { name: "Part", cells: [["a"]], editable: true, truncated: "This sheet is too large to edit here: only the first 1 of 2 rows are shown." };
+  assert.match(wb.readOnlyReason({ fileType: "xlsx", sheets: [part, last] }), /^This workbook is read-only: its sheet "Part" is too large to edit here\. Only part of it is shown, and a save would drop the rest\.$/);
+});
+
 test("item 11: in the editor, the sheets that are cut are named in one message", async () => {
   sheetEditor.resetFake();
   const s = await sheetEditor.open(threeSheets(), "three.xlsx");

@@ -100,9 +100,23 @@ type ReaderAnswer = { sent: SentModel } | { limit: "heap" | "reply" } | { error:
  * `{ replyBytes }`, the size of its serialized answer, then the answer in order in `{ part }`s
  * of at most REPLY_PART_BYTES. The function this gives takes each message and gives what
  * readerAnswer makes of the whole answer once its last part is in, undefined before. A size
- * over the reply limit is refused when it is given, before room is made for it.
+ * over the reply limit is refused when it is given, before room is made for it. Once it has
+ * given an answer (the whole one, or a refusal), every later message is refused at once:
+ * messages already read from the channel still arrive after the host closes it, and a new size
+ * then would make room for another answer.
  */
 export function replyParts(replyMb: number): (message: unknown) => ReaderAnswer | undefined {
+  let answered = false;
+  const take = replyTaker(replyMb);
+  return (message) => {
+    if (answered) return unreadable("it sent more after its answer");
+    const answer = take(message);
+    if (answer !== undefined) answered = true;
+    return answer;
+  };
+}
+
+function replyTaker(replyMb: number): (message: unknown) => ReaderAnswer | undefined {
   let reply: Uint8Array | undefined;
   let got = 0;
   return (message) => {
@@ -160,9 +174,14 @@ export class ReadCancelled extends Error {
  * limit, or the reply limit. Reading the same bytes again would end the same way.
  */
 export class ReadRefused extends Error {
+  /**
+   * `temporary` when the heap limit was lowered because little memory was free: the same file
+   * may read once more memory is free.
+   */
   constructor(
     message: string,
     readonly limit: "heap" | "time" | "reply",
+    readonly temporary = false,
   ) {
     super(message);
     this.name = "ReadRefused";
@@ -365,6 +384,7 @@ function start(read: Read): void {
           `Sheet Editor cannot open ${name}: reading it needs more memory than is free right now. It used more than ${countText(heapMb)} MB, ` +
             `the most a read may use while ${countText(memory.availableMb ?? 0)} MB are free. Close other programs and open it again. The file is unchanged.`,
           "heap",
+          true,
         )
       : tooLarge(`reading it needed more than ${countText(heapMb)} MB of memory`, "heap");
   const file = read.options.readerFile ?? path.join(__dirname, "workbookReader.js");
@@ -392,6 +412,8 @@ function start(read: Read): void {
   child.stderr?.on("data", (chunk: Buffer) => (stderr = (stderr + chunk.toString("utf8")).slice(-8192)));
   const take = replyParts(replyMb);
   child.on("message", (message: unknown) => {
+    // Settled (answered, refused, aborted or timed out): nothing it sends now is taken in.
+    if (read.settled) return;
     const answer = take(message);
     if (answer === undefined) return;
     if ("sent" in answer) settle(read, answer.sent, true);

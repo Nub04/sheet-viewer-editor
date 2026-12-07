@@ -22,6 +22,15 @@ export const MAX_SHEET_CELLS = 20_000_000;
  */
 export const MAX_WORKBOOK_CELLS = 20_000_000;
 
+/**
+ * Most sheets a workbook the reader sends back may have; one with more is refused as an answer
+ * that could not be read. Excel limits the sheets of a workbook only by the memory it has, and
+ * SheetJS sets no limit, so this is a number no real workbook reaches. It bounds what the host
+ * walks before it takes an answer in: each sheet costs a few checks, and the cell caps above do
+ * not count a sheet with no cells. 65,535 empty sheets are taken in well under a second.
+ */
+export const MAX_WORKBOOK_SHEETS = 65_535;
+
 /** Most bytes one compressed .mat element may unpack to. */
 export const MAX_MAT_ELEMENT_BYTES = 512 * 1024 * 1024;
 
@@ -73,9 +82,11 @@ export const READ_TIME_MS = 120_000;
  * crosses once for its cell, its formula cache and its formula text (see workbook.ts's
  * sentModel). Measured on Node 26: the largest honest sheets send 79 MB (1,000,000 rows of
  * one formula), 109 MB (1,000,000 rows of four columns) and 123 MB (880,000 rows of twenty
- * columns of numbers), so this is 2.1 times the largest. A file built to send just under it
+ * columns of numbers), so this is 2.1 times the largest. Measured before the answer was sent
+ * in parts (see readProcess.ts), and to be measured again: a file built to send just under it
  * (261,000,000 characters) raised the host's peak by 816 to 823 MB while it was taken in,
- * which stopped the host for 430 ms, and the open file held 259 MB of the host's heap.
+ * which stopped the host for 430 ms, and the open file held 259 MB of the host's heap. With
+ * the answer in parts, the readme gives 633 MB and 241 MB for 243,000,000 characters.
  *
  * This limit bounds text, not the number of cells, and the host's cost is mostly per cell.
  * MAX_WORKBOOK_CELLS bounds the cells. Measured with the heap limit at 3,072 MB, as the

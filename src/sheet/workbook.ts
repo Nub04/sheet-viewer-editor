@@ -18,7 +18,7 @@ import {
   storedFormula,
 } from "./xlsxPatch";
 import { DATE_PART, ELAPSED, PLACES, SECONDS, TIME_PART, dateText } from "./dateText";
-import { MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, countText } from "./limits";
+import { MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_SHEETS, countText } from "./limits";
 import { ReadOptions, readInChild } from "./readProcess";
 
 export {
@@ -499,7 +499,12 @@ function gridSize(data: (XLSX.CellObject | undefined)[][], rows: number, width: 
  */
 export function readOnlyReason(model: Model): string | undefined {
   const cut = model.sheets.find((s) => s.truncated);
-  return cut && `This workbook is read-only: its sheet "${cut.name}" is too large to edit here. Only part of it is shown, and a save would drop the rest.`;
+  if (!cut) return undefined;
+  // A cut sheet with no rows shows nothing: the sheets before it took every cell the grid holds.
+  if (cut.cells.length === 0) {
+    return `This workbook is read-only: its sheet "${cut.name}" is not shown, because the sheets before it take all the cells the grid holds, and a save would drop it.`;
+  }
+  return `This workbook is read-only: its sheet "${cut.name}" is too large to edit here. Only part of it is shown, and a save would drop the rest.`;
 }
 
 /** Throws when a sheet of `sheets` shows only part of itself (see Sheet.truncated): a save would drop the rest. */
@@ -855,6 +860,8 @@ function checkSent(sent: SentModel): void {
   };
   const s = sent as unknown as Record<string, unknown>;
   if (!isObject(s) || !Array.isArray(s.strings) || !isObject(s.model) || !Array.isArray(s.model.sheets)) bad("it holds no model");
+  // Lengths before walks: a sparse list of billions of entries takes a minute to walk.
+  if ((s.model as { sheets: unknown[] }).sheets.length > MAX_WORKBOOK_SHEETS) bad(`it has more than ${countText(MAX_WORKBOOK_SHEETS)} sheets`);
   for (const t of sent.strings) if (typeof t !== "string") bad("a shared text is not text");
   const { model } = sent;
   if (!["xlsx", "xlsm", "xlsb", "xls", "ods"].includes(model.fileType)) bad("its file type is not one the reader reads");
@@ -884,9 +891,12 @@ function checkSent(sent: SentModel): void {
         !Number.isInteger(kept.width) ||
         kept.width < 1 ||
         ![kept.textAt, kept.valueAt, kept.value, kept.format, kept.formulaAt, kept.formulaFormat].every(typed) ||
-        ![kept.text, kept.valueText, kept.formats].every(texts) ||
+        ![kept.text, kept.valueText, kept.formats].every(Array.isArray) ||
+        // The lists' lengths against the typed arrays' (which hold their memory) before the lists are walked.
         kept.textAt.length !== kept.text.length ||
         kept.valueAt.length !== kept.valueText.length ||
+        kept.formats.length > kept.valueAt.length + kept.formulaAt.length + 1 ||
+        ![kept.text, kept.valueText, kept.formats].every(texts) ||
         kept.value.length !== kept.valueAt.length ||
         kept.format.length !== kept.valueAt.length ||
         kept.formulaFormat.length !== kept.formulaAt.length ||
@@ -899,7 +909,9 @@ function checkSent(sent: SentModel): void {
   }
   const xlsx = model.xlsx as unknown;
   if (xlsx !== undefined) {
-    if (!isObject(xlsx) || !Array.isArray(xlsx.formulas) || !xlsx.formulas.every((m) => m instanceof Map)) bad("its formula texts are not a list");
+    if (!isObject(xlsx) || !Array.isArray(xlsx.formulas) || xlsx.formulas.length > MAX_WORKBOOK_SHEETS || !xlsx.formulas.every((m) => m instanceof Map)) {
+      bad("its formula texts are not a list of at most one for each sheet");
+    }
   }
 }
 

@@ -305,6 +305,7 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   - A `.tar.gz` that unpacks past 512 MB is not previewed.
   - A zip-based file (workbooks, Word, PowerPoint, EPUB, XMind, `.zip`) whose
     directory claims more entries than the file can hold is refused as damaged.
+  - A workbook with more than 65,535 sheets is refused.
 - **Extract** skips any file that would be written through a symbolic link
   already in the chosen folder, and the message says how many were skipped.
 
@@ -327,11 +328,11 @@ Bitwise operators alone do not speed up much in JavaScript. The gains come from 
 
 Search matches are stored as one number per cell, `row * width + col`. It is plain arithmetic, not a bit shift, because an Excel address needs 34 bits and JavaScript bit operators work on 32. A test checks a key above 2^32.
 
-A 50,000-row `.xlsx` still peaks near 290 MB of process memory while SheetJS reads it. Since 0.5.6 that is the reader's own process: the extension host peaks near 134 MB, and about 25 MB stays in its heap while the file is open. These changes were tried and reverted because they made no measurable difference: numeric keys for the formula cache, one shared key string, the SheetJS `cellText` and `cellHTML` options, pre-sized `.mat` rows, and reading the workbook layout before the cells.
+A 50,000-row `.xlsx` still peaks near 290 MB of process memory while SheetJS reads it. Since 0.5.6 that is the reader's own process: the extension host peaked near 134 MB, and about 25 MB stayed in its heap while the file was open (measured before the reader sent its result back in parts; see below). These changes were tried and reverted because they made no measurable difference: numeric keys for the formula cache, one shared key string, the SheetJS `cellText` and `cellHTML` options, pre-sized `.mat` rows, and reading the workbook layout before the cells.
 
 ### Reading workbooks in a separate process (0.5.6)
 
-From 0.5.6 the `xlsx` library reads workbooks in a process of its own (see Size limits). Median of 5 opens through the editor on the same machine. The peaks are of each process; "together" is the largest sum of the two measured at the same moment.
+From 0.5.6 the `xlsx` library reads workbooks in a process of its own (see Size limits). Median of 5 opens through the editor on the same machine, measured on an earlier build of 0.5.6, before the reader sent its result back in parts; these figures are to be measured again. The peaks are of each process; "together" is the largest sum of the two measured at the same moment.
 
 | File | Open, in the host | Open, own process | Peak, in the host | Peak now: host / reader / together | Host after close, before / now |
 |------|------:|------:|------:|------:|------:|
