@@ -358,6 +358,69 @@ test("fix round 2, C: up to 16 bytes of NUL, tab, line feed, carriage return or 
   assert.equal(code(Buffer.concat([plain, Buffer.from("\nx")])), "invalid-package", "another byte");
 });
 
+/**
+ * A deck with a stored embedded workbook, `trailing` NUL bytes after its end record, and another
+ * end record, either at the end of the workbook's data ("data") or in an extra field of the last
+ * directory record ("directory"). That other record's comment length is set so that its comment,
+ * then `slack` more bytes, reach the end of the file (a negative slack: past it).
+ */
+function rivalEnd(where, slack, trailing = 8) {
+  const build = (commentLength) => {
+    const fake = Buffer.alloc(22);
+    fake.writeUInt32LE(0x06054b50, 0);
+    fake.writeUInt16LE(commentLength, 20);
+    const book = where === "data" ? Buffer.concat([Buffer.from("workbook bytes "), fake]) : Buffer.from("workbook bytes");
+    const entries = deckParts(false).map(([name, text]) => {
+      const raw = Buffer.from(text, "utf8");
+      const data = zlib.deflateRawSync(raw);
+      return { name, data, method: 8, crc: zlib.crc32(raw), local: [data.length, raw.length], cd: [data.length, raw.length] };
+    });
+    entries.push({
+      name: "ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx",
+      data: book,
+      method: 0,
+      crc: zlib.crc32(book),
+      local: [book.length, book.length],
+      cd: [book.length, book.length],
+      ...(where === "directory" ? { cdExtra: extraField(0x9999, fake) } : {}),
+    });
+    const z = rawEntries(entries);
+    // The workbook's data ends where the directory starts; its extra field ends the directory.
+    const fakeAt = where === "data" ? z.cdOff - 22 : z.cdOff + z.cdSize - 22;
+    return { bytes: Buffer.concat([z.body, rawEnd(z), Buffer.alloc(trailing)]), fakeAt };
+  };
+  const first = build(0);
+  const commentLength = first.bytes.length - slack - (first.fakeAt + 22);
+  assert.ok(commentLength >= 0 && commentLength <= 0xffff);
+  return build(commentLength);
+}
+/** Where a strict reader finds the end record: the last one whose comment ends exactly at the end of the file. */
+function strictEnd(bytes) {
+  for (let p = bytes.length - 22; p >= 0; p--) if (bytes.readUInt32LE(p) === 0x06054b50 && p + 22 + bytes.readUInt16LE(p + 20) === bytes.length) return p;
+  return -1;
+}
+
+test("fix round 3, 2: another end record whose comment, with up to 16 bytes after it, reaches the end of the file is refused, in an entry's data or in the directory", () => {
+  for (const where of ["data", "directory"]) {
+    // Eight NULs after the end record, which this reader accepts: a strict reader, which wants
+    // the comment to end at the end of the file, takes the other record instead.
+    const deck = rivalEnd(where, 0);
+    assert.equal(strictEnd(deck.bytes), deck.fakeAt, where);
+    assert.equal(code(deck.bytes), "invalid-package", `${where}: reaches the end`);
+    for (let slack = 1; slack <= 16; slack++) assert.equal(code(rivalEnd(where, slack).bytes), "invalid-package", `${where}: ${slack} bytes short`);
+    // No bytes after the end record: both reach the end; a reader that scans forward takes the other one.
+    assert.equal(code(rivalEnd(where, 0, 0).bytes), "invalid-package", `${where}: no trailing bytes`);
+  }
+  assert.match(lib.zipLayoutProblem(new Uint8Array(rivalEnd("data", 0).bytes)), /another end of central directory record whose comment reaches the end of the file/);
+});
+
+test("fix round 3, 2: another end record whose comment falls 17 bytes or more short of the end of the file, or runs past it, is still accepted", () => {
+  for (const where of ["data", "directory"]) {
+    for (const slack of [17, 20, 30]) assert.equal(code(rivalEnd(where, slack).bytes), undefined, `${where}: ${slack} bytes short`);
+    assert.equal(code(rivalEnd(where, -1).bytes), undefined, `${where}: one byte past the end`);
+  }
+});
+
 test("a zip with no entries is refused", () => {
   assert.equal(code(endRecord(0, 0, 0)), "invalid-package");
 });

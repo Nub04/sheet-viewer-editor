@@ -273,10 +273,17 @@ export function readZipLayout(bytes: Uint8Array): { entries: ZipEntry[] } | { pr
     if (!order[i].ends.includes(nextStart)) return fail("its zip has bytes between its entries that no entry accounts for");
   }
 
-  // Another end record signature is no rival inside an entry's data or inside the directory.
+  // Another end record signature is no rival inside an entry's data or inside the directory,
+  // unless its comment, with up to MAX_TRAILING bytes after it, reaches the end of the file: a
+  // reader that wants the comment to end exactly at the end of the file, or that takes the
+  // first record that ends there, could take that one, whatever bytes follow it.
   for (let q = bytes.indexOf(0x50); q !== -1 && q + 4 <= len; q = bytes.indexOf(0x50, q + 1)) {
     if (q === end || u32(q) !== END) continue;
     if (q > end) return fail("its zip has another end of central directory record in its comment or after it");
+    if (q + 22 <= len) {
+      const short = len - (q + 22 + u16(q + 20));
+      if (short >= 0 && short <= MAX_TRAILING) return fail("its zip has another end of central directory record whose comment reaches the end of the file");
+    }
     if (q >= directoryOffset && q + 4 <= directoryEnd) continue;
     // The last entry starting at or before q.
     let lo = 0;
