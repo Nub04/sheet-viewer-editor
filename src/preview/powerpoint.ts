@@ -432,7 +432,8 @@ function readRelationships(part: string, bytes: Uint8Array): PackageRelationship
       // Inside the package: a relative or "/"-rooted part name. Not "//host", "\\host",
       // "C:\..." or any "scheme:" (a drive letter reads as one too).
       const inside = !/^[\\/]{2}/.test(target.trim()) && !/^[a-z][a-z0-9+.-]*:/i.test(target.trim());
-      out.push({ part, id: attrs.Id ?? "", type: attrs.Type ?? "", target, external: !((mode === undefined || mode === "Internal") && inside) });
+      // The id trimmed, as usesOtherThanClick trims the values it compares with it.
+      out.push({ part, id: (attrs.Id ?? "").trim(), type: attrs.Type ?? "", target, external: !((mode === undefined || mode === "Internal") && inside) });
     },
     close() {
       depth--;
@@ -581,7 +582,8 @@ function usesOtherThanClick(bytes: Uint8Array, ids: Set<string>): boolean {
         depth++;
         if (used || CLICK_ELEMENTS.has(name)) return;
         for (const a of raw.matchAll(XML_ATTR)) {
-          if (a[1].includes(":") && !a[1].startsWith("xmlns:") && ids.has(decodeEntities(a[2] ?? a[3] ?? ""))) used = true;
+          // Trimmed: r:link=" rId9" may still name rId9 to PowerPoint.
+          if (a[1].includes(":") && !a[1].startsWith("xmlns:") && ids.has(decodeEntities(a[2] ?? a[3] ?? "").trim())) used = true;
         }
       },
       close() {

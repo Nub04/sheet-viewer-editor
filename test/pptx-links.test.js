@@ -157,6 +157,13 @@ test("an outside hyperlink used by a picture, not clicked, keeps the deck from P
   assert.equal(code(deck({ slideRels: outsideHyperlink, slideShapes: other })), "external-links");
 });
 
+test("relationship ids are compared trimmed on both sides (fix round 1, item 6)", () => {
+  for (const id of [" rId9", "rId9 ", "&#9;rId9", "&#10;rId9&#32;"]) {
+    assert.equal(code(deck({ slideRels: outsideHyperlink, slideShapes: linkedPicture(id) })), "external-links", JSON.stringify(id));
+  }
+  assert.equal(code(deck({ slideRels: [{ ...outsideHyperlink[0], id: " rId9 " }], slideShapes: linkedPicture("rId9") })), "external-links");
+});
+
 test("an outside hyperlink used by hlinkClick or hlinkHover passes, and so does one no part uses", () => {
   assert.equal(code(deck({ slideRels: outsideHyperlink, slideShapes: clickLink("rId9") })), undefined);
   assert.equal(code(deck({ slideRels: outsideHyperlink, slideShapes: clickLink("rId9").replace("hlinkClick", "hlinkHover") })), undefined);
