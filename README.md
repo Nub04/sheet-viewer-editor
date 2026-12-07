@@ -231,12 +231,14 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   online video. Hyperlinks are allowed, since PowerPoint follows them only on a
   click. A deck is opened in PowerPoint only after PowerPoint reports that macros
   are off; otherwise its slide text is shown.
-- **Size limits:** these are far above what real files reach, and stop a small
-  file from making the extension hold gigabytes or stop responding.
-  - A sheet shows at most 20,000,000 cells. A sheet that states a larger used
-    range than it fills opens at the size of its cells. A sheet whose cells span
-    more opens with only its first rows, says so above the grid, and cannot be
-    saved, so the rows not shown stay in the file.
+- **Size limits:** these stop a small file from making the extension hold
+  gigabytes or stop responding.
+  - A sheet shows at most 20,000,000 cells, counted as the rows times the columns
+    of the box its cells span. A sheet that states a larger used range than it
+    fills opens at the size of its cells. A sheet whose cells span more opens with
+    only its first rows, says so above the grid, and cannot be saved, so the rows
+    not shown stay in the file. A stray value far down a wide sheet can do this:
+    one in the last row of a sheet 20 columns wide does.
   - A `.mat` variable of more than 20,000,000 cells is shown read-only, and a
     compressed `.mat` element that unpacks past 512 MB is listed as unreadable.
     Both are kept unchanged when you save.
