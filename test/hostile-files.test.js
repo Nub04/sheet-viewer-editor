@@ -23,6 +23,49 @@ async function timed(fn) {
   return Date.now() - t;
 }
 
+const repo = path.join(__dirname, "..");
+const childTmp = fs.mkdtempSync(path.join(require("os").tmpdir(), "sve-hostile-"));
+test.after(() => fs.rmSync(childTmp, { recursive: true, force: true }));
+
+/**
+ * Runs `run` (the body of an async function that sees `bytes`, and whatever `setup` defined)
+ * in a new Node process, and gives what it returned or threw, how long it took and how far
+ * that process's peak memory rose while it ran. Peak memory is one high-water mark per
+ * process, so in this one it would be shared with every test before. On Linux the child
+ * reads VmHWM, the peak of its own memory: getrusage's maxRSS keeps the parent's peak
+ * across exec, which hid a 160 MB rise behind an earlier 600 MB one.
+ */
+function inFreshProcess(bytes, setup, run) {
+  const input = path.join(childTmp, `input-${process.hrtime.bigint()}`);
+  fs.writeFileSync(input, bytes);
+  const script = `
+const fs = require("fs");
+const { loadTs } = require(${JSON.stringify(path.join(__dirname, "helpers", "bundle.js"))});
+${setup}
+const bytes = new Uint8Array(fs.readFileSync(${JSON.stringify(input)}));
+const peakKb = () => {
+  try {
+    const m = /VmHWM:\\s+(\\d+) kB/.exec(fs.readFileSync("/proc/self/status", "utf8"));
+    if (m) return Number(m[1]);
+  } catch {}
+  return process.resourceUsage().maxRSS;
+};
+(async () => {
+  const before = peakKb();
+  const t = Date.now();
+  let result, error;
+  try { result = await (async () => { ${run} })(); } catch (e) { error = e instanceof Error ? e.message : String(e); }
+  const ms = Date.now() - t;
+  process.stdout.write(JSON.stringify({ result, error, ms, grewMb: (peakKb() - before) / 1024 }));
+})();`;
+  try {
+    return JSON.parse(require("child_process").execFileSync(process.execPath, ["-e", script], { cwd: repo, encoding: "utf8", timeout: 120000 }));
+  } finally {
+    fs.rmSync(input, { force: true });
+  }
+}
+const WORKBOOK = `const wb = require(${JSON.stringify(path.join(repo, "dist", "workbook.js"))});`;
+
 // ---------------------------------------------------------------------------
 // 2b. A zip whose end record claims far more entries than the file holds. fflate's
 // unzipSync walks that many records, so 98 bytes could keep the host busy for hours.
@@ -180,11 +223,12 @@ function gzipBomb(mb) {
 test("2c: a .tgz that unpacks past 512 MB is refused with a plain message, without holding all of it", async () => {
   const bomb = gzipBomb(640);
   assert.ok(bomb.length < 1024 * 1024, `bomb is ${bomb.length} bytes`);
-  const peakBefore = process.resourceUsage().maxRSS;
-  const ms = await timed(() =>
-    assert.rejects(archive.openArchive("tgz", undefined, async () => bomb), /unpacks to more than 512 MB, which is larger than the preview limit/),
+  const { error, ms, grewMb } = inFreshProcess(
+    bomb,
+    'const archive = loadTs("src/preview/archive.ts");',
+    'await archive.openArchive("tgz", undefined, async () => bytes); return "opened";',
   );
-  const grewMb = (process.resourceUsage().maxRSS - peakBefore) / 1024;
+  assert.match(error ?? "", /unpacks to more than 512 MB, which is larger than the preview limit/);
   assert.ok(ms < 3000, `took ${ms} ms`);
   // Unlimited, 640 MB of output peaked near 1.3 GB (the chunks and their join); stopped at 512 MB, near 525 MB.
   assert.ok(grewMb < 900, `peak memory grew by ${Math.round(grewMb)} MB`);
@@ -279,12 +323,9 @@ test("2d: a .mat element that unpacks past 512 MB is listed as unreadable, kept 
   // A cell array (shown read-only anyway) whose element unpacks to 640 MB.
   const bytes = compressedMat({ cls: 1, rows: 1, cols: 1, zeroMb: 640 });
   assert.ok(bytes.length < 1024 * 1024, `file is ${bytes.length} bytes`);
-  const peakBefore = process.resourceUsage().maxRSS;
-  let model;
-  const t = Date.now();
-  model = wb.parseModel(bytes, "mat");
-  const ms = Date.now() - t;
-  const grewMb = (process.resourceUsage().maxRSS - peakBefore) / 1024;
+  const { error, ms, grewMb } = inFreshProcess(bytes, WORKBOOK, 'wb.parseModel(bytes, "mat");');
+  assert.equal(error, undefined);
+  const model = wb.parseModel(bytes, "mat");
   assert.equal(model.sheets.length, 1);
   assert.equal(model.sheets[0].editable, false);
   assert.match(model.sheets[0].note, /unpacks to more than 512 MB\. It is kept unchanged when you save\./);
@@ -462,20 +503,14 @@ const SHOWN_ROWS = Math.floor(MAX_SHEET_CELLS / 16384);
 const NOTICE = /^Only the first 1,220 of 1,048,576 rows are shown: the grid holds at most 20,000,000 cells\. Sheet Editor will not save this workbook, so the rows not shown stay in the file\.$/;
 const REFUSED = /^Sheet Editor cannot save this workbook: the sheet "S" is larger than the grid holds and only part of it is shown, so a save would drop the rest\. The file was left unchanged\.$/;
 
-/** Runs fn and gives its result, the time it took and how far the process's peak memory rose. */
-function measured(fn) {
-  const peakBefore = process.resourceUsage().maxRSS;
-  const t = Date.now();
-  const value = fn();
-  return { value, ms: Date.now() - t, grewMb: (process.resourceUsage().maxRSS - peakBefore) / 1024 };
-}
-
 test("2a: the review's .xlsx, 1.4 KB that claims all 17 billion cells and holds none, opens at once as an empty sheet", () => {
   const bytes = xlsxWith(wholeSheet());
   assert.ok(bytes.length < 2000, `${bytes.length} bytes`);
-  const { value: model, ms, grewMb } = measured(() => wb.parseModel(bytes, "xlsx"));
+  const { error, ms, grewMb } = inFreshProcess(bytes, WORKBOOK, 'wb.parseModel(bytes, "xlsx");');
+  assert.equal(error, undefined);
   assert.ok(ms < 2000, `took ${ms} ms`);
   assert.ok(grewMb < 200, `peak memory grew by ${Math.round(grewMb)} MB`);
+  const model = wb.parseModel(bytes, "xlsx");
   const sheet = model.sheets[0];
   assert.equal(gridCells(sheet), 0);
   // No cell is left out, so there is no notice, and it saves.
@@ -495,11 +530,13 @@ test("2a: a dimension far past the cells a sheet holds shows exactly those cells
 });
 
 test("2a: real cells at A1 and XFD1048576 open truncated, with a notice, in bounded time and memory", () => {
-  const { value: model, ms, grewMb } = measured(() => wb.parseModel(cornerCells(), "xlsx"));
-  // Measured alone: under 200 ms, and peak memory about 165 MB above the start, nearly all of
-  // it the grid's 20,000,000 cells. Before the fix it ran out of memory.
+  const { result, ms, grewMb } = inFreshProcess(cornerCells(), WORKBOOK, 'const m = wb.parseModel(bytes, "xlsx"); return m.sheets[0].cells.length;');
+  assert.equal(result, SHOWN_ROWS);
+  // Measured: under 200 ms, and peak memory about 165 MB above the start, nearly all of it
+  // the grid's 20,000,000 cells. Before the fix it ran out of memory.
   assert.ok(ms < 5000, `took ${ms} ms`);
   assert.ok(grewMb < 600, `peak memory grew by ${Math.round(grewMb)} MB`);
+  const model = wb.parseModel(cornerCells(), "xlsx");
   const sheet = model.sheets[0];
   assert.ok(gridCells(sheet) <= MAX_SHEET_CELLS);
   assert.equal(sheet.cells.length, SHOWN_ROWS);
