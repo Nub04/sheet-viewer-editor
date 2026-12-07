@@ -228,7 +228,12 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   be read the way PowerPoint reads them. Both show their slide text, the first
   with the notice "This presentation links to outside files, so it is shown as
   text only." This includes decks with charts linked to a workbook and linked
-  online video. Hyperlinks are allowed, since PowerPoint follows them only on a
+  online video, decks with ActiveX controls or an Office add-in, and decks with
+  an object linked (not embedded) on a slide, layout or master; a deck with an
+  embedded object still opens. A deck whose zip could be read in more than one
+  way, for example with two central directories or with data before or after the
+  zip, counts as unreadable, and so does a part name with `.`, `..` or empty path
+  segments. Hyperlinks are allowed, since PowerPoint follows them only on a
   click. A deck is opened in PowerPoint only after PowerPoint reports that macros
   are off; otherwise its slide text is shown.
 - **Size limits:** these stop a small file from making the extension hold
@@ -236,14 +241,22 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   - A sheet shows at most 20,000,000 cells, counted as the rows times the columns
     of the box its cells span. A sheet that states a larger used range than it
     fills opens at the size of its cells. A sheet whose cells span more opens with
-    only its first rows, says so above the grid, and cannot be saved, so the rows
-    not shown stay in the file. A stray value far down a wide sheet can do this:
-    one in the last row of a sheet 20 columns wide does.
+    only its first rows and says so above the grid. Its workbook is then
+    read-only: no cell can be changed, and it is never saved, so the rows not
+    shown stay in the file. A stray value far down a wide sheet can do this: one
+    in the last row of a sheet 20 columns wide does.
   - A `.mat` variable of more than 20,000,000 cells is shown read-only, and a
     compressed `.mat` element that unpacks past 512 MB is listed as unreadable.
     Both are kept unchanged when you save.
   - A shared formula longer than Excel's 8,192 characters is not expanded for
     the cells that share it; they show the formula text the `xlsx` library reads.
+  - An `.xlsx` or `.xlsm` whose shared formulas would expand to more than
+    64,000,000 characters of formula text is refused with a message before it is
+    read. Each cell that shares a formula counts the formula's length plus 9 for
+    each cell reference in it, so a sheet of 1,000,000 rows that all share one
+    formula reaches the limit when that count is more than 64. A part of the
+    workbook that unpacks to more than 512 MB is refused too. `.xls` and `.xlsb`
+    are not checked this way.
   - A `.tar.gz` that unpacks past 512 MB is not previewed.
   - A zip-based file (workbooks, Word, PowerPoint, EPUB, XMind, `.zip`) whose
     directory claims more entries than the file can hold is refused as damaged.
