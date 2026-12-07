@@ -24,6 +24,7 @@ import {
   storedFormula,
 } from "./xlsxPatch";
 import { DATE_PART, ELAPSED, PLACES, SECONDS, TIME_PART, dateText } from "./dateText";
+import { MAX_SHEET_CELLS, countText } from "./limits";
 
 // The formula engine is plain JS shared with the webview; it sits next to
 // this file in dist/ and is not bundled.
@@ -57,6 +58,12 @@ export interface Sheet {
   cells: string[][];
   editable: boolean;
   note?: string;
+  /**
+   * Set when the sheet is larger than the grid holds (MAX_SHEET_CELLS) and only its
+   * first rows are shown: the notice that says so. Such a workbook is never saved,
+   * since the save would drop the rows not shown.
+   */
+  truncated?: string;
   /**
    * Formula cache: "row:col" -> [formula, value the file stored]. Lets the
    * grid show Excel's own result for functions the engine doesn't know, until
@@ -415,18 +422,70 @@ function retyped(text: string): boolean {
 }
 
 /**
- * The grid of a sheet read with `dense: true`: every row from row 1 to the
- * end of the used range, each as wide as the range from column A. Built from
- * the cells directly (not sheet_to_json, which turns date-formatted numbers
- * into local-time Dates). Also lists the cells a rewrite must keep (see
- * KeptCells), or none.
+ * The rows and columns of the grid for a used range of `rows` by `width`, no more
+ * than MAX_SHEET_CELLS. The range a file states can be far past its cells (a 1.4 KB
+ * file can claim all 17 billion), so a range over the limit shrinks to the cells
+ * there are; when those still span more, only the first rows are shown, and
+ * `truncated` says so.
  */
-function gridOf(ws: XLSX.WorkSheet, data: (XLSX.CellObject | undefined)[][], dates: DateTexts): { cells: string[][]; kept?: KeptCells } {
+function gridSize(data: (XLSX.CellObject | undefined)[][], rows: number, width: number): { rows: number; width: number; truncated?: string } {
+  if (rows * width <= MAX_SHEET_CELLS) return { rows, width };
+  // The last row and column that hold a value or a formula. Keys, not indexes: the rows are
+  // sparse arrays, and a walk over every index would take as long as the range claims.
+  let lastRow = -1;
+  let lastCol = -1;
+  for (const rk in data) {
+    const r = Number(rk);
+    if (!(r < rows)) continue;
+    const row = data[r];
+    for (const ck in row) {
+      const c = Number(ck);
+      const cell = row[c];
+      if (!(c < width) || !cell || (cell.v == null && !cell.f)) continue;
+      if (r > lastRow) lastRow = r;
+      if (c > lastCol) lastCol = c;
+    }
+  }
+  if (lastRow < 0) return { rows: 0, width: 1 };
+  const usedRows = lastRow + 1;
+  const usedCols = lastCol + 1;
+  if (usedRows * usedCols <= MAX_SHEET_CELLS) return { rows: usedRows, width: usedCols };
+  const shownCols = Math.min(usedCols, MAX_SHEET_CELLS);
+  const shownRows = Math.max(1, Math.floor(MAX_SHEET_CELLS / shownCols));
+  const what =
+    shownCols < usedCols
+      ? `the first ${countText(shownRows)} rows and ${countText(shownCols)} columns of ${countText(usedRows)} by ${countText(usedCols)}`
+      : `the first ${countText(shownRows)} of ${countText(usedRows)} rows`;
+  return {
+    rows: shownRows,
+    width: shownCols,
+    truncated: `Only ${what} are shown: the grid holds at most ${countText(MAX_SHEET_CELLS)} cells. Sheet Editor will not save this workbook, so the rows not shown stay in the file.`,
+  };
+}
+
+/** Throws when a sheet of `sheets` shows only part of itself (see Sheet.truncated): a save would drop the rest. */
+function refuseTruncated(sheets: readonly Sheet[]): void {
+  const cut = sheets.find((s) => s.truncated);
+  if (!cut) return;
+  throw new Error(
+    `Sheet Editor cannot save this workbook: the sheet "${cut.name}" is larger than the grid holds and only part of it is shown, so a save would drop the rest. The file was left unchanged.`,
+  );
+}
+
+/**
+ * The grid of a sheet read with `dense: true`: every row from row 1 to the
+ * end of the used range, each as wide as the range from column A, within the
+ * limit gridSize sets. Built from the cells directly (not sheet_to_json, which
+ * turns date-formatted numbers into local-time Dates). Also lists the cells a
+ * rewrite must keep (see KeptCells), or none.
+ */
+function gridOf(ws: XLSX.WorkSheet, data: (XLSX.CellObject | undefined)[][], dates: DateTexts): { cells: string[][]; kept?: KeptCells; truncated?: string } {
   const ref = ws["!ref"];
   if (!ref) return { cells: [] };
   const end = XLSX.utils.decode_range(ref).e;
-  const width = Math.max(1, end.c + 1);
-  const cells: string[][] = new Array(end.r + 1);
+  const size = gridSize(data, end.r + 1, Math.max(1, end.c + 1));
+  const { width, truncated } = size;
+  const cells: string[][] = new Array(size.rows);
   // Gathered in plain arrays, then kept in exact-size typed arrays.
   const textAt: number[] = [];
   const text: string[] = [];
@@ -442,7 +501,7 @@ function gridOf(ws: XLSX.WorkSheet, data: (XLSX.CellObject | undefined)[][], dat
     if (index === undefined) formats.set(z, (index = formats.size));
     return index;
   };
-  for (let r = 0; r <= end.r; r++) {
+  for (let r = 0; r < size.rows; r++) {
     // Sized up front: a pushed row keeps spare capacity for its whole life.
     const out: string[] = new Array(width);
     const row = data[r];
@@ -476,10 +535,11 @@ function gridOf(ws: XLSX.WorkSheet, data: (XLSX.CellObject | undefined)[][], dat
     }
     cells[r] = out;
   }
-  if (textAt.length + valueAt.length + formulaAt.length === 0) return { cells };
-  // Positions fit 32 bits unless the sheet is over 4 billion cells (Excel's limit is 2^34).
-  const At = (end.r + 1) * width <= 0xffffffff ? Uint32Array : Float64Array;
+  if (textAt.length + valueAt.length + formulaAt.length === 0) return truncated ? { cells, truncated } : { cells };
+  // Positions fit 32 bits unless the grid is over 4 billion cells (MAX_SHEET_CELLS keeps it far below).
+  const At = size.rows * width <= 0xffffffff ? Uint32Array : Float64Array;
   return {
+    ...(truncated ? { truncated } : {}),
     cells,
     kept: {
       width,
@@ -781,7 +841,7 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
     const ws = wb.Sheets[name];
     const data = denseRows(ws);
     // Starts at A1 even if the used range doesn't, so references stay right.
-    const { cells, kept } = gridOf(ws, data, dates);
+    const { cells, kept, truncated } = gridOf(ws, data, dates);
     const fc: Record<string, [string, unknown]> = {};
     const rawFormulas = new Map<string, string>();
     const setFormula = (r: number, c: number, text: string, cell: XLSX.CellObject | undefined) => {
@@ -792,12 +852,11 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
         cell?.t === "e" ? cell.w || "#VALUE!" : cell?.t === "n" && dateKind(cell.z as string | undefined) ? cellText(cell, dates) : cell?.v;
       fc[`${r}:${c}`] = [formula, stored];
     };
-    data.forEach((row, r) => {
-      if (!row || !cells[r]) return;
-      row.forEach((cell, c) => {
-        if (!cell || cell.f == null || cell.f === "" || c >= cells[r].length) return;
-        setFormula(r, c, String(cell.f), cell);
-      });
+    // Over the grid's rows and columns only: a row of the file can be longer than the grid
+    // (a cell past the used range), and a walk to its end could take far longer.
+    eachGridCell(data, cells, (cell, r, c) => {
+      if (cell.f == null || cell.f === "") return;
+      setFormula(r, c, String(cell.f), cell);
     });
     for (const [key, text] of sharedTexts[si] ?? []) {
       const [r, c] = key.split(":").map(Number);
@@ -813,14 +872,13 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
     }
     if (lineBreaks?.byText.size) {
       const byText = lineBreaks.byText;
-      data.forEach((row, r) =>
-        row?.forEach((cell, c) => {
-          if (cell?.t === "s" && cell.f == null && typeof cell.v === "string" && cells[r]?.[c] === cell.v && byText.has(cell.v)) cells[r][c] = byText.get(cell.v)!;
-        }),
-      );
+      eachGridCell(data, cells, (cell, r, c) => {
+        if (cell.t === "s" && cell.f == null && typeof cell.v === "string" && cells[r][c] === cell.v && byText.has(cell.v)) cells[r][c] = byText.get(cell.v)!;
+      });
     }
     const sheet: Sheet = { name, cells, editable: true, fc };
     if (kept) sheet.kept = kept;
+    if (truncated) sheet.truncated = truncated;
     return sheet;
   });
   // SheetJS holds the last shared-string table in a module variable until the next read.
@@ -836,6 +894,24 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
     model.xlsx = openedPackage(bytes, fileType, sheets, formulas, layout, layoutError);
   }
   return model;
+}
+
+/** Calls `fn` for each cell of `data` that is inside the grid `cells`. */
+function eachGridCell(
+  data: (XLSX.CellObject | undefined)[][],
+  cells: string[][],
+  fn: (cell: XLSX.CellObject, r: number, c: number) => void,
+): void {
+  const rows = Math.min(data.length, cells.length);
+  for (let r = 0; r < rows; r++) {
+    const row = data[r];
+    if (!row) continue;
+    const cols = Math.min(row.length, cells[r].length);
+    for (let c = 0; c < cols; c++) {
+      const cell = row[c];
+      if (cell) fn(cell, r, c);
+    }
+  }
 }
 
 /** The defined names of a workbook, without Excel's hidden filter ranges. */
@@ -881,7 +957,8 @@ function openedPackage(
     sheetParts: layout?.sheetParts ?? [],
     workbookPart: layout?.workbookPart ?? "",
     layoutError,
-    snapshot: sheets.map((s) => s.cells.map((row) => row.slice())),
+    // A truncated sheet is never saved (see Sheet.truncated), so it needs no copy to compare with.
+    snapshot: sheets.map((s) => (s.truncated ? [] : s.cells.map((row) => row.slice()))),
     formulas,
   };
 }
@@ -1604,6 +1681,7 @@ function rereadNote(bytes: Uint8Array, text: string, bom: boolean, model: Model,
 }
 
 export function serializeModel(model: Model): SerializeResult {
+  refuseTruncated(model.sheets);
   if (model.fileType === "mat" && model.mat) {
     const { file, sheetVars, original } = model.mat;
     const edited = new Map<MatVariable, MatEdit>();
@@ -2076,6 +2154,10 @@ function runsAsFormula(text: string): boolean {
  */
 export function retarget(model: Model, target: string, sheet = 0): Model {
   if (target === model.fileType || !FILE_TYPES.has(target)) return model;
+  // Refused before the values of a .csv are worked out: a .csv of a truncated sheet, or another
+  // format of a workbook that holds one, would drop the rows not shown.
+  const toText = (target === "csv" || target === "tsv") && model.fileType !== "csv" && model.fileType !== "tsv";
+  refuseTruncated(toText ? [model.sheets[sheet < model.sheets.length ? sheet : 0]] : model.sheets);
   if (target === "mat") {
     throw new Error("Sheet Editor cannot save this file as .mat. Save it as .xlsx or .csv instead.");
   }

@@ -275,7 +275,7 @@ test("a package with two entries of one name is rewritten with a warning, not pa
 // ------------------------------------------------------------ grid cell diff during an edit
 
 function bootGrid() {
-  const ids = ["grid-wrap", "grid", "tabs", "filename", "status", "search", "matches", "matlabBtn", "fx", "fname", "addRow", "addCol", "delRow", "delCol"];
+  const ids = ["grid-wrap", "grid", "tabs", "filename", "status", "search", "matches", "matlabBtn", "fx", "fname", "addRow", "addCol", "delRow", "delCol", "notice"];
   const dom = installDom({ ids, tags: { search: "input", fx: "input", matlabBtn: "button" } });
   window.SheetFormula = require("../dist/formula.js");
   loadTs("src/webview/grid.ts");

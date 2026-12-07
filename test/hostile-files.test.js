@@ -443,4 +443,99 @@ test("2e: the tokenizer reads every formula exactly as the old pattern did", () 
   }
 });
 
+// ---------------------------------------------------------------------------
+// 2a. Sheet size. The grid was built from the used range a sheet states: the review's
+// 1.4 KB .xlsx, whose <dimension> claims A1:XFD1048576, asked for 17 billion cells.
+// ---------------------------------------------------------------------------
+
+const { MAX_SHEET_CELLS } = loadTs("src/sheet/limits.ts");
+const sheetEditor = require("./helpers/sheet-provider.js");
+test.after(sheetEditor.cleanup);
+
+const gridCells = (sheet) => sheet.cells.reduce((n, row) => n + row.length, 0);
+const inline = (ref, text) => `<c r="${ref}" t="inlineStr"><is><t>${text}</t></is></c>`;
+/** The review's sheet, with the real cells given as [row number, cell XML] pairs. */
+const wholeSheet = (rows = []) => `<dimension ref="A1:XFD1048576"/><sheetData>${rows.map(([r, xml]) => `<row r="${r}">${xml}</row>`).join("")}</sheetData>`;
+/** A1 and XFD1048576: real cells in both corners, so the cells there are span the whole sheet. */
+const cornerCells = () => xlsxWith(wholeSheet([[1, inline("A1", "first")], [1048576, inline("XFD1048576", "last")]]));
+const SHOWN_ROWS = Math.floor(MAX_SHEET_CELLS / 16384);
+const NOTICE = /^Only the first 1,220 of 1,048,576 rows are shown: the grid holds at most 20,000,000 cells\. Sheet Editor will not save this workbook, so the rows not shown stay in the file\.$/;
+const REFUSED = /^Sheet Editor cannot save this workbook: the sheet "S" is larger than the grid holds and only part of it is shown, so a save would drop the rest\. The file was left unchanged\.$/;
+
+/** Runs fn and gives its result, the time it took and how far the process's peak memory rose. */
+function measured(fn) {
+  const peakBefore = process.resourceUsage().maxRSS;
+  const t = Date.now();
+  const value = fn();
+  return { value, ms: Date.now() - t, grewMb: (process.resourceUsage().maxRSS - peakBefore) / 1024 };
+}
+
+test("2a: the review's .xlsx, 1.4 KB that claims all 17 billion cells and holds none, opens at once as an empty sheet", () => {
+  const bytes = xlsxWith(wholeSheet());
+  assert.ok(bytes.length < 2000, `${bytes.length} bytes`);
+  const { value: model, ms, grewMb } = measured(() => wb.parseModel(bytes, "xlsx"));
+  assert.ok(ms < 2000, `took ${ms} ms`);
+  assert.ok(grewMb < 200, `peak memory grew by ${Math.round(grewMb)} MB`);
+  const sheet = model.sheets[0];
+  assert.equal(gridCells(sheet), 0);
+  // No cell is left out, so there is no notice, and it saves.
+  assert.equal(sheet.truncated, undefined);
+  wb.serializeModel(model);
+});
+
+test("2a: a dimension far past the cells a sheet holds shows exactly those cells, and saves as before", () => {
+  const bytes = xlsxWith(wholeSheet([[1, inline("A1", "a") + inline("C1", "c")], [3, inline("B3", "b")]]));
+  const model = wb.parseModel(bytes, "xlsx");
+  const sheet = model.sheets[0];
+  assert.deepEqual(sheet.cells, [["a", "", "c"], ["", "", ""], ["", "b", ""]]);
+  assert.equal(sheet.truncated, undefined);
+  sheet.cells[1][1] = "new";
+  const saved = wb.parseModel(wb.serializeModel(model).bytes, "xlsx");
+  assert.deepEqual(saved.sheets[0].cells, [["a", "", "c"], ["", "new", ""], ["", "b", ""]]);
+});
+
+test("2a: real cells at A1 and XFD1048576 open truncated, with a notice, in bounded time and memory", () => {
+  const { value: model, ms, grewMb } = measured(() => wb.parseModel(cornerCells(), "xlsx"));
+  // Measured alone: under 200 ms, and peak memory about 165 MB above the start, nearly all of
+  // it the grid's 20,000,000 cells. Before the fix it ran out of memory.
+  assert.ok(ms < 5000, `took ${ms} ms`);
+  assert.ok(grewMb < 600, `peak memory grew by ${Math.round(grewMb)} MB`);
+  const sheet = model.sheets[0];
+  assert.ok(gridCells(sheet) <= MAX_SHEET_CELLS);
+  assert.equal(sheet.cells.length, SHOWN_ROWS);
+  assert.equal(sheet.cells[0].length, 16384);
+  assert.equal(sheet.cells[0][0], "first");
+  assert.match(sheet.truncated, NOTICE);
+});
+
+test("2a: a truncated sheet is never saved, saved as another format or backed up as a save", () => {
+  const model = wb.parseModel(cornerCells(), "xlsx");
+  model.sheets[0].cells[0][1] = "edited";
+  assert.throws(() => wb.serializeModel(model), { message: REFUSED });
+  assert.throws(() => wb.serializeModel(wb.retarget(model, "ods")), { message: REFUSED });
+  assert.throws(() => wb.serializeModel(wb.retarget(model, "csv", 0)), { message: REFUSED });
+  // An .xlsx backup holds the original package: restored, the sheet is truncated again and still refused.
+  const restored = wb.parseModel(wb.backupBytes(model), "xlsx");
+  assert.equal(restored.sheets[0].cells[0][1], "edited");
+  assert.match(restored.sheets[0].truncated, NOTICE);
+  assert.throws(() => wb.serializeModel(restored), { message: REFUSED });
+});
+
+test("2a: in the editor a truncated sheet says so on open and in the grid, and Save leaves the file as it was", async () => {
+  sheetEditor.resetFake();
+  const bytes = cornerCells();
+  const s = await sheetEditor.open(bytes, "big.xlsx");
+  assert.ok(
+    sheetEditor.fake.warnings.some((w) => !w.modal && w.message.startsWith('"') && /Only the first 1,220 of 1,048,576 rows are shown/.test(w.message)),
+    JSON.stringify(sheetEditor.fake.warnings.map((w) => w.message)),
+  );
+  await s.send({ type: "ready" });
+  const init = s.posts.filter((m) => m.type === "init").pop();
+  assert.match(init.sheets[0].truncated, NOTICE);
+  await s.edit(0, 0, 1, "edited");
+  await assert.rejects(s.save(), { message: REFUSED });
+  assert.deepEqual(new Uint8Array(fs.readFileSync(s.file)), bytes);
+  s.close();
+});
+
 module.exports = { zip64CountBomb, timed };

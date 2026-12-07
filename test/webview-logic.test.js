@@ -393,7 +393,7 @@ test("HEIC: a reload frees the previous image handles, waiting for a draw still 
 
 /** Boot grid.ts on the fake DOM with the elements of the grid page. */
 function bootGrid(state) {
-  const ids = ["grid-wrap", "grid", "tabs", "filename", "status", "search", "matches", "matlabBtn", "fx", "fname", "addRow", "addCol", "delRow", "delCol"];
+  const ids = ["grid-wrap", "grid", "tabs", "filename", "status", "search", "matches", "matlabBtn", "fx", "fname", "addRow", "addCol", "delRow", "delCol", "notice"];
   const dom = installDom({ ids, tags: { search: "input", fx: "input", matlabBtn: "button" }, state });
   loadTs("src/webview/grid.ts");
   const $ = (id) => dom.document.getElementById(id);
@@ -494,6 +494,22 @@ test("grid search: hits already on screen are marked as soon as the search runs"
   dom.fire($("search"), "input");
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.deepEqual(marked(), [[1, 1]]);
+});
+
+test("grid: a sheet the host truncated shows its notice above the grid, and only on that sheet's tab", async () => {
+  const { $, init } = bootGrid({ active: 0 });
+  const notice = "Only the first 2 of 9 rows are shown.";
+  await init([
+    { name: "Big", cells: [["a"], ["b"]], editable: true, truncated: notice },
+    { name: "Small", cells: [["c"]], editable: true },
+  ]);
+  assert.equal($("notice").textContent, notice);
+  assert.notEqual($("notice").style.display, "none");
+  $("tabs").children[1].onclick();
+  assert.equal($("notice").style.display, "none");
+  $("tabs").children[0].onclick();
+  assert.equal($("notice").textContent, notice);
+  assert.notEqual($("notice").style.display, "none");
 });
 
 test("grid: the sheet on screen is reported on load and on each tab change, for Save As .csv", async () => {

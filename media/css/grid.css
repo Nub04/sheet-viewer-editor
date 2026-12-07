@@ -228,6 +228,13 @@ table.sheet td.match {
   opacity: 0.8;
   font-style: italic;
 }
+#notice {
+  flex: none;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--vscode-inputValidation-warningBackground, var(--vscode-editor-background));
+  color: var(--vscode-foreground);
+}
 #fbar {
   flex: none;
   min-height: 26px;

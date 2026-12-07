@@ -15,6 +15,8 @@ interface Sheet {
   cells: string[][];
   editable: boolean;
   note?: string;
+  /** Set when the host shows only the first rows of a sheet too large for the grid: the notice that says so. */
+  truncated?: string;
   fc?: Record<string, [string, unknown]>;
   /** Cells whose text is not what they hold (dates and error values): flat [row, col, value] triples, row-major. */
   kv?: number[];
@@ -64,6 +66,7 @@ const gridEl = document.getElementById("grid") as HTMLDivElement;
 const tabsEl = document.getElementById("tabs") as HTMLDivElement;
 const fileNameEl = document.getElementById("filename") as HTMLSpanElement;
 const statusEl = document.getElementById("status") as HTMLSpanElement;
+const noticeEl = document.getElementById("notice") as HTMLDivElement;
 const searchEl = document.getElementById("search") as HTMLInputElement;
 const matchesEl = document.getElementById("matches") as HTMLSpanElement;
 const matlabBtn = document.getElementById("matlabBtn") as HTMLButtonElement | null;
@@ -249,6 +252,8 @@ function showSheet(): void {
   fileNameEl.textContent = fileName;
   renderTabs();
   lastWindow = "";
+  noticeEl.textContent = s?.truncated ?? "";
+  noticeEl.style.display = s?.truncated ? "" : "none";
   if (!s) {
     gridEl.innerHTML = "";
     return;

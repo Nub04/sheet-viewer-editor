@@ -379,6 +379,10 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   async openCustomDocument(uri: vscode.Uri, ctx: vscode.CustomDocumentOpenContext): Promise<SheetDocument> {
     const doc = await SheetDocument.create(uri, ctx.backupId);
     doc.onDidChangeCustomDocument((e) => this._onDidChangeCustomDocument.fire(e));
+    // A sheet larger than the grid holds: said once here, and above the grid while it is on screen.
+    for (const s of doc.model.sheets) {
+      if (s.truncated) void vscode.window.showWarningMessage(`"${path.basename(uri.path)}", sheet "${s.name}": ${s.truncated}`);
+    }
     const stray = workbook().strayByteCount(doc.model);
     if (stray > 0) {
       // Not awaited: the editor should open while the message is up.
@@ -412,6 +416,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
           cells: s.cells,
           editable: s.editable,
           note: s.note,
+          truncated: s.truncated,
           fc: s.fc,
           kv: workbook().keptValues(s)?.kv,
           kf: workbook().keptFormulaKinds(s) ?? undefined,
@@ -772,6 +777,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     <span id="matches"></span>
     <span id="status"></span>
   </div>
+  <div id="notice" style="display:none"></div>
   <div id="fbar"><span id="fname"></span><span id="fxl">fx</span><input id="fx" type="text" spellcheck="false" placeholder="Value or formula, e.g. =SUM(A1:A5)" /></div>
   <div id="grid-wrap"><div id="grid"></div></div>
   <div id="tabs"></div>
