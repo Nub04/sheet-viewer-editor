@@ -93,3 +93,22 @@ test("a manifest item whose file is named like an Object.prototype member, and m
   assert.equal(book.resourceUrl("toString"), undefined);
   assert.equal(book.resourceUrl("hasOwnProperty"), undefined);
 });
+
+/** `zip` with the uncompressed size its directory declares for `name` set to `size`. */
+function declaring(zip, name, size) {
+  const b = Buffer.from(zip);
+  const sig = Buffer.from([0x50, 0x4b, 1, 2]);
+  for (let at = b.indexOf(sig); at >= 0; at = b.indexOf(sig, at + 4)) {
+    if (b.toString("utf8", at + 46, at + 46 + b.readUInt16LE(at + 28)) === name) b.writeUInt32LE(size, at + 24);
+  }
+  return new Uint8Array(b);
+}
+
+test("a book whose zip declares a part of more than 512 MB is refused before room is made for it, and an ordinary one opens as before", () => {
+  const bytes = epub([["ch1", "ch1.xhtml"]], ["ch1"]);
+  assert.equal(new Book(bytes, "fallback").spine.length, 1);
+  // fflate would make room for 600 MB for a chapter of 70 bytes.
+  assert.throws(() => new Book(declaring(bytes, "OEBPS/ch1.xhtml", 600 * 1024 * 1024), "fallback"), {
+    message: "This file cannot be read here: one of its parts unpacks to more than 512 MB.",
+  });
+});

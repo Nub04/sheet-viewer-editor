@@ -206,6 +206,142 @@ test("2b: a zip with data in front of it (a self-extractor, a script stub) still
 });
 
 // ---------------------------------------------------------------------------
+// Zip limits left from the first review: many directory records that point at one large
+// entry, and declared sizes with no limit (the .ods read and the EPUB preview).
+// ---------------------------------------------------------------------------
+
+/**
+ * A zip of one deflated entry, `raw` bytes of zeros, listed `records` times in its directory
+ * under names f0, f1, ... that all point at that one entry's data. The file is a few hundred
+ * KB at most; fflate would unpack the entry once for each record.
+ */
+function sharedEntryZip(raw, records) {
+  const zlib = require("zlib");
+  const data = zlib.deflateRawSync(Buffer.alloc(raw), { level: 9 });
+  const crc = zlib.crc32(Buffer.alloc(raw));
+  const name = Buffer.from("f0");
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(8, 8);
+  local.writeUInt32LE(crc, 14);
+  local.writeUInt32LE(data.length, 18);
+  local.writeUInt32LE(raw, 22);
+  local.writeUInt16LE(name.length, 26);
+  const dir = [];
+  for (let i = 0; i < records; i++) {
+    const n = Buffer.from(`f${i}`);
+    const r = Buffer.alloc(46);
+    r.writeUInt32LE(0x02014b50, 0);
+    r.writeUInt16LE(20, 4);
+    r.writeUInt16LE(20, 6);
+    r.writeUInt16LE(8, 10);
+    r.writeUInt32LE(crc, 16);
+    r.writeUInt32LE(data.length, 20);
+    r.writeUInt32LE(raw, 24);
+    r.writeUInt16LE(n.length, 28);
+    r.writeUInt32LE(0, 42);
+    dir.push(r, n);
+  }
+  const body = Buffer.concat([local, name, data]);
+  const cd = Buffer.concat(dir);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(records, 8);
+  end.writeUInt16LE(records, 10);
+  end.writeUInt32LE(cd.length, 12);
+  end.writeUInt32LE(body.length, 16);
+  return new Uint8Array(Buffer.concat([body, cd, end]));
+}
+
+/** `zip` with the uncompressed size its directory declares for `name` set to `size`: fflate makes room for that much. */
+function declaring(zip, name, size) {
+  const b = Buffer.from(zip);
+  for (let at = b.indexOf(Buffer.from([0x50, 0x4b, 1, 2])); at >= 0; at = b.indexOf(Buffer.from([0x50, 0x4b, 1, 2]), at + 4)) {
+    const n = b.toString("utf8", at + 46, at + 46 + b.readUInt16LE(at + 28));
+    if (n === name) b.writeUInt32LE(size, at + 24);
+  }
+  return new Uint8Array(b);
+}
+
+/** `mb` MB of zeros deflated, made a MB at a time so the test never holds them. */
+async function deflatedZeros(mb) {
+  const z = require("zlib").createDeflateRaw({ level: 9 });
+  const out = [];
+  z.on("data", (c) => out.push(c));
+  const done = new Promise((r) => z.on("end", r));
+  const chunk = Buffer.alloc(1 << 20);
+  for (let i = 0; i < mb; i++) if (!z.write(chunk)) await new Promise((r) => z.once("drain", r));
+  z.end();
+  await done;
+  return Buffer.concat(out);
+}
+
+/** A zip of one deflated entry `name` holding `data` (already deflated) that unpacks to `raw` bytes. */
+function oneEntryZip(name, data, raw) {
+  const n = Buffer.from(name);
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(8, 8);
+  local.writeUInt32LE(data.length, 18);
+  local.writeUInt32LE(raw, 22);
+  local.writeUInt16LE(n.length, 26);
+  const r = Buffer.alloc(46);
+  r.writeUInt32LE(0x02014b50, 0);
+  r.writeUInt16LE(20, 4);
+  r.writeUInt16LE(20, 6);
+  r.writeUInt16LE(8, 10);
+  r.writeUInt32LE(data.length, 20);
+  r.writeUInt32LE(raw, 24);
+  r.writeUInt16LE(n.length, 28);
+  const body = Buffer.concat([local, n, data]);
+  const cd = Buffer.concat([r, n]);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(cd.length, 12);
+  end.writeUInt32LE(body.length, 16);
+  return new Uint8Array(Buffer.concat([body, cd, end]));
+}
+
+const GUARD = `const guard = loadTs("src/zipGuard.ts");`;
+
+test("zip: eight directory records that point at one 32 MB entry are refused before it is unpacked even once", () => {
+  const bomb = sharedEntryZip(32 * 1024 * 1024, 8);
+  assert.ok(bomb.length < 64 * 1024, `${bomb.length} bytes`);
+  const run = inFreshProcess(bomb, GUARD, "const files = guard.unzipSync(bytes); return Object.keys(files).length;");
+  assert.ok(run.grewMb < 48, `the process's peak rose by ${Math.round(run.grewMb)} MB (${run.how}); ${JSON.stringify(run.result ?? run.error)}`);
+  assert.equal(run.error, "This file is damaged: two of its zip entries share their data.");
+  // Listing it unpacks nothing, so it lists as before.
+  const seen = [];
+  guard.unzipSync(bomb, { filter: (f) => (seen.push(f.name), false) });
+  assert.equal(seen.length, 8);
+});
+
+test("zip: an entry that unpacks to more than 512 MB is refused before room is made for it", async () => {
+  const raw = 520 * 1024 * 1024;
+  const bomb = oneEntryZip("big.bin", await deflatedZeros(520), raw);
+  assert.ok(bomb.length < 1024 * 1024, `${bomb.length} bytes`);
+  const run = inFreshProcess(bomb, GUARD, "const files = guard.unzipSync(bytes); return files['big.bin'].length;");
+  assert.ok(run.grewMb < 48, `the process's peak rose by ${Math.round(run.grewMb)} MB (${run.how}); ${JSON.stringify(run.result ?? run.error)}`);
+  assert.equal(run.error, "This file cannot be read here: one of its parts unpacks to more than 512 MB.");
+});
+
+test("zip: a call's budget bounds each entry and all it unpacks together, by the sizes declared; entries it skips are not counted", () => {
+  const zip = zipSync({ a: new Uint8Array(600), b: new Uint8Array(600), c: new Uint8Array(600) });
+  const budget = { entryBytes: 1000, totalBytes: 1500 };
+  assert.throws(() => guard.unzipSync(zip, undefined, budget), { message: /^This file cannot be read here: its parts unpack to more than [0-9.]+ MB together\.$/ });
+  assert.equal(Object.keys(guard.unzipSync(zip, { filter: (f) => f.name !== "c" }, budget)).length, 2);
+  assert.throws(() => guard.unzipSync(zip, undefined, { entryBytes: 500, totalBytes: 1e9 }), guard.ZipSizeError);
+  // A declared size counts, not the data: a record that claims 600 MB for 600 bytes is refused.
+  assert.throws(() => guard.unzipSync(declaring(zip, "b", 600 * 1024 * 1024)), { message: /one of its parts unpacks to more than 512 MB/ });
+  assert.equal(guard.unzipSync(declaring(zip, "b", 600 * 1024 * 1024), { filter: (f) => f.name === "a" }).a.length, 600);
+  assert.deepEqual(guard.ZIP_BUDGET, { entryBytes: 512 * 1024 * 1024, totalBytes: 1024 * 1024 * 1024 });
+});
+
+// ---------------------------------------------------------------------------
 // 2c. A .tar.gz that inflates far past the 512 MB preview limit (1 MB to 1 GB in the
 // review). gunzipSync had no output limit, so the host held all of it.
 // ---------------------------------------------------------------------------

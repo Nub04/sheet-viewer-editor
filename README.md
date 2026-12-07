@@ -305,6 +305,12 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   - A `.tar.gz` that unpacks past 512 MB is not previewed.
   - A zip-based file (workbooks, Word, PowerPoint, EPUB, XMind, `.zip`) whose
     directory claims more entries than the file can hold is refused as damaged.
+  - Every read of a zip-based file is held to the sizes its zip declares: one
+    part may unpack to at most 512 MB, and all the parts one read unpacks to at
+    most 1,024 MB together, a part listed more than once counted each time.
+    Previews of PowerPoint slide text keep their own lower limits. A zip whose
+    directory lists entries that share their data is refused as damaged. A
+    `.zip` that is only listed is not affected.
   - A workbook with more than 65,535 sheets is refused.
 - **Extract** skips any file that would be written through a symbolic link
   already in the chosen folder, and the message says how many were skipped.
