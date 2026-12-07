@@ -849,9 +849,9 @@ const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 /**
  * Throws unless `sent` has the form sentModel gives, with every length and index in range: at
  * most MAX_WORKBOOK_CELLS cells in all the grids, formula caches and formula texts at cells of
- * the grid, and the kept cells' arrays of matching lengths. Only a reader that does not run
- * the extension's own code could send another, so this is cheap rather than complete: it
- * looks at lengths, not at each cell (receivedModel checks each text index, and the cell of
+ * the grid, and the kept cells' arrays of matching lengths. The reader sends only this form,
+ * whatever the file holds, so this is cheap rather than complete: it looks at lengths, not
+ * at each cell (receivedModel checks each text index, and the cell of
  * each formula cache and formula text, as it unpacks them). Without it a 39-byte row of
  * 4,294,967,295 cells would hold the host for minutes.
  */

@@ -258,13 +258,17 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     the cells that share it; they show the formula text the `xlsx` library reads.
   - The `xlsx` library reads `.xlsx`, `.xlsm`, `.xlsb`, `.xls` and `.ods` files
     in a separate process, one file at a time, never in the extension host.
+    That process bounds the read's memory and time and keeps a crash out of the
+    editor. It runs with the same rights as VS Code and is not a sandbox.
     A read that has run or waited for 2 seconds shows a notification with the
     file's name, the file it waits for if it waits, and **Cancel**, which stops
-    that read or takes it out of the queue. A file that is not read (refused at
-    a limit below, not readable, or its read cancelled) opens as an editor that
-    says why in place of the grid, with **Read Again**. Nothing in it can be
-    edited or saved, and nothing reads the file again until you press that
-    button.
+    that read or takes it out of the queue. A file that is not read when it is
+    opened (refused at a limit below, not readable, or its read cancelled)
+    opens as an editor that says why in place of the grid, with **Read Again**.
+    Nothing in it can be edited or saved, and nothing reads the file again
+    until you press that button. A sheet restored from a backup whose read is
+    cancelled ends as a cancelled open. A reload that is cancelled leaves the
+    sheet as it was and says so in the status bar.
     That process may take 120 seconds. Its memory limit is a quarter of the
     machine's memory (or of a container's lower memory limit), between 1,024 MB
     and 3,072 MB. On Windows and Linux it is
@@ -321,7 +325,9 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     own lower limits. A `.zip` that is only listed is not affected. Extract
     skips a file of a `.zip`, `.7z` or `.rar` that needs more than 512 MB to
     read, writes the rest, and its message names what it skipped (each name cut
-    to 80 characters, with control and direction characters shown as "?").
+    to 80 characters, with control and direction characters shown as "?"). A
+    `.7z` or `.rar` file found larger than 512 MB as it is read, though listed
+    smaller, is skipped the same way.
     Extract reads a `.zip` in batches of up to 64 MB of files (a file larger
     than that is a batch of its own), and the 1,024 MB applies to each batch,
     not to the whole archive, so an archive of any total size extracts in
@@ -340,10 +346,16 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     4,000,000 rows of a 30-character shared formula (about 398 MB) and 27,000
     cells of a 9,006-character one (about 487 MB). Counting takes about as
     long as building the text would. Measured on 100,000 rows and scaled to
-    1,000,000, not run at that size: 0.4 to 0.7 seconds. A grid that edits make larger than the bound is
-    hidden with the reason, takes no edits, and comes back when an undo or redo
-    makes it fit. The previews of other files (archives, Word, PowerPoint) are
-    held to the same bound.
+    1,000,000, not run at that size: 0.4 to 0.7 seconds. A cell edit is sent
+    to the grid as a small change, so the grid stays shown and editable while
+    cell edits take it past the bound. It is hidden, with the reason, at the
+    next send of the whole sheet (a row or column inserted or deleted, the tab
+    shown again, a reload); it then takes no edits, and comes back when an undo
+    or redo makes it fit. A backup VS Code takes while a grid is hidden as too
+    large cannot be restored here: it is refused as too large to show, and the
+    file on disk is unchanged. The previews of other files (archives, Word,
+    PowerPoint) are held to the same bound, with their bytes counted as VS Code
+    sends them.
 - **Extract** skips any file that would be written through a symbolic link
   already in the chosen folder, and the message says how many were skipped.
 

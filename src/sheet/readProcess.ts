@@ -77,8 +77,10 @@ const unreadable = (why: string) => ({ error: `Sheet Editor could not read this 
  * model the reply limit, or the error it gives. The answer is `{ limit: "heap" }`, or, put
  * together by replyParts, `{ reply }` with a v8-serialized `{ model, strings }`, `{ error }` or
  * `{ replyOver: true }`.
- * The form is checked here and the model's in receivedModel (workbook.ts): only a reader that
- * does not run the extension's own code could send another, so this is cheap, not complete.
+ * The form is checked here and the model's in receivedModel (workbook.ts): the answer must have
+ * the shape the reader sends, so a file cannot make the host take in something else. The reader
+ * runs the extension's own code with VS Code's rights, not in a sandbox: this is no bound on
+ * what a reader that was taken over could make the host do.
  */
 export function readerAnswer(message: unknown, replyMb: number): ReaderAnswer {
   if (typeof message !== "object" || message === null) return unreadable("it is not an object");

@@ -10,6 +10,7 @@ import { isIndex, isObject, nonce } from "../util";
 import { hashOf, watchFile } from "./diskWatch";
 import { MAX_POST_CHARS, countText } from "./limits";
 import { jsonChars } from "../postSize";
+import { shownError, shownName, shownText } from "../shown";
 
 // SheetJS is ~500 KB, so it lives in dist/workbook.js and loads on first use.
 let workbookModule: typeof WorkbookModule | undefined;
@@ -79,7 +80,7 @@ function gridMessage(model: Model, uri: vscode.Uri) {
 function checkShowable(model: Model, uri: vscode.Uri): void {
   if (jsonChars(gridMessage(model, uri), postLimit) <= postLimit) return;
   throw new (workbook().ReadRefused)(
-    `Sheet Editor cannot open "${path.basename(uri.path)}": it is too large to show here (${gridTooLarge()}). The file is unchanged.`,
+    `Sheet Editor cannot open "${shownName(uri.path)}": it is too large to show here (${gridTooLarge()}). The file is unchanged.`,
     "grid",
   );
 }
@@ -101,7 +102,9 @@ function notRead(uri: vscode.Uri, err: unknown): { message: string; cancelled: b
  * with ReadCancelled when cancelled there or when `signal` aborts.
  */
 async function readWithProgress(uri: vscode.Uri, bytes: Uint8Array, signal: AbortSignal, reload?: ReloadRead): Promise<Model> {
-  const name = path.basename(uri.path);
+  // Cleaned (see shown.ts): the reader's refusals, the reading notification and the queue's
+  // "Waiting for" all carry it, and some are shown as notifications.
+  const name = shownName(uri.path);
   const own = new AbortController();
   const abort = () => own.abort();
   if (signal.aborted || reload?.replaced.signal.aborted) own.abort();
@@ -425,7 +428,8 @@ export class SheetDocument implements vscode.CustomDocument {
    */
   async confirmRewrite(kind: string, message: string, action: string): Promise<boolean> {
     if (this.accepted.has(kind)) return true;
-    const choice = await vscode.window.showWarningMessage(message, { modal: true }, action);
+    // The message can hold sheet names and the reader's words about the package: shown cleaned.
+    const choice = await vscode.window.showWarningMessage(shownText(message, Infinity), { modal: true }, action);
     if (choice !== action) return false;
     this.accepted.add(kind);
     return true;
@@ -438,7 +442,7 @@ export class SheetDocument implements vscode.CustomDocument {
   }
 
   async saveAs(target: vscode.Uri): Promise<void> {
-    if (this.unread) throw new Error(`"${path.basename(this.uri.path)}" was not read, so there is nothing to save.`);
+    if (this.unread) throw new Error(`"${shownName(this.uri.path)}" was not read, so there is nothing to save.`);
     const wb = workbook();
     const type = wb.fileTypeOf(target.path);
     const model = wb.FILE_TYPES.has(type) ? wb.retarget(this.model, type, this.activeSheet) : this.model;
@@ -508,7 +512,8 @@ export class SheetDocument implements vscode.CustomDocument {
   private async confirmCells(kind: string, note: CellNote): Promise<boolean> {
     const keys = this.unseen(kind, note);
     if (keys.length === 0) return true;
-    const choice = await vscode.window.showWarningMessage(`${note.text(keys)} Save anyway?`, { modal: true }, "Save anyway");
+    // Its cells are named with their sheets' names: shown cleaned (see shown.ts).
+    const choice = await vscode.window.showWarningMessage(`${shownText(note.text(keys), Infinity)} Save anyway?`, { modal: true }, "Save anyway");
     if (choice !== "Save anyway") return false;
     this.remember(kind, keys);
     return true;
@@ -519,7 +524,7 @@ export class SheetDocument implements vscode.CustomDocument {
     const keys = this.unseen(kind, note);
     if (keys.length === 0) return;
     this.remember(kind, keys);
-    void vscode.window.showWarningMessage(note.text(keys));
+    void vscode.window.showWarningMessage(shownText(note.text(keys), Infinity));
   }
 
   /** True when the file on disk is the version this document last read or wrote, or the user agrees to replace it. */
@@ -531,7 +536,7 @@ export class SheetDocument implements vscode.CustomDocument {
       return true; // gone or unreadable: writing it is what a save does
     }
     if (onDisk === this.diskHash || onDisk === this.keptHash) return true;
-    const name = path.basename(this.uri.path);
+    const name = shownName(this.uri.path);
     // Declined once already: auto-save would ask every few seconds, so stop quietly. The message
     // from that first answer offers the way out.
     if (onDisk === this.declinedHash) {
@@ -575,7 +580,7 @@ export class SheetDocument implements vscode.CustomDocument {
 
   async backup(destination: vscode.Uri): Promise<vscode.CustomDocumentBackup> {
     // Never dirty, so VS Code does not ask; a backup of nothing read must not restore as an edit.
-    if (this.unread) throw new Error(`"${path.basename(this.uri.path)}" was not read, so there is nothing to back up.`);
+    if (this.unread) throw new Error(`"${shownName(this.uri.path)}" was not read, so there is nothing to back up.`);
     // An .xlsx/.xlsm backup holds the original package and the cell text, so restoring it is exact
     // and later saves still keep the formatting. Other formats back up as a normal save.
     await vscode.workspace.fs.writeFile(destination, workbook().backupBytes(this.model));
@@ -627,12 +632,14 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     // A sheet larger than the grid holds: said once here, and above the grid while it is on screen.
     // Several (the sheets after the grid is full): one message names them.
     const cut = doc.model.sheets.filter((s) => s.truncated);
-    if (cut.length === 1) void vscode.window.showWarningMessage(`"${path.basename(uri.path)}", sheet "${cut[0].name}": ${cut[0].truncated}`);
+    // The file's and the sheets' names are shown cleaned (see shown.ts).
+    const fileName = shownName(uri.path);
+    if (cut.length === 1) void vscode.window.showWarningMessage(`"${fileName}", sheet "${shownText(cut[0].name, 80)}": ${cut[0].truncated}`);
     else if (cut.length > 1) {
-      const names = cut.slice(0, 5).map((s) => `"${s.name}"`);
+      const names = cut.slice(0, 5).map((s) => `"${shownText(s.name, 80)}"`);
       const list = cut.length > 5 ? `${names.join(", ")} and ${cut.length - 5} more` : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
       void vscode.window.showWarningMessage(
-        `"${path.basename(uri.path)}": ${cut.length} sheets are too large to edit here and are shown in part or not at all: ${list}. ` +
+        `"${fileName}": ${cut.length} sheets are too large to edit here and are shown in part or not at all: ${list}. ` +
           "The workbook is read-only, so what is not shown stays in the file. Each sheet says above the grid what it shows.",
       );
     }
@@ -640,12 +647,12 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     if (stray > 0) {
       // Not awaited: the editor should open while the message is up.
       void vscode.window.showWarningMessage(
-        `"${path.basename(uri.path)}" is UTF-8 except for ${stray === 1 ? "1 byte that is" : `${stray} bytes that are`} not valid UTF-8. ` +
+        `"${fileName}" is UTF-8 except for ${stray === 1 ? "1 byte that is" : `${stray} bytes that are`} not valid UTF-8. ` +
           "The grid shows each as \ufffd, and saving as CSV or TSV writes them back unchanged.",
       );
     } else if (workbook().mixedEncoding(doc.model)) {
       void vscode.window.showWarningMessage(
-        `"${path.basename(uri.path)}" is not clearly in one encoding: it holds bytes that are not UTF-8 and also characters that are. ` +
+        `"${fileName}" is not clearly in one encoding: it holds bytes that are not UTF-8 and also characters that are. ` +
           "It is shown as Windows-1252, so its UTF-8 characters may show as two or three letters, such as \"Ã©\" for \"é\". " +
           "Saving as CSV or TSV writes the text you did not edit back as the same bytes.",
       );
@@ -658,7 +665,8 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     panel.webview.options = { enableScripts: true, localResourceRoots: [media] };
     panel.webview.html = this.html(panel.webview, media);
 
-    const name = path.basename(doc.uri.path);
+    // As notifications show it (see shown.ts).
+    const name = shownName(doc.uri.path);
     /**
      * Whether the grid is hidden: its model was not sent (too large, or its post failed), so
      * what the webview holds is not the model. While it is, no edit from the webview is taken
@@ -673,7 +681,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     // fails too. Never an empty grid with no word.
     const failed = (err: unknown) => {
       hidden = true;
-      const message = `"${name}" could not be shown: ${err instanceof Error ? err.message : String(err)}. Close it and open it again.`;
+      const message = `"${name}" could not be shown: ${shownError(err)}. Close it and open it again.`;
       const warn = () => void vscode.window.showWarningMessage(message);
       try {
         void Promise.resolve(panel.webview.postMessage({ type: "unshown", message, readAgain: false })).then(undefined, warn);
@@ -804,7 +812,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     // A .mat cell takes only what its class can hold as typed; the grid shows the old value again.
     const problem = workbook().matCellProblem(doc.model, si, row, col, value);
     if (problem) {
-      void vscode.window.showWarningMessage(problem);
+      void vscode.window.showWarningMessage(shownText(problem, Infinity));
       if (row < sheet.cells.length && col < sheet.cells[row].length) doc.showCells({ sheet: si, updates: [[row, col, before]] });
       else doc.notifyModelChanged();
       return;
@@ -862,7 +870,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     if (block.length === 0) return;
     const problem = workbook().matPasteProblem(doc.model, si, row, col, block);
     if (problem) {
-      void vscode.window.showWarningMessage(problem);
+      void vscode.window.showWarningMessage(shownText(problem, Infinity));
       doc.notifyModelChanged();
       return;
     }
@@ -892,7 +900,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     if ((op === "delRow" || op === "delCol") && index === undefined) return;
     const problem = workbook().matOpProblem(doc.model, si, op);
     if (problem) {
-      void vscode.window.showWarningMessage(problem);
+      void vscode.window.showWarningMessage(shownText(problem, Infinity));
       return;
     }
     const probe = workbook().structuralStep(sheet.cells, op as StructuralOp, index);
@@ -902,7 +910,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       const what = op === "addRow" ? "Inserting a row" : op === "addCol" ? "Inserting a column" : op === "delRow" ? "Deleting a row" : "Deleting a column";
       const message =
         `${what} here moves cells that the original workbook cannot follow, so saving will rebuild ` +
-        `"${path.basename(doc.uri.path)}" from its cell values. ${workbook().rewriteNote(doc.model.fileType)} Continue?`;
+        `"${shownName(doc.uri.path)}" from its cell values. ${workbook().rewriteNote(doc.model.fileType)} Continue?`;
       if (!(await doc.confirmRewrite("rewrite", message, "Continue"))) return;
     }
     // The sheet may have changed while the question was open; plan the step on what is there now.
@@ -975,7 +983,8 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   private async look(doc: SheetDocument, panel: vscode.WebviewPanel): Promise<void> {
     // Not read: only its "Read again" reads it (see SheetDocument.unread).
     if (doc.unread) return;
-    const name = path.basename(doc.uri.path);
+    // As notifications show it (see shown.ts); the reload's messages, the question and the status bar take it from here.
+    const name = shownName(doc.uri.path);
     const reload = doc.reload;
     const at = doc.changeStamp();
     let bytes: Uint8Array;
@@ -1027,7 +1036,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         doc.askedHash = hash;
         const retryHow = err.temporary ? " To read it once more memory is free, close the file and open it again." : "";
         // Its reason, without the words of a refused open ("cannot open ...", "The file is unchanged.").
-        const why = err.message.replace(/^Sheet Editor cannot open (?:"[^"]*"|this file|this workbook): /, "").replace(/ The file is unchanged\.$/, "");
+        const why = shownText(err.message.replace(/^Sheet Editor cannot open (?:"[^"]*"|this file|this workbook): /, "").replace(/ The file is unchanged\.$/, ""), Infinity);
         void vscode.window.showWarningMessage(
           `"${name}" changed on disk, and Sheet Editor did not load the new version: ${why} The sheet shows the earlier version; saving asks before it replaces the file.${retryHow}`,
         );
@@ -1086,7 +1095,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       // Closed, or the read cancelled in its notification: the edits stay, and nothing needs saying.
       if (doc.isClosed || isCancelled(err)) return;
       void vscode.window.showWarningMessage(
-        `"${name}" could not be read, so your edits were kept: ${err instanceof Error ? err.message : String(err)}`,
+        `"${name}" could not be read, so your edits were kept: ${shownError(err)}`,
       );
       return;
     }
@@ -1141,7 +1150,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       return;
     }
     if (entry?.doc.isDirty) {
-      const name = path.basename(target.path);
+      const name = shownName(target.path);
       const choice = await vscode.window.showWarningMessage(
         `"${name}" has unsaved edits. Data Wrangler reads the file on disk.`,
         { modal: true },
@@ -1158,7 +1167,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     try {
       await vscode.commands.executeCommand("vscode.openWith", target, DATA_WRANGLER_EDITOR);
     } catch (err) {
-      void vscode.window.showWarningMessage(`Data Wrangler could not open the file: ${err instanceof Error ? err.message : String(err)}`);
+      void vscode.window.showWarningMessage(`Data Wrangler could not open the file: ${shownError(err)}`);
     }
   }
 

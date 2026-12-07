@@ -309,6 +309,26 @@ test("a failed Open is a notification and leaves the archive view alone", async 
   assert.deepEqual(notices, [["error", "../escape.txt is not in the archive."]]);
 });
 
+/** Checks that `message` shows outside text cleaned: no control, format or lone surrogate character, nothing that forms a link. */
+function assertClean(message) {
+  assert.doesNotMatch(message, /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u, "no control, direction or broken characters");
+  assert.doesNotMatch(message, /\[|\]/, "nothing that forms a link");
+}
+
+test("a failed Open shows the archive's error cleaned: a member's name with line breaks, direction marks or a link, cut by characters", async () => {
+  const zip = writeZip("hostile-open.zip", { "a.txt": strToU8("x") });
+  const { send } = await openPanel(zip);
+  await send({ type: "ready" });
+  notices.length = 0;
+  const hostile = "bidi\u202Etxt.exe\nsecond line [click](command:workbench.action.quit) " + "z".repeat(400) + "\ud83d";
+  await send({ type: "openEntry", path: hostile });
+  const [[kind, message]] = notices;
+  assert.equal(kind, "error");
+  assertClean(message);
+  assert.match(message, /^bidi\?txt\.exe\?second line \(click\)\(command:workbench\.action\.quit\) z+\.\.\.$/);
+  assert.ok([...message].length <= 300, `${[...message].length} characters`);
+});
+
 test("Extract of a folder selection writes the selected files", async () => {
   const zip = writeZip("c.zip", {
     "folder\\inner\\a.txt": strToU8("A"),
@@ -370,7 +390,9 @@ test("Extract's progress counts the files it skips, so the bar reaches its end",
   assert.ok(Math.abs(progressed.reduce((a, b) => a + b, 0) - 100) < 1e-9, `${progressed.reduce((a, b) => a + b, 0)}%`);
 });
 
-test("Extract's message shows the names it skipped cleaned: no control or direction characters, no link, at most 80 characters each", process.platform === "win32" ? { skip: "these names are not file names on Windows" } : {}, async () => {
+// It runs on Windows too: each name is declared larger than 512 MB, so it is skipped before
+// anything is written, and Extract's checks of the folder only look the names up.
+test("Extract's message shows the names it skipped cleaned: no control or direction characters, no link, at most 80 characters each", async () => {
   const hostile = ["bidi\u202Eexe.txt.bin", "line\nbreak.bin", "[click](command:workbench.action.quit).bin", "c".repeat(5000) + ".bin"];
   const files = Object.fromEntries(hostile.map((n) => [n, strToU8("b")]));
   const file = path.join(tmpRoot, "hostile-names.zip");
@@ -386,6 +408,20 @@ test("Extract's message shows the names it skipped cleaned: no control or direct
   assert.doesNotMatch(message, /\[|\]/, "nothing that forms a link");
   assert.ok(message.length < 500, `${message.length} characters`);
   assert.match(message, /bidi\?exe\.txt\.bin, line\?break\.bin, \(click\)\(command:workbench\.action\.quit\)\.bin and 1 more\.$/);
+});
+
+test("Extract's message cuts a long name by characters: a cut never leaves half of a character", async () => {
+  const long = "a".repeat(76) + "\u{1F600}" + "b".repeat(20) + ".bin";
+  const file = path.join(tmpRoot, "emoji-name.zip");
+  fs.writeFileSync(file, declaring(zipSync({ [long]: strToU8("b") }), [long], 600 * 1024 * 1024));
+  const { send, dir } = await openPanel(file);
+  pickedFolder = Uri.file(path.join(dir, "out-emoji"));
+  notices.length = 0;
+  await send({ type: "ready" });
+  await send({ type: "extract" });
+  const [[, message]] = notices;
+  assert.doesNotMatch(message, /\p{Cs}/u, "no half of a character");
+  assert.ok(message.endsWith(`: ${"a".repeat(76)}\u{1F600}....`), message);
 });
 
 const posixOnly = process.platform === "win32" ? { skip: "symbolic links need extra rights on Windows" } : {};

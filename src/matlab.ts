@@ -1,6 +1,7 @@
 // Integration with the official MATLAB extension: push the open .mat file into
 // a live MATLAB Command Window with load(...).
 import * as vscode from "vscode";
+import { shownName, shownText } from "./shown";
 
 const MATLAB_EXTENSION = "MathWorks.language-matlab";
 
@@ -66,11 +67,12 @@ export async function loadInMatlab(target?: vscode.Uri): Promise<void> {
   if (term) {
     term.show(true);
     term.sendText(command);
-    vscode.window.setStatusBarMessage(`Sent load(…) for ${baseName(uri)} to MATLAB`, 4000);
+    vscode.window.setStatusBarMessage(`Sent load(…) for ${shownName(baseName(uri))} to MATLAB`, 4000);
   } else {
     await vscode.env.clipboard.writeText(command);
     vscode.window.showWarningMessage(
-      `Couldn't find the MATLAB terminal. Copied \`${command}\` to your clipboard; paste it into the MATLAB Command Window.`,
+      // The command holds the file's path: shown cleaned (see shown.ts); the clipboard has it as it is.
+      `Couldn't find the MATLAB terminal. Copied \`${shownText(command, 500)}\` to your clipboard; paste it into the MATLAB Command Window.`,
     );
   }
 }

@@ -271,3 +271,56 @@ test("Read Again looks at the disk once it has read the file: a version written 
   assert.equal(s.posts.at(-1).type, "init");
   s.close();
 });
+
+// A file name that holds a direction override and a Markdown link (and, where the file system
+// allows it, a line break): every notification shows it cleaned (src/shown.ts).
+const HOSTILE = process.platform === "win32" ? "bidi‮txt.[click](https example).xlsx" : "bidi‮txt\nline.[click](command:workbench.action.quit).xlsx";
+
+/** Checks that `message` shows outside text cleaned: no control, format or lone surrogate character, nothing that forms a link. */
+function assertClean(message) {
+  assert.doesNotMatch(message, /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u, "no control, direction or broken characters");
+  assert.doesNotMatch(message, /\[|\]/, "nothing that forms a link");
+  assert.match(message, /bidi\?txt/);
+}
+
+test("a restored sheet whose read is refused fails its open with the file's name cleaned", async () => {
+  sp.resetFake();
+  await readsDone();
+  const dir = fs.mkdtempSync(path.join(sp.tmp, "hostile-open-"));
+  const file = path.join(dir, HOSTILE);
+  fs.writeFileSync(file, fx.buildWorkbook());
+  const backup = path.join(dir, "restored.backup");
+  fs.writeFileSync(backup, fx.buildWorkbook());
+  let error;
+  await withReader('send({ error: "Sheet Editor cannot open this workbook: a test refusal." });', () =>
+    sp.open(undefined, HOSTILE, { file, backupId: "file://" + backup }).then(
+      (s) => s.close(),
+      (err) => (error = err),
+    ),
+  );
+  assert.ok(error, "the open fails");
+  assertClean(error.message);
+  assert.match(error.message, /^Sheet Editor cannot open "bidi\?txt.*\.xlsx": a test refusal\.$/);
+  await readsDone();
+});
+
+test("a reload refused at a limit shows the file's name cleaned in its message", async () => {
+  sp.resetFake();
+  await readsDone();
+  const dir = fs.mkdtempSync(path.join(sp.tmp, "hostile-reload-"));
+  const file = path.join(dir, HOSTILE);
+  fs.writeFileSync(file, fx.buildWorkbook());
+  const s = await sp.open(undefined, HOSTILE, { file });
+  const watcher = sp.fake.watchers.find((w) => w.folder === dir && !w.disposed);
+  await withReader('process.send({ limit: "heap" });', async () => {
+    fs.writeFileSync(file, fx.buildWorkbook({ table: true }));
+    watcher.change.fire(sp.Uri.file(file));
+    for (let t = Date.now(); !sp.fake.warnings.some((w) => !w.modal) && Date.now() - t < 10000; ) await wait(20);
+  });
+  const told = sp.fake.warnings.filter((w) => !w.modal).map((w) => w.message);
+  assert.equal(told.length, 1, JSON.stringify(told));
+  assertClean(told[0]);
+  assert.match(told[0], /^"bidi\?txt.*\.xlsx" changed on disk, and Sheet Editor did not load the new version: it is too large or too complex to read here/);
+  s.close();
+  await readsDone();
+});

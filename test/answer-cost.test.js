@@ -1,8 +1,9 @@
 // What it costs the extension host to check and unpack the reader's answer (readerAnswer in
-// src/sheet/readProcess.ts, receivedModel in src/sheet/workbook.ts) stays within a small
-// multiple of the answer's size, for any answer the channel can carry: a reader that does not
-// run the extension's code could send any value v8 serializes. Each case runs in a new process,
-// which measures its own time and peak memory.
+// src/sheet/readProcess.ts, receivedModel in src/sheet/workbook.ts), measured on the answers
+// these tests build: a refused one at most 2 seconds and a peak rise of at most 10 times its
+// size plus 16 MB (assertRefusedCheaply). That is what these answers cost, not a bound for any
+// answer: the check is of the shape the reader sends, not a defence against a reader that was
+// taken over. Each case runs in a new process, which measures its own time and peak memory.
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");

@@ -134,12 +134,13 @@ export function countText(n: number): string {
  * take about 116,000,000 characters, 1,000,000 rows of one formula about 99,000,000, and
  * 20,000,000 short cells about 120,000,000.
  *
- * Why this number: VS Code serialises the message again on its way to the webview, where each
- * quote and backslash of the first JSON takes two characters. The bound is half of V8's
- * string limit of 536,870,888 characters, rounded to 256 MB: doubled it is 536,870,912, 24
- * characters past that limit, which only a message of nothing but quotes and backslashes
- * could reach. None is: a grid's message holds field names ("type", "sheets", "cells", ...)
- * of more than 24 characters that are neither, and its texts sit between quotes and commas (a
- * short cell "1" takes 4 characters, 2 of them quotes: 1.5 times its length the second time).
+ * Why this number: VS Code turns the message into JSON, then posts JSON.stringify([handle,
+ * that text]), with a 36-character id for the handle: 43 characters around the text, in which
+ * each quote and backslash of the text takes two. So the message's JSON may take at most half
+ * of V8's string limit of 536,870,888 characters, less 43. The bound is 1,024 characters
+ * under 256 MB: twice it, plus 43, is 536,868,907, 1,981 under that limit. (At 256 MB it was
+ * 536,870,955, past it; a message of nothing but quotes and backslashes would reach that, and
+ * a reviewer's largest real grid message at that bound came to 536,870,872, 16 under the
+ * limit.) The messages still say 256 MB.
  */
 export const MAX_POST_CHARS = 256 * 1024 * 1024 - 1024;

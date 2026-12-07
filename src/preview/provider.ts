@@ -9,6 +9,7 @@ import { extensionOf, isObject, nonce } from "../util";
 import { ZIP_BUDGET } from "../zipGuard";
 import { MAX_POST_CHARS, countText } from "../sheet/limits";
 import { postWithin } from "../postSize";
+import { shownError, shownName, shownText } from "../shown";
 import type * as DocxEdit from "../docx/edit";
 import { pptxModule, pptxResourceRoots, shutdownPptxSession, sweepPptxAtStartup } from "./pptxHost";
 import { isProcessAlive, sessionDir, sweepSessions } from "./sessionCache";
@@ -60,28 +61,12 @@ const IMAGE_MIME: Record<string, string> = {
 };
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+// Its message can hold a member's name or 7-Zip's own words: shown cleaned (see shown.ts).
 const showArchiveError = (err: unknown) => {
-  void vscode.window.showErrorMessage(errorText(err));
+  void vscode.window.showErrorMessage(shownError(err));
 };
 
 type Post = (msg: unknown) => Thenable<boolean>;
-
-/**
- * `text` as a notification shows it safely: control and format characters (line breaks,
- * direction overrides and marks, zero-width characters) become "?", and "[" and "]" become
- * "(" and ")", so nothing forms a Markdown link (VS Code's notifications run "[text](command:...)"
- * links); cut to `max` characters with "...".
- */
-function shownText(text: string, max: number): string {
-  const clean = text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "?").replace(/\[/g, "(").replace(/\]/g, ")");
-  return clean.length > max ? `${clean.slice(0, max - 3)}...` : clean;
-}
-
-/** An archive path as a notification names it: its last segment (the file's name), cleaned and cut to 80 characters (see shownText). */
-function shownName(entryPath: string): string {
-  const segments = entryPath.split(/[\\/]/).filter((x) => x !== "");
-  return shownText(segments[segments.length - 1] ?? entryPath, 80);
-}
 
 export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
   static readonly viewType = "sheetEditor.preview";
@@ -102,6 +87,8 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     panel.webview.html = this.html(panel.webview, media, kind);
 
     const name = uri.path.split("/").pop() || "";
+    // The name as notifications show it (see shown.ts).
+    const said = shownName(name);
     // Opened once, reopened after a failure or a change on disk. Each listing gets a
     // number, so a slow listing of an older version is never posted after a newer one.
     const archive = retryingOpener(() =>
@@ -181,21 +168,21 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
           return;
         }
         if (result === "closed") {
-          void vscode.window.showInformationMessage(`The preview of ${name} was closed, so its save can no longer be undone here.`);
+          void vscode.window.showInformationMessage(`The preview of ${said} was closed, so its save can no longer be undone here.`);
           return;
         }
         if (result === "changed") {
           void vscode.window.showWarningMessage(
-            `${name} no longer holds what this save wrote (another program or save has changed it since), so it was not overwritten.`,
+            `${said} no longer holds what this save wrote (another program or save has changed it since), so it was not overwritten.`,
           );
           return;
         }
         // A failed save can still be restored after its preview was closed; there is then nothing to reload.
-        if (docxPanelClosed) void vscode.window.showInformationMessage(`Restored the previous version of ${name}.`);
+        if (docxPanelClosed) void vscode.window.showInformationMessage(`Restored the previous version of ${said}.`);
         else await load();
       } catch (err) {
         void vscode.window
-          .showErrorMessage(`Could not restore ${name}: ${err instanceof Error ? err.message : String(err)}`, "Try again")
+          .showErrorMessage(`Could not restore ${said}: ${shownError(err)}`, "Try again")
           .then((choice) => {
             if (choice === "Try again") return restoreSave(ticket);
           });
@@ -226,7 +213,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
             const { ticket } = result;
             await post({ type: "docxSaved", ok: true });
             // Not awaited: the save is complete, and the offer to undo stays up while the user keeps working.
-            void vscode.window.showInformationMessage(`Saved ${name}.`, "Undo save").then((choice) => {
+            void vscode.window.showInformationMessage(`Saved ${said}.`, "Undo save").then((choice) => {
               if (choice === "Undo save") return restoreSave(ticket);
             });
             return;
@@ -236,7 +223,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
             if (ticket) {
               // The write failed part way and the previous bytes could not be put back: offer to restore them.
               void vscode.window
-                .showErrorMessage(`Saving ${name} failed partway: ${result.message}`, "Restore previous version")
+                .showErrorMessage(`Saving ${said} failed partway: ${shownText(result.message, 300)}`, "Restore previous version")
                 .then((choice) => {
                   if (choice === "Restore previous version") return restoreSave(ticket);
                 });
@@ -467,7 +454,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     let overwrite = true;
     if (existing > 0) {
       const choice = await vscode.window.showWarningMessage(
-        `${existing} of these files already exist in ${dest.path.split("/").pop()}.`,
+        `${existing} of these files already exist in ${shownName(dest.path)}.`,
         { modal: true },
         "Overwrite",
         "Skip existing",
@@ -511,7 +498,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
         `more than one read may hold here: ${tooLargeNames.map(shownName).join(", ")}${more > 0 ? ` and ${more} more` : ""}.`;
     }
     if (failed) {
-      skipped += ` ${failed} file${failed === 1 ? "" : "s"} could not be written (first error: ${shownText(firstError ?? "", 200)}).`;
+      skipped += ` ${failed} file${failed === 1 ? "" : "s"} could not be written (first error: ${shownText(firstError ?? "", 300)}).`;
     }
     const report = `Extracted ${written} file${written === 1 ? "" : "s"}.${skipped}`;
     if (failed || tooLarge) vscode.window.showWarningMessage(report);
