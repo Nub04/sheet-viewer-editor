@@ -221,6 +221,32 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   and video playback need **Edit in PowerPoint**. Password-protected decks are
   not sent to PowerPoint. ICNS entries stored as JPEG 2000 are skipped, and WOFF2
   fonts show their rendering but not their character list.
+- **PowerPoint and outside files:** PowerPoint may fetch a picture, video, sound
+  or linked object that a deck names outside itself, on a network share or a web
+  address, while it draws the slides. So a deck with any outside link other than
+  a hyperlink is not sent to PowerPoint, and neither is a deck whose parts cannot
+  be read the way PowerPoint reads them. Both show their slide text, the first
+  with the notice "This presentation links to outside files, so it is shown as
+  text only." This includes decks with charts linked to a workbook and linked
+  online video. Hyperlinks are allowed, since PowerPoint follows them only on a
+  click. A deck is opened in PowerPoint only after PowerPoint reports that macros
+  are off; otherwise its slide text is shown.
+- **Size limits:** these are far above what real files reach, and stop a small
+  file from making the extension hold gigabytes or stop responding.
+  - A sheet shows at most 20,000,000 cells. A sheet that states a larger used
+    range than it fills opens at the size of its cells. A sheet whose cells span
+    more opens with only its first rows, says so above the grid, and cannot be
+    saved, so the rows not shown stay in the file.
+  - A `.mat` variable of more than 20,000,000 cells is shown read-only, and a
+    compressed `.mat` element that unpacks past 512 MB is listed as unreadable.
+    Both are kept unchanged when you save.
+  - A shared formula longer than Excel's 8,192 characters is not expanded for
+    the cells that share it; they show the formula text the `xlsx` library reads.
+  - A `.tar.gz` that unpacks past 512 MB is not previewed.
+  - A zip-based file (workbooks, Word, PowerPoint, EPUB, XMind, `.zip`) whose
+    directory claims more entries than the file can hold is refused as damaged.
+- **Extract** skips any file that would be written through a symbolic link
+  already in the chosen folder, and the message says how many were skipped.
 
 ## Performance
 
