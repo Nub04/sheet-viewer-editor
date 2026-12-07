@@ -744,11 +744,20 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
    * The file changed on disk. With no unsaved edits the sheet reloads; with unsaved edits (or an
    * edit that arrives while the file is read) the user chooses, once per version on disk. A file
    * that is mid-write or locked is read again once a second later, then the user is told.
+   *
+   * A reload that does not load what it read (another reload loaded, the sheet saved, or an
+   * edit came while it read) looks at the disk again, so it ends with the sheet showing what is
+   * on disk, the user asked about it, or told why it was not loaded. The look reads the file and
+   * stops at once when the disk holds what the sheet shows, was asked about or kept over, or
+   * what another reload is reading; only otherwise does it parse. The bound: reads wait for each
+   * other, so a program that keeps writing makes the sheet parse one version after another, one
+   * at a time. Once it stops, a look parses only the last version, and a parse of it fails only
+   * when a load queued before it lands; so after the last write the sheet parses at most once
+   * per reload then waiting, plus once, and then stops.
    */
   async diskChanged(doc: SheetDocument, panel: vscode.WebviewPanel, retry = true): Promise<void> {
     const name = path.basename(doc.uri.path);
     const at = doc.changeStamp();
-    const base = doc.diskHash;
     let bytes: Uint8Array;
     try {
       bytes = await vscode.workspace.fs.readFile(doc.uri);
@@ -770,12 +779,13 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
           return;
         }
         if (doc.isClosed) return;
-        // The document saved (or loaded) another version while the file was read: that one is on
-        // disk now, and a change after it comes as a change of its own.
-        if (doc.diskHash !== base) return;
-        // An edit and its undo came and went: read the file again, as of now.
-        if (!doc.isDirty) return void this.diskChanged(doc, panel, retry);
-        // An edit arrived while the file was read: keep it and ask.
+        // Not loaded: another reload loaded a version, the sheet saved one, or an edit arrived
+        // while the file was read. Look at the disk again, as of now: it may hold a version
+        // newer than the one loaded or saved (a reload of it may have stopped for this one), and
+        // an edit is asked about against what is on disk, not what was read. Called here, before
+        // `finally` lets go of readingHash, so the look reads the file first and then sees it
+        // free.
+        return void this.diskChanged(doc, panel, retry);
       } catch (err) {
         if (doc.isClosed) return;
         if (isCancelled(err)) {
@@ -798,7 +808,6 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       } finally {
         if (doc.readingHash === hash) doc.readingHash = undefined;
       }
-      if (doc.isClosed) return;
     }
     doc.askedHash = hash;
     const choice = await vscode.window.showWarningMessage(

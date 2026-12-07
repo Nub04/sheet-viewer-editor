@@ -225,7 +225,9 @@ test("an edit made while the changed file is being read is kept, and the user is
   // The read starts when the burst settles; the edit lands while it is in flight.
   await wait(SETTLE + 80);
   await s.edit(0, 1, 0, "mine");
-  await wait(400);
+  // After the read, the disk is looked at again (slowly too) before the question.
+  for (let t = Date.now(); fake.warnings.length === 0 && Date.now() - t < 3000; ) await wait(20);
+  await wait(300);
   fake.readDelay = 0;
   assert.equal(s.doc.model.sheets[0].cells[1][0], "mine", "the edit is not wiped");
   assert.equal(s.doc.isDirty, true, "and still counts as unsaved");
@@ -249,10 +251,13 @@ function otherVersion(text = "other") {
 async function slowReload(s, otherVersion) {
   const { workbook } = require("./helpers/sheet-provider.js");
   const far = require("./helpers/hostile-books.js").sharedForm("farCell");
+  // The open's child may still be exiting: the other read must be the one that runs.
+  await readsDone();
   const blocker = workbook.parseModel(far, "xlsx", { timeoutMs: 1500 }).catch(() => {});
   fs.writeFileSync(s.file, otherVersion);
   watcherOf(s.file).change.fire(Uri.file(s.file));
-  await wait(SETTLE + 150);
+  // Polled, not a fixed wait: the reload's read starts once the burst settles and the file is read.
+  for (let t = Date.now(); workbook.readState().waiting < 1 && Date.now() - t < 3000; ) await wait(10);
   assert.equal(workbook.readState().waiting, 1, "the reload waits behind the other read");
   return async () => {
     await blocker;
@@ -286,13 +291,148 @@ test("a save while a changed file is read: the reload stops quietly, the sheet s
   resetFake();
   const s = await open(fx.buildWorkbook(), "save-during.xlsx");
   await s.send({ type: "ready" });
+  const reads = countReads();
   const done = await slowReload(s, otherVersion());
   await s.edit(0, 0, 0, "mine");
   await s.save();
   await done();
+  await readsDone();
+  assert.equal(reads(), 2, "the other read and the reload's, and no more: the file holds the save");
   assert.equal(s.doc.model.sheets[0].cells[0][0], "mine");
   assert.equal(s.doc.isDirty, false);
   assert.ok(!fake.warnings.some((w) => /you have unsaved edits/.test(w.message)), JSON.stringify(fake.warnings.map((w) => w.message)));
+});
+
+/**
+ * Counts the workbook reads that start from now on (each in a child process of its own), the
+ * other read in these tests included; returns a function that gives the count and stops counting.
+ */
+function countReads() {
+  const cp = require("child_process");
+  const fork = cp.fork;
+  let n = 0;
+  cp.fork = (...args) => {
+    n++;
+    return fork(...args);
+  };
+  return () => {
+    cp.fork = fork;
+    return n;
+  };
+}
+
+/** Waits until no read runs or waits, and then a little longer, so a look at the disk that follows has ended too. */
+async function readsDone() {
+  const { workbook } = require("./helpers/sheet-provider.js");
+  for (let quiet = 0, t = Date.now(); quiet < 30 && Date.now() - t < 20000; ) {
+    await wait(10);
+    quiet = workbook.readState().running || workbook.readState().waiting ? 0 : quiet + 1;
+  }
+  await wait(100);
+}
+
+/**
+ * Another program writes each of `versions` to `s.file`, more than the settle time apart, while
+ * a read of up to 1.5 s holds the reader: each version's reload waits behind it. `between` runs
+ * after the last version is written, while the reloads still wait.
+ */
+async function changesDuringRead(s, versions, between = async () => {}) {
+  const { workbook } = require("./helpers/sheet-provider.js");
+  const far = require("./helpers/hostile-books.js").sharedForm("farCell");
+  // The open's child may still be exiting: the other read must be the one that runs.
+  await readsDone();
+  const blocker = workbook.parseModel(far, "xlsx", { timeoutMs: 1500 }).catch(() => {});
+  for (const [i, bytes] of versions.entries()) {
+    fs.writeFileSync(s.file, bytes);
+    watcherOf(s.file).change.fire(Uri.file(s.file));
+    for (let t = Date.now(); workbook.readState().waiting < i + 1 && Date.now() - t < 3000; ) await wait(10);
+    assert.equal(workbook.readState().waiting, i + 1, `the reload of version ${i + 1} waits`);
+  }
+  await between();
+  await blocker;
+  await readsDone();
+}
+
+const sha1 = (bytes) => require("crypto").createHash("sha1").update(bytes).digest("hex");
+
+test("two changes while a clean sheet's reload waits: the sheet ends on the second, the one on disk", async (t) => {
+  resetFake();
+  const s = await open(fx.buildWorkbook(), "two-changes.xlsx");
+  await s.send({ type: "ready" });
+  const reads = countReads();
+  await changesDuringRead(s, [otherVersion("A"), otherVersion("B")]);
+  const n = reads();
+  t.diagnostic(`${n} reads`);
+  assert.equal(s.doc.model.sheets[0].cells[0][0], "B", "the sheet shows the version on disk");
+  assert.equal(s.doc.isDirty, false);
+  assert.equal(s.doc.diskHash, sha1(fs.readFileSync(s.file)));
+  assert.deepEqual(fake.warnings.map((w) => w.message), []);
+  // The other read; one per change; and one more for the look at the disk after the second's read found A loaded.
+  assert.ok(n <= 4, `${n} reads`);
+});
+
+test("two changes while a sheet's reload waits, and an edit before they are read: the user is asked once, about the second", async () => {
+  resetFake();
+  const s = await open(fx.buildWorkbook(), "two-dirty.xlsx");
+  await s.send({ type: "ready" });
+  const before = s.doc.model.sheets[0].cells[0][0];
+  const b = otherVersion("B");
+  fake.toastAnswers.push("Keep My Edits");
+  await changesDuringRead(s, [otherVersion("A"), b], () => s.edit(0, 0, 0, "mine"));
+  for (let t = Date.now(); fake.warnings.length === 0 && Date.now() - t < 3000; ) await wait(10);
+  await wait(200);
+  const asked = fake.warnings.filter((w) => /you have unsaved edits/.test(w.message));
+  assert.equal(asked.length, 1, JSON.stringify(fake.warnings.map((w) => w.message)));
+  assert.equal(s.doc.keptHash, sha1(b), "the answer is about the version on disk, B");
+  assert.equal(s.doc.model.sheets[0].cells[0][0], "mine", "the edit is kept");
+  assert.notEqual(before, "mine");
+  assert.equal(s.doc.isDirty, true);
+});
+
+test("three changes while a clean sheet's reload waits: the sheet ends on the third", async (t) => {
+  resetFake();
+  const s = await open(fx.buildWorkbook(), "three-changes.xlsx");
+  await s.send({ type: "ready" });
+  const reads = countReads();
+  await changesDuringRead(s, [otherVersion("A"), otherVersion("B"), otherVersion("C")]);
+  const n = reads();
+  t.diagnostic(`${n} reads`);
+  assert.equal(s.doc.model.sheets[0].cells[0][0], "C");
+  assert.equal(s.doc.isDirty, false);
+  assert.deepEqual(fake.warnings.map((w) => w.message), []);
+  assert.ok(n <= 5, `${n} reads`);
+});
+
+test("a program that keeps writing the file: the sheet reads one version after another, and ends on the last once it stops", async (t) => {
+  resetFake();
+  const s = await open(fx.buildWorkbook(), "writer.xlsx");
+  await s.send({ type: "ready" });
+  const { workbook } = require("./helpers/sheet-provider.js");
+  const reads = countReads();
+  const far = require("./helpers/hostile-books.js").sharedForm("farCell");
+  await readsDone();
+  const blocker = workbook.parseModel(far, "xlsx", { timeoutMs: 1500 }).catch(() => {});
+  const versions = 8;
+  // Every 400 ms, past the settle time: each write is a change event of its own, and they keep
+  // coming while earlier reloads wait and run.
+  for (let i = 1; i <= versions; i++) {
+    fs.writeFileSync(s.file, otherVersion(`v${i}`));
+    watcherOf(s.file).change.fire(Uri.file(s.file));
+    await wait(SETTLE + 100);
+  }
+  await blocker;
+  await readsDone();
+  const n = reads();
+  t.diagnostic(`${n} reads for ${versions} changes`);
+  assert.equal(s.doc.model.sheets[0].cells[0][0], `v${versions}`);
+  assert.deepEqual(fake.warnings.map((w) => w.message), []);
+  // The other read; at most one read per change, and one more look for each reload that found another loaded.
+  assert.ok(n <= 1 + 2 * versions, `${n} reads for ${versions} changes`);
+  // And then it stops: no read starts on its own.
+  const more = countReads();
+  await wait(1000);
+  assert.equal(workbook.readState().running || workbook.readState().waiting > 0, false);
+  assert.equal(more(), 0);
 });
 
 test("undo after a reload from another program leaves the new content alone", async () => {
