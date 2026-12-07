@@ -15,11 +15,18 @@ const edit = require("../dist/docxedit.js");
 const repo = path.join(__dirname, "..");
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sve-docx-provider-"));
 
+/**
+ * A file Uri as VS Code makes one: `fsPath` in the system's form, `path` always with "/" (on
+ * Windows "/c:/folder/name.docx"), which the provider takes the file's name from.
+ */
+const WINDOWS = process.platform === "win32";
+const posixOf = (fsPath) => (WINDOWS ? "/" + fsPath.replace(/\\/g, "/").replace(/^([A-Za-z]):/, (m, d) => `${d.toLowerCase()}:`) : fsPath);
+const fsPathOf = (posix) => (WINDOWS ? posix.replace(/^\/([A-Za-z]):/, "$1:").replace(/\//g, "\\") : posix);
 class Uri {
-  constructor(p) {
+  constructor(fsPath, posix = posixOf(fsPath)) {
     this.scheme = "file";
-    this.fsPath = p;
-    this.path = p;
+    this.fsPath = fsPath;
+    this.path = posix;
   }
   static file(p) {
     return new Uri(p);
@@ -28,10 +35,10 @@ class Uri {
     return new Uri(path.join(base.fsPath, ...parts));
   }
   static parse(s) {
-    return new Uri(s);
+    return new Uri(s, s);
   }
   with({ path: p }) {
-    return new Uri(p);
+    return new Uri(fsPathOf(p), p);
   }
   toString() {
     return `file://${this.fsPath}`;

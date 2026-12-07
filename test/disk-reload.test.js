@@ -185,7 +185,8 @@ test("a workbook caught mid-write is read again a second later", async () => {
   fs.writeFileSync(s.file, fx.buildWorkbook({ table: true }));
   const later = new Date(Date.now() + 9000);
   fs.utimesSync(s.file, later, later);
-  await wait(1200);
+  // A second later, and the time of a read (in a child process, slower on some machines).
+  for (let t = Date.now(); s.doc.model === first && Date.now() - t < 5000; ) await wait(20);
   assert.notEqual(s.doc.model, first, "reloaded");
   assert.equal(fake.warnings.length, 0);
 });

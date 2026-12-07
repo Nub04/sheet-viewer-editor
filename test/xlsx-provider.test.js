@@ -129,7 +129,14 @@ Module._resolveFilename = function (request, ...rest) {
 require.cache.vscode = { id: "vscode", filename: "vscode", loaded: true, exports: vscodeStub };
 const { SheetEditorProvider } = require(path.join(tmp, "provider.js"));
 
-test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+// A reader child runs in this folder (its own), and Windows does not remove a folder a process
+// runs in: so first the reads end (stopped, and their children gone).
+test.after(async () => {
+  const wb = require(path.join(tmp, "workbook.js"));
+  wb.stopAllReads();
+  for (let i = 0; i < 500 && (wb.readState().running || wb.readState().waiting); i++) await new Promise((r) => setTimeout(r, 10));
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+});
 
 /** Open a copy of `bytes` in a provider with a fake webview panel. */
 async function open(bytes, name = "book.xlsx") {

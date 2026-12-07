@@ -257,8 +257,14 @@ async function open(bytes, name) {
   };
 }
 
-function cleanup() {
-  fs.rmSync(tmp, { recursive: true, force: true });
+/**
+ * Removes the copies. A reader child runs in their folder (its own), and Windows does not remove
+ * a folder a process runs in: so first the reads end (stopped, and their children gone).
+ */
+async function cleanup() {
+  workbook.stopAllReads();
+  for (let i = 0; i < 500 && (workbook.readState().running || workbook.readState().waiting); i++) await new Promise((r) => setTimeout(r, 10));
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
 
 /** Clear what the fake vscode recorded. */
