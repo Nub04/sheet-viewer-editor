@@ -25,6 +25,7 @@ import {
 } from "./xlsxPatch";
 import { DATE_PART, ELAPSED, PLACES, SECONDS, TIME_PART, dateText } from "./dateText";
 import { MAX_SHEET_CELLS, countText } from "./limits";
+import { checkSharedFormulas } from "./sharedFormulas";
 
 // The formula engine is plain JS shared with the webview; it sits next to
 // this file in dist/ and is not bundled.
@@ -819,6 +820,8 @@ function parse(bytes: Uint8Array, fileType: FileType): Model {
   // A zip whose directory claims more entries than it holds is refused with a plain message
   // before SheetJS or the readers below see it (see zipGuard.ts).
   if (fileType === "xlsx" || fileType === "xlsm" || fileType === "xlsb" || fileType === "ods") checkZipDirectory(bytes);
+  // SheetJS would copy each shared formula into every cell it covers (see limits.ts).
+  if (fileType === "xlsx" || fileType === "xlsm") checkSharedFormulas(bytes);
   const read = fileType === "ods" ? odsForSheetJS(bytes) : bytes;
   const wb = XLSX.read(read, { type: "array", cellDates: false, cellNF: true, xlfn: true, dense: true } as XLSX.ParsingOptions);
   const date1904 = !!wb.Workbook?.WBProps?.date1904;

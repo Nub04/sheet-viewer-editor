@@ -7,7 +7,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const path = require("path");
-const { zipSync, strToU8 } = require("fflate");
+const { zipSync, unzipSync, strToU8, strFromU8 } = require("fflate");
 const { loadTs } = require("./helpers/bundle");
 const wb = require("../dist/workbook.js");
 const edit = require("../dist/docxedit.js");
@@ -573,6 +573,143 @@ test("2a: in the editor a truncated sheet says so on open and in the grid, and S
   await assert.rejects(s.save(), { message: REFUSED });
   assert.deepEqual(new Uint8Array(fs.readFileSync(s.file)), bytes);
   s.close();
+});
+
+// ---------------------------------------------------------------------------
+// Fix round 1, item 4. SheetJS copies a shared formula's master text, shifted, into every
+// cell the formula covers while it reads a workbook. One long master shared to many cells
+// made a 226 KB file cost 644 MB. Such a workbook is now refused before SheetJS reads it.
+
+const shared = loadTs("src/sheet/sharedFormulas.ts");
+const SHARED_REFUSED = /^Sheet Editor cannot open this workbook: its shared formulas would expand to more than 64,000,000 characters of formula text/;
+const sharedDep = (r) => `<c r="A${r}" t="str"><f t="shared" si="0"/><v>v</v></c>`;
+/** Sheet XML: `master` in A1, shared to rows first .. first + count - 1, each cell given by `dependent(r)`. */
+function sharedSheet(count, master, dependent = sharedDep, first = 2) {
+  const out = [`<row r="1"><c r="A1" t="str"><f t="shared" ref="A1:A${first + count - 1}" si="0">${xmlEscape(master)}</f><v>v</v></c></row>`];
+  for (let r = first; r < first + count; r++) out.push(`<row r="${r}">${dependent(r)}</row>`);
+  return `<sheetData>${out.join("")}</sheetData>`;
+}
+/** A master of `length` characters that is all text but one reference. */
+const textMaster = (length) => `"${"x".repeat(length - 5)}"&B1`;
+/** A master of about `length` characters that is all references ("B1+B1+..."). */
+const refsMaster = (length) => Array.from({ length: Math.floor((length + 1) / 3) }, () => "B1").join("+");
+
+test("item 4: the 226 KB workbook whose shared formula SheetJS expanded to 450 million characters (644 MB) is refused before it is read", () => {
+  const bytes = xlsxWith(sharedSheet(49999, textMaster(9006)));
+  assert.ok(bytes.length < 240 * 1024, `${bytes.length} bytes`);
+  const { error, ms, grewMb } = inFreshProcess(bytes, WORKBOOK, 'wb.parseModel(bytes, "xlsx");');
+  // Before the fix it opened, after 1.15 s and a 644 MB peak (689 MB in a later run).
+  assert.match(error ?? "(opened)", SHARED_REFUSED);
+  assert.ok(ms < 1000, `took ${ms} ms`);
+  assert.ok(grewMb < 100, `peak memory grew by ${Math.round(grewMb)} MB`);
+});
+
+test("item 4: references count at the most a shift can make them, so a short master of references far down is refused too", () => {
+  // 8,000 characters, 2,667 references, 3,000 dependents in the last rows: 24 million characters
+  // of master text, but each B1 becomes B1048574 and so on. Measured before the fix: 4.4 s and
+  // about 520 MB for this one; at 64 million characters of master text, 11.7 s and 1,383 MB.
+  const bytes = xlsxWith(sharedSheet(3000, refsMaster(8000), sharedDep, 1048577 - 3000));
+  const { error, ms, grewMb } = inFreshProcess(bytes, WORKBOOK, 'wb.parseModel(bytes, "xlsx");');
+  assert.match(error ?? "(opened)", SHARED_REFUSED);
+  assert.ok(ms < 1000, `took ${ms} ms`);
+  assert.ok(grewMb < 100, `peak memory grew by ${Math.round(grewMb)} MB`);
+});
+
+test("item 4: the count follows what SheetJS expands: every dependent form, every master form", () => {
+  const count = (xml) => shared.sharedFormulaChars(xml);
+  const master = (text, attrs = 't="shared" ref="A1:A9" si="0"') => `<c r="A1"><f ${attrs}>${text}</f></c>`;
+  const M = "SUM(1,2)"; // no references: 8 characters each time
+  // Dependents SheetJS 0.20.3 expands (each checked against XLSX.read): self-closing with
+  // t="shared", an empty element with it, self-closing without t (by its si alone), single
+  // quotes, and a cell without an r attribute.
+  for (const dep of ['<c r="A2"><f t="shared" si="0"/></c>', '<c r="A2"><f t="shared" si="0"></f></c>', '<c r="A2"><f si="0"/></c>', "<c r='A2'><f t='shared' si='0'/></c>", '<c><f t="shared" si="0"/></c>']) {
+    assert.equal(count(master(M) + dep + dep + dep), 3 * 8, dep);
+  }
+  // Counted too, though SheetJS does not expand them: a prefixed element, an empty one without t.
+  for (const dep of ['<x:c r="A2"><x:f t="shared" si="0"/></x:c>', '<c r="A2"><f si="0"></f></c>']) {
+    assert.equal(count(master(M) + dep), 8, dep);
+  }
+  // A master needs text and t="shared" in double quotes (SheetJS's test); ref is not needed. The longest master
+  // of an si counts for each of its dependents, whatever the order.
+  const dep = '<c r="A2"><f t="shared" si="0"/></c>';
+  assert.equal(count(master(M, 't="shared" si="0"') + dep), 8);
+  assert.equal(count(master(M, 'si="0"') + dep), 0);
+  assert.equal(count(master(M, "t='shared' si='0'") + dep), 0);
+  assert.equal(count(dep + master(M) + master("SUM(1,2,3,4)") + dep), 2 * 12);
+  // Each si has its own master; a dependent of an si with no master costs nothing.
+  assert.equal(count(master(M) + master("SUM(1)", 't="shared" ref="B1:B9" si="1"') + dep + '<c r="B2"><f t="shared" si="1"/></c>' + '<c r="C2"><f t="shared" si="7"/></c>'), 8 + 6);
+  // Each reference counts 9 more characters: a shift can take A1 to AVLG2097152.
+  assert.equal(count(master("A1+$B$2") + dep), 7 + 2 * 9);
+  // Entities and _xHHHH_ escapes are decoded as SheetJS decodes them before it shifts.
+  // "&#65;1+_x0041_1" reads as A1+A1: 5 characters and two references, at least.
+  assert.ok(count(master("&#65;1+_x0041_1") + dep) >= 5 + 2 * 9);
+  // A master in CDATA counts its whole text.
+  assert.equal(count(master("<![CDATA[SUM(1,2)]]>") + dep), "<![CDATA[SUM(1,2)]]>".length);
+});
+
+test("item 4: the count takes linear time, even for formula elements that never close", async () => {
+  const xml = '<c r="A1"><f t="shared" si="0">'.repeat(100000) + '<f t="shared" si="0"/>'.repeat(100000);
+  const ms = await timed(() => shared.sharedFormulaChars(xml));
+  assert.ok(ms < 1000, `took ${ms} ms`);
+});
+
+test("item 4: SheetJS's other dependent forms, sheets under other names and several sheets add up to the same refusal", () => {
+  const over = 7200; // dependents of a 9,006-character master: 64.9 million characters
+  // Dependents without t="shared".
+  assert.throws(() => wb.parseModel(xlsxWith(sharedSheet(over, textMaster(9006), (r) => `<c r="A${r}" t="str"><f si="0"/><v>v</v></c>`)), "xlsx"), { message: SHARED_REFUSED });
+  // The sheet stored under a name that is not a sheet's: SheetJS reads it through the workbook's relationships.
+  const parts = unzipSync(xlsxWith(sharedSheet(over, textMaster(9006))));
+  parts["xl/data/table.dat"] = parts["xl/worksheets/sheet1.xml"];
+  delete parts["xl/worksheets/sheet1.xml"];
+  parts["xl/_rels/workbook.xml.rels"] = strToU8(strFromU8(parts["xl/_rels/workbook.xml.rels"]).replace("worksheets/sheet1.xml", "data/table.dat"));
+  assert.throws(() => wb.parseModel(zipSync(parts), "xlsx"), { message: SHARED_REFUSED });
+  // Two sheets of 36 million characters each.
+  const two = unzipSync(xlsxWith(sharedSheet(4000, textMaster(9006))));
+  two["xl/worksheets/sheet2.xml"] = two["xl/worksheets/sheet1.xml"];
+  two["xl/workbook.xml"] = strToU8(strFromU8(two["xl/workbook.xml"]).replace("</sheets>", '<sheet name="T" sheetId="2" r:id="rId2"/></sheets>'));
+  two["xl/_rels/workbook.xml.rels"] = strToU8(
+    strFromU8(two["xl/_rels/workbook.xml.rels"]).replace("</Relationships>", '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>'),
+  );
+  assert.throws(() => wb.parseModel(zipSync(two), "xlsx"), { message: SHARED_REFUSED });
+  // The same in an .xlsm.
+  assert.throws(() => wb.parseModel(xlsxWith(sharedSheet(over, textMaster(9006))), "xlsm"), { message: SHARED_REFUSED });
+});
+
+test("item 4: a part whose declared size is not its real size, or over 512 MB, is refused before it is read", () => {
+  const bytes = new Uint8Array(xlsxWith(sharedSheet(10, "SUM(1)")));
+  const name = strToU8("xl/worksheets/sheet1.xml");
+  const view = new DataView(bytes.buffer);
+  const record = () => {
+    for (let i = 0; i + 46 + name.length <= bytes.length; i++) {
+      if (view.getUint32(i, true) === 0x02014b50 && view.getUint16(i + 28, true) === name.length && name.every((b, k) => bytes[i + 46 + k] === b)) return i;
+    }
+    throw new Error("no record");
+  };
+  const at = record();
+  const real = view.getUint32(at + 24, true);
+  // Declared smaller than its data: fflate would cut it there and miss the dependents after.
+  view.setUint32(at + 24, real - 40, true);
+  assert.throws(() => wb.parseModel(bytes, "xlsx"), { message: /^This file is damaged: one of its parts does not hold the size its zip entry declares\.$/ });
+  view.setUint32(at + 24, 600 * 1024 * 1024, true);
+  assert.throws(() => wb.parseModel(bytes, "xlsx"), { message: /^Sheet Editor cannot open this workbook: one of its parts unpacks to more than 512 MB\.$/ });
+});
+
+test("item 4: ordinary workbooks with shared formulas open as before", () => {
+  // 2,000 rows of one shared formula: the dependents read as SheetJS gives them.
+  const model = wb.parseModel(xlsxWith(sharedSheet(1999, "B1*2+C1", (r) => `<c r="A${r}"><f t="shared" si="0"/><v>1</v></c>`)), "xlsx");
+  const cells = model.sheets[0].cells;
+  assert.equal(cells.length, 2000);
+  assert.equal(cells[1][0], "=B2*2+C2");
+  assert.equal(cells[1999][0], "=B2000*2+C2000");
+  // Just under the limit, with the costliest kind of master (references, far down), it opens.
+  const per = 8000 + 9 * 2667;
+  const under = Math.floor(64_000_000 / per);
+  assert.ok(shared.sharedFormulaChars(sharedSheet(under, refsMaster(8000), sharedDep, 1048577 - under)) <= 64_000_000);
+  const { error, ms, grewMb } = inFreshProcess(xlsxWith(sharedSheet(under, refsMaster(8000), sharedDep, 1048577 - under)), WORKBOOK, 'return wb.parseModel(bytes, "xlsx").sheets[0].cells.length;');
+  assert.equal(error, undefined);
+  // Measured: see the comment on MAX_SHARED_FORMULA_CHARS.
+  assert.ok(ms < 10000, `took ${ms} ms`);
+  assert.ok(grewMb < 700, `peak memory grew by ${Math.round(grewMb)} MB`);
 });
 
 module.exports = { zip64CountBomb, timed };

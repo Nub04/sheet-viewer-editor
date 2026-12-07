@@ -56,6 +56,74 @@ export function checkZipDirectory(bytes: Uint8Array): void {
   if (offset + count * CD_RECORD_BYTES > end) throw new ZipDirectoryError();
 }
 
+/** One central directory entry, with the numbers fflate's unzipSync uses for it. */
+export interface ZipDirectoryEntry {
+  /** 0 stored, 8 deflated. */
+  compression: number;
+  compressedSize: number;
+  /** The uncompressed size the record declares. */
+  originalSize: number;
+  /** Where the entry's data starts. */
+  dataStart: number;
+}
+
+const b8 = (d: Uint8Array, at: number): number => b4(d, at) + b4(d, at + 4) * 4294967296;
+
+/**
+ * Every central directory entry, duplicates included, read exactly as fflate's unzipSync
+ * walks the directory (after checkZipDirectory), so a caller can read one entry at a time.
+ * Throws where unzipSync throws for the directory.
+ */
+export function zipDirectory(bytes: Uint8Array): ZipDirectoryEntry[] {
+  checkZipDirectory(bytes);
+  let e = bytes.length - 22;
+  for (; b4(bytes, e) !== SIG_END; --e) {
+    if (!e || bytes.length - e > 65558) throw new Error("invalid zip data");
+  }
+  let count = b2(bytes, e + 8);
+  if (!count) return [];
+  let o = b4(bytes, e + 16);
+  let zip64 = b4(bytes, e - 20) === SIG_END64_LOCATOR;
+  if (zip64) {
+    const z = b4(bytes, e - 12);
+    zip64 = b4(bytes, z) === SIG_END64;
+    if (zip64) {
+      count = b4(bytes, z + 32);
+      o = b4(bytes, z + 48);
+    }
+  }
+  const out: ZipDirectoryEntry[] = [];
+  for (let i = 0; i < count; ++i) {
+    const nameLength = b2(bytes, o + 28);
+    const extraLength = b2(bytes, o + 30);
+    const extra = o + 46 + nameLength;
+    let compressedSize = b4(bytes, o + 20);
+    let originalSize = b4(bytes, o + 24);
+    let offset = b4(bytes, o + 42);
+    const wideCompressed = compressedSize === 0xffffffff;
+    const wideOriginal = originalSize === 0xffffffff;
+    const wideOffset = offset === 0xffffffff;
+    if (zip64 && (wideCompressed || wideOriginal || wideOffset)) {
+      let field = -1;
+      for (let b = extra; b + 4 < extra + extraLength; b += 4 + b2(bytes, b + 2)) {
+        if (b2(bytes, b) === 1) {
+          field = b;
+          break;
+        }
+      }
+      if (field === -1) throw new Error("invalid zip data");
+      const nu = wideOriginal ? 1 : 0;
+      const nc = wideCompressed ? 1 : 0;
+      if (wideCompressed) compressedSize = b8(bytes, field + 4 + 8 * nu);
+      if (wideOriginal) originalSize = b8(bytes, field + 4);
+      if (wideOffset) offset = b8(bytes, field + 4 + 8 * (nu + nc));
+    }
+    out.push({ compression: b2(bytes, o + 10), compressedSize, originalSize, dataStart: offset + 30 + b2(bytes, offset + 26) + b2(bytes, offset + 28) });
+    o = extra + extraLength + b2(bytes, o + 32);
+  }
+  return out;
+}
+
 /** fflate's unzipSync, after checkZipDirectory. */
 export function unzipSync(bytes: Uint8Array, opts?: UnzipOptions): Unzipped {
   checkZipDirectory(bytes);
