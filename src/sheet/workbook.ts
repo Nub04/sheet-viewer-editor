@@ -915,13 +915,61 @@ function checkSent(sent: SentModel): void {
   }
 }
 
+/**
+ * The fields of `sent` that the reader sends (see readWorkbook), and no others: a field the
+ * host would walk or save (a sheet's moves, a model's runnable cells) cannot come from a reader.
+ * The defined names are checked here, the rest by checkSent and receivedModel.
+ */
+function takenFields(sent: Model, bad: (why: string) => never): Model {
+  const model: Model = {
+    fileType: sent.fileType,
+    sheets: sent.sheets.map((s) => {
+      const sheet: Sheet = { name: s.name, cells: s.cells, editable: s.editable === true };
+      if (s.fc !== undefined) sheet.fc = s.fc;
+      if (s.kept !== undefined) sheet.kept = s.kept;
+      if (typeof s.truncated === "string") sheet.truncated = s.truncated;
+      return sheet;
+    }),
+  };
+  if (sent.date1904 === true) model.date1904 = true;
+  if (sent.lineBreaksLost === true) model.lineBreaksLost = true;
+  if (sent.names !== undefined) {
+    const named = (n: unknown): n is DefinedName =>
+      isObject(n) &&
+      typeof n.Name === "string" &&
+      typeof n.Ref === "string" &&
+      (n.Sheet === undefined || Number.isInteger(n.Sheet)) &&
+      (n.Comment === undefined || typeof n.Comment === "string");
+    if (!Array.isArray(sent.names) || !sent.names.every(named)) bad("its defined names are not names");
+    model.names = sent.names.map(({ Name, Ref, Sheet, Comment }) => ({ Name, Ref, ...(Sheet !== undefined && { Sheet }), ...(Comment !== undefined && { Comment }) }));
+  }
+  const x = sent.xlsx;
+  if (x !== undefined) {
+    const texts = (a: unknown) => Array.isArray(a) && a.every((t) => typeof t === "string");
+    if (
+      (x.fileType !== "xlsx" && x.fileType !== "xlsm") ||
+      !texts(x.sheetNames) ||
+      !Array.isArray(x.sheetParts) ||
+      !x.sheetParts.every((p) => p === null || typeof p === "string") ||
+      typeof x.workbookPart !== "string" ||
+      (x.layoutError !== undefined && typeof x.layoutError !== "string")
+    ) {
+      bad("its package layout is not one");
+    }
+    model.xlsx = { fileType: x.fileType, bytes: new Uint8Array(0), sheetNames: x.sheetNames, sheetParts: x.sheetParts, workbookPart: x.workbookPart, snapshot: [], formulas: x.formulas };
+    if (x.layoutError !== undefined) model.xlsx.layoutError = x.layoutError;
+  }
+  return model;
+}
+
 /** The model the reader sent (see sentModel), with its texts and what it left out put back; `bytes` are the ones it read. Throws a plain message when it is not in that form (see checkSent). */
 export function receivedModel(sent: SentModel, bytes: Uint8Array): Model {
   checkSent(sent);
-  const { model, strings } = sent;
+  const { strings } = sent;
   const bad = (why: string): never => {
     throw new Error(`Sheet Editor could not read this file: its reader's answer could not be read (${why}).`);
   };
+  const model = takenFields(sent.model, bad);
   const unpacked = (v: unknown): unknown => {
     if (typeof v !== "number") return Array.isArray(v) ? v[0] : v;
     if (!(Number.isInteger(v) && v >= 0 && v < strings.length)) bad("a text index is past its table");

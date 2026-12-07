@@ -87,10 +87,56 @@ export function readerAnswer(message: unknown, replyMb: number): ReaderAnswer {
     return unreadable(err instanceof Error ? err.message : String(err));
   }
   if (typeof reply !== "object" || reply === null) return unreadable("it is not an object");
+  if (!placesWithin(reply, bytes.byteLength)) return unreadable("it holds lists longer than the answer itself");
   if ("model" in reply) return { sent: reply as SentModel };
   if ("replyOver" in reply) return { limit: "reply" };
   if ("error" in reply && typeof reply.error === "string") return { error: reply.error };
   return unreadable("it holds no model and no error");
+}
+
+/**
+ * Whether the places of every list, map and object in `value` (a list's length, a map's
+ * entries, an object's keys; each counted every time it is reached, and each container as one
+ * more) come to at most `budget`. Typed arrays are not counted: their bytes are in the answer.
+ *
+ * Every place of an honest answer costs at least one byte of it, so its places stay under its
+ * size. A deserialized list can be far longer than its bytes (a sparse list of 4,294,967,295
+ * places takes a few bytes, and a minute to walk), and one list can be reached many times
+ * (each reference takes a few bytes, and JSON.stringify or a copy goes through it every time).
+ * Checked before anything else walks the answer, in one walk that stops as soon as the count
+ * passes the budget: so it takes at most `budget` steps, and a list is never walked before its
+ * length is counted.
+ */
+export function placesWithin(value: unknown, budget: number): boolean {
+  let left = budget;
+  const stack: object[] = [];
+  const reach = (v: unknown) => {
+    if (typeof v === "object" && v !== null && !ArrayBuffer.isView(v)) stack.push(v);
+  };
+  reach(value);
+  while (stack.length > 0) {
+    const v = stack.pop()!;
+    if (Array.isArray(v)) {
+      left -= v.length + 1;
+      if (left < 0) return false;
+      for (let i = 0; i < v.length; i++) reach(v[i]);
+    } else if (v instanceof Map || v instanceof Set) {
+      left -= v.size + 1;
+      if (left < 0) return false;
+      for (const entry of v) {
+        if (v instanceof Map) {
+          reach((entry as [unknown, unknown])[0]);
+          reach((entry as [unknown, unknown])[1]);
+        } else reach(entry);
+      }
+    } else {
+      const keys = Object.keys(v);
+      left -= keys.length + 1;
+      if (left < 0) return false;
+      for (const key of keys) reach((v as Record<string, unknown>)[key]);
+    }
+  }
+  return true;
 }
 
 type ReaderAnswer = { sent: SentModel } | { limit: "heap" | "reply" } | { error: string };

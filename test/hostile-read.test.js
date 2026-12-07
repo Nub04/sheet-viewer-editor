@@ -312,7 +312,8 @@ test("in a container whose memory limit is below the machine's, that limit is th
 test("the child gets the heap limit, the reader's own folder, and none of the host's environment but what Node needs", async () => {
   const file = fakeReader(
     "show.js",
-    'answer({ fileType: "xls", sheets: [], seen: { execArgv: process.execArgv, argv: process.argv.slice(2), env: { ...process.env }, cwd: process.cwd(), heapMb: job.heapMb, deadlineMs: job.deadlineMs } });',
+    // What it saw, in the one field of its own the host takes: a sheet's name.
+    'answer({ fileType: "xls", sheets: [{ name: JSON.stringify({ execArgv: process.execArgv, argv: process.argv.slice(2), env: { ...process.env }, cwd: process.cwd(), heapMb: job.heapMb, deadlineMs: job.deadlineMs }), cells: [], editable: true }] });',
   );
   // Set in the host only: none may reach the child. TZ is passed on.
   const set = { NODE_OPTIONS: "--max-old-space-size=99", SHEET_EDITOR_TEST_MARKER: "host only", TZ: "Etc/GMT-3" };
@@ -321,7 +322,7 @@ test("the child gets the heap limit, the reader's own folder, and none of the ho
   let got;
   try {
     wb.setReadLimits({ memory: machine(3000) });
-    got = await wb.parseModel(small(), "xls", { readerFile: file });
+    got = { seen: JSON.parse((await wb.parseModel(small(), "xls", { readerFile: file })).sheets[0].name) };
   } finally {
     wb.setReadLimits(DEFAULTS);
     for (const [k, v] of Object.entries(before)) {
@@ -444,10 +445,11 @@ test("the host checks the form of the reader's answer, and the lengths and index
     },
   };
   for (const [what, model] of Object.entries(cases)) {
-    const answer = wb.readerAnswer({ reply: serialize({ model, strings: ["a long text"] }) }, 256);
-    assert.ok(answer.sent, what);
     const t = Date.now();
-    assert.throws(() => wb.receivedModel(answer.sent, new Uint8Array(4)), { message: UNREADABLE }, what);
+    // Refused as it comes in (a list longer than the answer) or as the model is taken in.
+    const answer = wb.readerAnswer({ reply: serialize({ model, strings: ["a long text"] }) }, 256);
+    if (answer.sent) assert.throws(() => wb.receivedModel(answer.sent, new Uint8Array(4)), { message: UNREADABLE }, what);
+    else assert.match(answer.error, UNREADABLE, what);
     assert.ok(Date.now() - t < 1000, `${what}: refused after ${Date.now() - t} ms`);
   }
   // In range, the same forms are taken.
@@ -475,11 +477,12 @@ test("the host refuses an answer with more sheets than a workbook has, and lists
   };
   const wrong = [];
   for (const [what, model] of Object.entries(cases)) {
-    const answer = wb.readerAnswer({ reply: serialize({ model, strings: [] }) }, 256);
-    assert.ok(answer.sent, what);
     const t = Date.now();
     let error;
     try {
+      // Refused as it comes in (a list longer than the answer) or as the model is taken in.
+      const answer = wb.readerAnswer({ reply: serialize({ model, strings: [] }) }, 256);
+      if (answer.error) throw new Error(answer.error);
       wb.receivedModel(answer.sent, new Uint8Array(4));
     } catch (err) {
       error = err;
@@ -492,6 +495,63 @@ test("the host refuses an answer with more sheets than a workbook has, and lists
   const most = wb.readerAnswer({ reply: serialize({ model: { fileType: "xls", sheets: Array.from({ length: cap }, (_, i) => sheet(i)) }, strings: [] }) }, 256);
   assert.equal(wb.receivedModel(most.sent, new Uint8Array(4)).sheets.length, cap);
   assert.equal(limitsTs.MAX_WORKBOOK_SHEETS, cap);
+});
+
+test("every list in the reader's answer counts against the answer's size, named or not, and fields the reader never sends are dropped", () => {
+  const { serialize } = require("v8");
+  const sparse = (fill) => {
+    const a = [];
+    a[2 ** 32 - 2] = fill;
+    return a;
+  };
+  const sheet = (extra = {}) => ({ name: "S", cells: [["a"]], editable: true, fc: {}, ...extra });
+  const cases = {
+    "defined names of 4,294,967,295": { fileType: "xls", sheets: [sheet()], names: sparse({ Name: "n", Ref: "S!A1" }) },
+    "sheet moves of 4,294,967,295": { fileType: "xls", sheets: [sheet({ moves: sparse({ kind: "row", at: 0, count: 1 }) })] },
+    "a list of 4,294,967,295 in a field the host does not name": { fileType: "xls", sheets: [sheet()], other: { deeper: [sparse(1)] } },
+    "a list of 4,294,967,295 in a sheet field the host does not name": { fileType: "xls", sheets: [sheet({ other: sparse("x") })] },
+    "a list of 4,294,967,295 in a formula cache": { fileType: "xls", sheets: [sheet({ fc: { "0:0": sparse("x") } })] },
+    "one list reached 100,000 times": (() => {
+      const shared = Array.from({ length: 1000 }, () => "x");
+      return { fileType: "xls", sheets: [sheet()], other: Array.from({ length: 100_000 }, () => shared) };
+    })(),
+  };
+  const wrong = [];
+  for (const [what, model] of Object.entries(cases)) {
+    const reply = serialize({ model, strings: [] });
+    const t = Date.now();
+    let error;
+    try {
+      const answer = wb.readerAnswer({ reply }, 256);
+      if (answer.error) throw new Error(answer.error);
+      wb.receivedModel(answer.sent, new Uint8Array(4));
+    } catch (err) {
+      error = err;
+    }
+    const ms = Date.now() - t;
+    if (!UNREADABLE.test(error?.message ?? "") || ms >= 1000) wrong.push(`${what} (${reply.length} bytes): ${error ? error.message : "taken"} after ${ms} ms`);
+  }
+  assert.deepEqual(wrong, []);
+  // Fields the reader never sends are not taken; those it sends are.
+  const model = {
+    fileType: "xls",
+    sheets: [sheet({ moves: [{ kind: "row", at: 0, count: 1 }], shifts: 1, note: "n", other: [1] })],
+    names: [{ Name: "n", Ref: "S!A1", Sheet: 0 }],
+    date1904: true,
+    lineBreaksLost: true,
+    keptLost: true,
+    convertedFrom: "csv",
+    runnable: ["A1"],
+    other: [1],
+  };
+  const answer = wb.readerAnswer({ reply: serialize({ model, strings: [] }) }, 256);
+  const back = wb.receivedModel(answer.sent, new Uint8Array(4));
+  assert.deepEqual(Object.keys(back).sort(), ["date1904", "fileType", "lineBreaksLost", "names", "sheets"]);
+  assert.deepEqual(Object.keys(back.sheets[0]).sort(), ["cells", "editable", "fc", "name"]);
+  assert.deepEqual(back.names, [{ Name: "n", Ref: "S!A1", Sheet: 0 }]);
+  // A defined name that is not one is refused.
+  const odd = wb.readerAnswer({ reply: serialize({ model: { ...model, names: [{ Name: 1, Ref: "S!A1" }] }, strings: [] }) }, 256);
+  assert.throws(() => wb.receivedModel(odd.sent, new Uint8Array(4)), { message: UNREADABLE });
 });
 
 test("once the answer is whole, or refused, the host takes nothing more from that reader: no new size makes it make room", () => {
