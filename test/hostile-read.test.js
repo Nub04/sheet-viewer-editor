@@ -771,14 +771,177 @@ test("in the editor: closing a document ends its read, VS Code's cancel ends an 
   await new Promise((r) => setTimeout(r, 200));
   const openPid = sp.workbook.readState().pid;
   for (const f of listeners) f();
-  await assert.rejects(opening, { name: "AbortError" });
+  // VS Code is told the open was cancelled, which it does not show as an error.
+  await assert.rejects(opening, sp.CancellationError);
   await gone(openPid, 5000);
   // The extension stopping.
   const late = new provider.SheetEditorProvider({ extensionUri: sp.Uri.file(repo) }).openCustomDocument(sp.Uri.file(file), {});
   await new Promise((r) => setTimeout(r, 200));
   const latePid = sp.workbook.readState().pid;
   provider.stopWorkbookReads();
-  await assert.rejects(late, { name: "AbortError" });
+  await assert.rejects(late, sp.CancellationError);
   await gone(latePid, 5000);
 });
 
+// ---------------------------------------------------------------------------- reads the user can see and cancel
+
+/** Opens `file` through a new provider, as VS Code does, without waiting for it. */
+function openInEditor(sp, file) {
+  const provider = require(path.join(sp.tmp, "provider.js"));
+  return new provider.SheetEditorProvider({ extensionUri: sp.Uri.file(repo) }).openCustomDocument(sp.Uri.file(file), {});
+}
+/** Waits, with real turns of the event loop, until `check()` holds, or fails after `ms`. */
+async function until(check, ms, what) {
+  const t = Date.now();
+  while (!check()) {
+    if (Date.now() - t > ms) assert.fail(`${what}: not after ${ms} ms`);
+    await new Promise((r) => setImmediate(r));
+  }
+}
+
+test("a read that runs or waits 2 s shows a notification with the file's name, what it waits for, and Cancel", async (t) => {
+  const sp = require("./helpers/sheet-provider");
+  sp.resetFake();
+  await settled(5000, sp.workbook);
+  const slow = path.join(sp.tmp, "slow-progress.xlsx");
+  const quick = path.join(sp.tmp, "quick-progress.xlsx");
+  fs.writeFileSync(slow, books.sharedForm("farCell"));
+  fs.writeFileSync(quick, small());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let first, second;
+  try {
+    first = openInEditor(sp, slow);
+    await until(() => sp.workbook.readState().running, 5000, "the first read runs");
+    second = openInEditor(sp, quick);
+    await until(() => sp.workbook.readState().waiting === 1, 5000, "the second read waits");
+    t.mock.timers.tick(1999);
+    assert.equal(sp.fake.progress.length, 0, "nothing before 2 s");
+    t.mock.timers.tick(1);
+    await until(() => sp.fake.progress.length === 2, 1000, "both notifications");
+    const [running, waiting] = sp.fake.progress;
+    assert.equal(running.title, 'Sheet Editor: "slow-progress.xlsx"');
+    assert.equal(running.cancellable, true);
+    assert.equal(running.location, 15);
+    assert.deepEqual(running.messages, ["Reading the file."]);
+    assert.equal(waiting.title, 'Sheet Editor: "quick-progress.xlsx"');
+    assert.deepEqual(waiting.messages, ['Waiting for "slow-progress.xlsx" to be read first.']);
+    // The first one cancelled: the second reads, says so, and opens.
+    running.cancel();
+    await assert.rejects(first, sp.CancellationError);
+    const doc = await second;
+    assert.equal(doc.model.sheets[0].cells[0][0], "1");
+    assert.deepEqual(waiting.messages, ['Waiting for "slow-progress.xlsx" to be read first.', "Reading the file."]);
+    await until(() => running.done && waiting.done, 1000, "the notifications close");
+  } finally {
+    t.mock.timers.reset();
+    sp.workbook.stopAllReads();
+  }
+  await settled(5000, sp.workbook);
+  // A read that ends sooner shows none.
+  sp.resetFake();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await openInEditor(sp, quick);
+    t.mock.timers.tick(5000);
+    assert.equal(sp.fake.progress.length, 0);
+  } finally {
+    t.mock.timers.reset();
+  }
+  assert.ok(!sp.fake.warnings.some((w) => !w.modal), "no message");
+  await settled(5000, sp.workbook);
+});
+
+test("Cancel on a read that waits takes it out of the queue: the open is cancelled, quietly, and the read ahead goes on", async () => {
+  const sp = require("./helpers/sheet-provider");
+  sp.resetFake();
+  await settled(5000, sp.workbook);
+  const blocker = sp.workbook.parseModel(books.sharedForm("farCell"), "xlsx", { name: "ahead.xlsx", timeoutMs: 30000 });
+  const file = path.join(sp.tmp, "queued.xlsx");
+  fs.writeFileSync(file, small());
+  const opening = openInEditor(sp, file);
+  await until(() => sp.fake.progress.length === 1, 5000, "the notification");
+  assert.deepEqual(sp.fake.progress[0].messages, ['Waiting for "ahead.xlsx" to be read first.']);
+  const ahead = sp.workbook.readState().pid;
+  const t = Date.now();
+  sp.fake.progress[0].cancel();
+  await assert.rejects(opening, sp.CancellationError);
+  assert.ok(Date.now() - t < 1000, `cancelled after ${Date.now() - t} ms`);
+  assert.deepEqual(sp.workbook.readState(), { running: true, pid: ahead, waiting: 0 });
+  assert.ok(!sp.fake.warnings.some((w) => !w.modal), JSON.stringify(sp.fake.warnings));
+  sp.workbook.stopAllReads();
+  await assert.rejects(blocker, { name: "AbortError" });
+  await settled(5000, sp.workbook);
+});
+
+test("Cancel on a read that runs ends its child: the open is cancelled, quietly", async () => {
+  const sp = require("./helpers/sheet-provider");
+  sp.resetFake();
+  await settled(5000, sp.workbook);
+  const file = path.join(sp.tmp, "running.xlsx");
+  fs.writeFileSync(file, books.sharedForm("farCell"));
+  const opening = openInEditor(sp, file);
+  await until(() => sp.fake.progress.length === 1, 5000, "the notification");
+  assert.deepEqual(sp.fake.progress[0].messages, ["Reading the file."]);
+  const pid = sp.workbook.readState().pid;
+  sp.fake.progress[0].cancel();
+  await assert.rejects(opening, sp.CancellationError);
+  await gone(pid, 5000);
+  await settled(5000, sp.workbook);
+  assert.ok(!sp.fake.warnings.some((w) => !w.modal), JSON.stringify(sp.fake.warnings));
+});
+
+test("a version on disk that reaches a limit is read once, not again a second later, and the message says why", async () => {
+  const sp = require("./helpers/sheet-provider");
+  sp.resetFake();
+  await settled(5000, sp.workbook);
+  const s = await sp.open(small(), "limit-reload.xlsx");
+  const watcher = sp.fake.watchers.find((w) => w.folder === path.dirname(s.file) && !w.disposed);
+  try {
+    sp.workbook.setReadLimits({ timeoutMs: 1000 });
+    fs.writeFileSync(s.file, books.sharedForm("farCell"));
+    watcher.change.fire(sp.Uri.file(s.file));
+    await until(() => sp.fake.warnings.some((w) => !w.modal), 8000, "the message");
+    // The refused read's child is gone; then another event for the same version, and time for a retry: no second read.
+    await settled(5000, sp.workbook);
+    watcher.change.fire(sp.Uri.file(s.file));
+    const t = Date.now();
+    while (Date.now() - t < 2500) {
+      assert.equal(sp.workbook.readState().running, false, "no second read");
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  } finally {
+    sp.workbook.setReadLimits(DEFAULTS);
+  }
+  const told = sp.fake.warnings.filter((w) => !w.modal).map((w) => w.message);
+  assert.equal(told.length, 1, JSON.stringify(told));
+  assert.match(
+    told[0],
+    /^"[a-z0-9]+-limit-reload\.xlsx" changed on disk, and the new version was not loaded\. Sheet Editor cannot open "[a-z0-9]+-limit-reload\.xlsx": it is too large or too complex to read here \(reading it took longer than 1 second\)\. The file is unchanged\. The sheet shows the earlier version; saving asks before it replaces the file\.$/,
+  );
+  assert.equal(s.doc.model.sheets[0].cells[0][0], "1");
+  s.close();
+  s.doc.dispose();
+});
+
+test("a reload cancelled in its notification keeps the sheet as it was, says so in the status bar, and is not read again", async () => {
+  const sp = require("./helpers/sheet-provider");
+  sp.resetFake();
+  await settled(5000, sp.workbook);
+  const s = await sp.open(small(), "cancel-reload.xlsx");
+  const watcher = sp.fake.watchers.find((w) => w.folder === path.dirname(s.file) && !w.disposed);
+  fs.writeFileSync(s.file, books.sharedForm("farCell"));
+  watcher.change.fire(sp.Uri.file(s.file));
+  await until(() => sp.fake.progress.length === 1, 6000, "the notification");
+  const pid = sp.workbook.readState().pid;
+  sp.fake.progress[0].cancel();
+  await gone(pid, 5000);
+  await until(() => sp.fake.status.length > 0, 2000, "the status bar message");
+  assert.match(sp.fake.status.at(-1), /^"[a-z0-9]+-cancel-reload\.xlsx" changed on disk; reading it was cancelled, so the sheet shows the earlier version\.$/);
+  watcher.change.fire(sp.Uri.file(s.file));
+  await new Promise((r) => setTimeout(r, 800));
+  assert.equal(sp.workbook.readState().running, false, "not read again");
+  assert.equal(s.doc.model.sheets[0].cells[0][0], "1");
+  assert.ok(!sp.fake.warnings.some((w) => !w.modal), JSON.stringify(sp.fake.warnings));
+  s.close();
+  s.doc.dispose();
+});

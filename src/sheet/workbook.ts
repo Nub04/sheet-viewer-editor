@@ -33,6 +33,7 @@ export {
   setReadHooks,
   readerAnswer,
   ReadCancelled,
+  ReadRefused,
   RELEASE_AFTER_KILL_MS,
 } from "./readProcess";
 export type { ReadOptions, MemoryReading } from "./readProcess";

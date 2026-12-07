@@ -20,6 +20,58 @@ export function stopWorkbookReads(): void {
   workbookModule?.stopAllReads();
 }
 
+/** How long a read runs or waits before a notification names its file and offers to cancel it. */
+export const READ_PROGRESS_MS = 2000;
+
+/** True for the error a read ends with when it was cancelled or its document closed (see readProcess.ts's ReadCancelled). */
+function isCancelled(err: unknown): boolean {
+  return err instanceof Error && err.name === "AbortError";
+}
+
+/**
+ * The model of `bytes`, the file `uri` (see workbook.ts's parseModel). Workbooks are read one at
+ * a time in a child process, and one can take up to its time limit: a read that has run or
+ * waited READ_PROGRESS_MS shows a notification with the file's name, what it waits for if it
+ * waits, and Cancel, which ends this read (or takes it out of the queue) and no other. Rejects
+ * with ReadCancelled when cancelled there or when `signal` aborts.
+ */
+async function readWithProgress(uri: vscode.Uri, bytes: Uint8Array, signal: AbortSignal): Promise<Model> {
+  const name = path.basename(uri.path);
+  const own = new AbortController();
+  const abort = () => own.abort();
+  if (signal.aborted) own.abort();
+  else signal.addEventListener("abort", abort, { once: true });
+  let state = "Reading the file.";
+  let report: ((message: string) => void) | undefined;
+  const reading = workbook().parseModel(bytes, workbook().fileTypeOf(uri.path), {
+    signal: own.signal,
+    name,
+    onState: (s) => {
+      state = s === "reading" ? "Reading the file." : `Waiting for ${s.behind === undefined ? "another file" : `"${s.behind}"`} to be read first.`;
+      report?.(state);
+    },
+  });
+  let ended = false;
+  const timer = setTimeout(() => {
+    if (ended) return;
+    void vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Sheet Editor: "${name}"`, cancellable: true }, (progress, token) => {
+      report = (message) => progress.report({ message });
+      report(state);
+      token.onCancellationRequested(abort);
+      return reading.then(
+        () => undefined,
+        () => undefined,
+      );
+    });
+  }, READ_PROGRESS_MS);
+  try {
+    return await reading;
+  } finally {
+    ended = true;
+    clearTimeout(timer);
+    signal.removeEventListener("abort", abort);
+  }
+}
 
 /** Cells one undo or redo step changed, so the webview can patch its copy instead of reloading. */
 export interface CellsDiff {
@@ -95,6 +147,8 @@ export class SheetDocument implements vscode.CustomDocument {
   keptHash: string | undefined;
   /** The version on disk already asked about, so one change asks once. */
   askedHash: string | undefined;
+  /** The version on disk a reload is reading now, so another event for it does not read it again. */
+  readingHash: string | undefined;
   /** A version on disk the user declined to save over: later saves of it stop without asking again (auto-save). */
   private declinedHash: string | undefined;
 
@@ -119,12 +173,16 @@ export class SheetDocument implements vscode.CustomDocument {
       bytes = await vscode.workspace.fs.readFile(uri);
       restored = false;
     }
-    // Read in a child process; ended if VS Code cancels the open (the editor closed while it was read).
+    // Read in a child process; ended if VS Code cancels the open (the editor closed while it was
+    // read) or the user cancels it in its notification. Either way VS Code is told the open was
+    // cancelled, which it shows as such, not as an error.
     const opening = new AbortController();
     const cancelled = token?.onCancellationRequested(() => opening.abort());
     let model: Model;
     try {
-      model = await workbook().parseModel(bytes, workbook().fileTypeOf(uri.path), { signal: opening.signal, name: path.basename(uri.path) });
+      model = await readWithProgress(uri, bytes, opening.signal);
+    } catch (err) {
+      throw isCancelled(err) ? new vscode.CancellationError() : err;
     } finally {
       cancelled?.dispose();
     }
@@ -180,7 +238,7 @@ export class SheetDocument implements vscode.CustomDocument {
   async loadFromDisk(bytes: Uint8Array, stamp: number, force = false): Promise<boolean> {
     if (!force && this.changes !== stamp) return false;
     const base = this.diskHash;
-    const model = await workbook().parseModel(bytes, workbook().fileTypeOf(this.uri.path), { signal: this.reads.signal, name: path.basename(this.uri.path) });
+    const model = await readWithProgress(this.uri, bytes, this.reads.signal);
     const now = this.currentEditId();
     if (!force && (this.changes !== stamp || this.diskHash !== base)) return false;
     const hash = hashOf(bytes);
@@ -373,7 +431,11 @@ export class SheetDocument implements vscode.CustomDocument {
   async revert(): Promise<void> {
     const before = this.currentEditId();
     const bytes = await vscode.workspace.fs.readFile(this.uri);
-    await this.loadFromDisk(bytes, this.changes, true);
+    try {
+      await this.loadFromDisk(bytes, this.changes, true);
+    } catch (err) {
+      throw isCancelled(err) ? new vscode.CancellationError() : err;
+    }
     // An edit typed while the file was read is gone from the model but still on VS Code's
     // stack: keep the sheet unsaved rather than call it clean.
     if (this.currentEditId() !== before) this.savedEditId = -1;
@@ -696,9 +758,11 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       return;
     }
     const hash = hashOf(bytes);
-    // This document's own save, a version already kept over, or one already asked about.
-    if (hash === doc.diskHash || hash === doc.keptHash || hash === doc.askedHash) return;
+    // This document's own save, a version already kept over, one already asked about (or
+    // cancelled or refused), or one being read now.
+    if (hash === doc.diskHash || hash === doc.keptHash || hash === doc.askedHash || hash === doc.readingHash) return;
     if (!doc.isDirty) {
+      doc.readingHash = hash;
       try {
         if (await doc.loadFromDisk(bytes, at)) {
           vscode.window.setStatusBarMessage(`Reloaded "${name}": it changed on disk.`, 4000);
@@ -711,10 +775,27 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         // An edit and its undo came and went: read the file again, as of now.
         if (!doc.isDirty) return void this.diskChanged(doc, panel, retry);
         // An edit arrived while the file was read: keep it and ask.
-      } catch {
+      } catch (err) {
         if (doc.isClosed) return;
+        if (isCancelled(err)) {
+          // Cancelled in its notification: that version is not read again for another event,
+          // and a save asks before it replaces it.
+          doc.askedHash = hash;
+          vscode.window.setStatusBarMessage(`"${name}" changed on disk; reading it was cancelled, so the sheet shows the earlier version.`, 6000);
+          return;
+        }
+        if (err instanceof workbook().ReadRefused) {
+          // Too large or complex to read here: reading it again would end the same way.
+          doc.askedHash = hash;
+          void vscode.window.showWarningMessage(
+            `"${name}" changed on disk, and the new version was not loaded. ${err.message} The sheet shows the earlier version; saving asks before it replaces the file.`,
+          );
+          return;
+        }
         this.unreadable(doc, panel, name, retry);
         return;
+      } finally {
+        if (doc.readingHash === hash) doc.readingHash = undefined;
       }
       if (doc.isClosed) return;
     }

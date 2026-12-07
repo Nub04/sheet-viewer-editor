@@ -93,7 +93,11 @@ const vscodeStub = {
       return modal ? fake.answers.shift() : undefined;
     },
     terminals: [],
+    // A read that runs over 2 s shows a notification (see provider.ts's readWithProgress).
+    withProgress: (options, task) => Promise.resolve(task({ report() {} }, { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) })),
   },
+  ProgressLocation: { Notification: 15 },
+  CancellationError: class CancellationError extends Error {},
   commands: { executeCommand: async () => {} },
   extensions: { getExtension: () => undefined },
   env: {},

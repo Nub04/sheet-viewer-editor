@@ -36,6 +36,11 @@ export interface ReadOptions {
   timeoutMs?: number;
   /** The child's script; workbookReader.js next to this bundle unless a test names another. */
   readerFile?: string;
+  /**
+   * Told when the read starts ("reading"), and while it waits for another read to end, which
+   * one: its file's name, or undefined when that read gave none.
+   */
+  onState?: (state: "reading" | { behind: string | undefined }) => void;
 }
 
 /** The argument that tells the reader's bundle it was started as the reader (see workbookReader.ts). */
@@ -100,6 +105,20 @@ export class ReadCancelled extends Error {
   constructor() {
     super("The file was closed before it was read.");
     this.name = "AbortError";
+  }
+}
+
+/**
+ * The error a read ends with when the file reached one of its limits: the heap limit, the time
+ * limit, or the reply limit. Reading the same bytes again would end the same way.
+ */
+export class ReadRefused extends Error {
+  constructor(
+    message: string,
+    readonly limit: "heap" | "time" | "reply",
+  ) {
+    super(message);
+    this.name = "ReadRefused";
   }
 }
 
@@ -216,6 +235,7 @@ export function readInChild(bytes: Uint8Array, fileType: LibraryFileType, option
       options.signal.addEventListener("abort", read.onAbort, { once: true });
     }
     queue.push(read);
+    if (running) options.onState?.({ behind: running.options.name });
     next();
   });
 }
@@ -230,6 +250,8 @@ function next(): void {
   const read = queue.shift();
   if (!read) return;
   running = read;
+  read.options.onState?.("reading");
+  for (const waiting of queue) waiting.options.onState?.({ behind: read.options.name });
   start(read);
 }
 
@@ -281,14 +303,16 @@ function settle(read: Read, result: SentModel | Error, answered = false): void {
 function start(read: Read): void {
   const { heapMb, timeoutMs, replyMb, memory, short } = readLimits(read.options);
   const name = read.options.name ? `"${read.options.name}"` : "this file";
-  const tooLarge = (why: string) => new Error(`Sheet Editor cannot open ${name}: it is too large or too complex to read here (${why}). The file is unchanged.`);
+  const tooLarge = (why: string, limit: ReadRefused["limit"]) =>
+    new ReadRefused(`Sheet Editor cannot open ${name}: it is too large or too complex to read here (${why}). The file is unchanged.`, limit);
   const heapReached = () =>
     short
-      ? new Error(
+      ? new ReadRefused(
           `Sheet Editor cannot open ${name}: reading it needs more memory than is free right now. It used more than ${countText(heapMb)} MB, ` +
             `the most a read may use while ${countText(memory.availableMb ?? 0)} MB are free. Close other programs and open it again. The file is unchanged.`,
+          "heap",
         )
-      : tooLarge(`reading it needed more than ${countText(heapMb)} MB of memory`);
+      : tooLarge(`reading it needed more than ${countText(heapMb)} MB of memory`, "heap");
   const file = read.options.readerFile ?? path.join(__dirname, "workbookReader.js");
   if (!path.isAbsolute(file) || !fs.existsSync(file)) {
     settle(read, cannotStart(`its file ${file} is missing`));
@@ -316,7 +340,7 @@ function start(read: Read): void {
     const answer = readerAnswer(message, replyMb);
     if ("sent" in answer) settle(read, answer.sent, true);
     else if ("error" in answer) settle(read, new Error(answer.error), true);
-    else if (answer.limit === "reply") settle(read, tooLarge(`its cells and formulas come to more than ${countText(replyMb)} MB`), true);
+    else if (answer.limit === "reply") settle(read, tooLarge(`its cells and formulas come to more than ${countText(replyMb)} MB`, "reply"), true);
     else settle(read, heapReached());
   });
   child.on("error", (err) => {
@@ -351,7 +375,7 @@ function start(read: Read): void {
     });
   });
   const seconds = Math.round(timeoutMs / 1000);
-  read.timer = setTimeout(() => settle(read, tooLarge(`reading it took longer than ${countText(seconds)} second${seconds === 1 ? "" : "s"}`)), timeoutMs);
+  read.timer = setTimeout(() => settle(read, tooLarge(`reading it took longer than ${countText(seconds)} second${seconds === 1 ? "" : "s"}`, "time")), timeoutMs);
   child.send({ bytes: read.bytes, fileType: read.fileType, heapMb, replyMb, deadlineMs: timeoutMs + CHILD_DEADLINE_EXTRA_MS }, (err) => {
     if (err) settle(read, cannotStart(err.message));
   });

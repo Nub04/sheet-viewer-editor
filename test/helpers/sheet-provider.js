@@ -64,7 +64,30 @@ const fake = {
   readDelay: 0,
   /** Information messages shown. */
   infos: [],
+  /** Progress notifications shown: { title, cancellable, messages, cancel(), done }. */
+  progress: [],
 };
+
+/** VS Code's error for a cancelled operation, as the API makes it. */
+class CancellationError extends Error {
+  constructor() {
+    super("Canceled");
+    this.name = "Canceled";
+  }
+}
+
+/** window.withProgress: records the notification; its cancel() presses its Cancel button. */
+function withProgress(options, task) {
+  const listeners = [];
+  const shown = { title: options.title, cancellable: options.cancellable, location: options.location, messages: [], done: false };
+  shown.cancel = () => {
+    token.isCancellationRequested = true;
+    for (const f of listeners) f();
+  };
+  const token = { isCancellationRequested: false, onCancellationRequested: (f) => (listeners.push(f), { dispose() {} }) };
+  fake.progress.push(shown);
+  return Promise.resolve(task({ report: (v) => shown.messages.push(v.message) }, token)).finally(() => (shown.done = true));
+}
 
 class RelativePattern {
   constructor(base, pattern) {
@@ -76,6 +99,8 @@ class RelativePattern {
 const vscodeStub = {
   Uri,
   EventEmitter,
+  CancellationError,
+  ProgressLocation: { SourceControl: 1, Window: 10, Notification: 15 },
   workspace: {
     fs: {
       readFile: async (u) => {
@@ -116,6 +141,7 @@ const vscodeStub = {
       fake.status.push(text);
       return { dispose() {} };
     },
+    withProgress,
   },
   commands: {
     executeCommand: async (id, ...args) => {
@@ -247,6 +273,7 @@ function resetFake() {
   fake.installed.clear();
   fake.readDelay = 0;
   fake.infos.length = 0;
+  fake.progress.length = 0;
 }
 
-module.exports = { open, cleanup, fake, resetFake, workbook, tmp, Uri: vscodeStub.Uri };
+module.exports = { open, cleanup, fake, resetFake, workbook, tmp, Uri: vscodeStub.Uri, CancellationError };
