@@ -298,6 +298,10 @@ function settle(read: Read, result: SentModel | Error, answered = false): void {
   }
   if (result instanceof Error) read.reject(result);
   else read.resolve(result);
+  // The read stays known until its child exits. It keeps neither the file nor, through its
+  // promise, the answer as it came in, which the open document must not hold.
+  read.resolve = read.reject = () => {};
+  read.bytes = new Uint8Array(0);
 }
 
 function start(read: Read): void {

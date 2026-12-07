@@ -32,9 +32,10 @@ const refused = (name) =>
  * process that reads with LIMITS, and gives what happened: the error, or that it opened; how
  * long the open took; the longest gap between two runs of a 10 ms timer of that process
  * meanwhile; how far its heap grew; how far its peak memory rose (`how` says how that was
- * measured); and, for a file that opened, what the open document holds: `heldMb`, its heap
- * and the memory outside the heap (external, which counts the ArrayBuffers, also given
- * apart). A process still busy after `wait` ms is ended, and says so.
+ * measured); and, for a file that opened, what the open document holds once its reader has
+ * exited: `heldMb`, its heap and the memory outside the heap (external, which counts the
+ * ArrayBuffers, also given apart). `atOpen` is the same just after the open, with the reads'
+ * state then, for messages. A process still busy after `wait` ms is ended, and says so.
  */
 function openFresh(bytes, name, wait = 60000, limits = LIMITS) {
   const input = path.join(childTmp, `input-${process.hrtime.bigint()}`);
@@ -67,15 +68,21 @@ const settle = async () => {
   const t0 = Date.now();
   let error;
   let opened = false;
-  let held;
+  let held, atOpen;
   try {
     const s = await sp.open(bytes, ${JSON.stringify(name)});
     // The answer is taken in and the model built in steps that may end just before this one.
     gapMs = Math.max(gapMs, performance.now() - last);
     opened = true;
+    const heldNow = () => {
+      const m = process.memoryUsage();
+      return { heapMb: (m.heapUsed - m0.heapUsed) / MB, externalMb: (m.external - m0.external) / MB, arrayBuffersMb: (m.arrayBuffers - m0.arrayBuffers) / MB };
+    };
     await settle();
-    const m = process.memoryUsage();
-    held = { heapMb: (m.heapUsed - m0.heapUsed) / MB, externalMb: (m.external - m0.external) / MB, arrayBuffersMb: (m.arrayBuffers - m0.arrayBuffers) / MB };
+    atOpen = { ...heldNow(), reads: sp.workbook.readState() };
+    for (let i = 0; i < 500 && (sp.workbook.readState().running || sp.workbook.readState().waiting); i++) await new Promise((r) => setTimeout(r, 10));
+    await settle();
+    held = { ...heldNow(), reads: sp.workbook.readState() };
     s.close();
     s.doc.dispose();
   } catch (e) {
@@ -88,9 +95,9 @@ const settle = async () => {
   await settle();
   const heapGrewMb = (process.memoryUsage().heapUsed - m0.heapUsed) / MB;
   const heldMb = held && held.heapMb + held.externalMb;
-  process.stdout.write(JSON.stringify({ error, opened, ms, gapMs, heapGrewMb, peakGrewMb, heldMb, held, how: memory.how }));
+  process.stdout.write(JSON.stringify({ error, opened, ms, gapMs, heapGrewMb, peakGrewMb, heldMb, held, atOpen, how: memory.how }));
   await memory.stop();
-  sp.cleanup();
+  await sp.cleanup();
   process.exit(0);
 })();`;
   return new Promise((resolve) => {
@@ -484,8 +491,8 @@ test("what a file can make the host take: just under the reply limit it opens wi
   assert.equal(under.error, undefined);
   assert.ok(under.opened);
   assert.ok(under.peakGrewMb < 3.3 * 16 + 24, `the host's peak memory rose by ${Math.round(under.peakGrewMb)} MB`);
-  assert.ok(under.heldMb < 16 + 8, `the open document holds ${Math.round(under.heldMb)} MB of heap`);
-  assert.ok(under.held.externalMb < 4, `the open document holds ${Math.round(under.held.externalMb)} MB outside the heap`);
+  assert.ok(under.heldMb < 16 + 8, `the open document holds ${Math.round(under.heldMb)} MB of heap and outside it: ${JSON.stringify({ held: under.held, atOpen: under.atOpen })}`);
+  assert.ok(under.held.externalMb < 4, `the open document holds ${Math.round(under.held.externalMb)} MB outside the heap: ${JSON.stringify({ held: under.held, atOpen: under.atOpen })}`);
   const over = await openFresh(books.sharedForm("upperSI", 1900), "over.xlsx", 60000, limits);
   assert.match(over.error ?? "(opened)", /^Sheet Editor cannot open "(?:[a-z0-9]+-)?over\.xlsx": it is too large or too complex to read here \(its cells and formulas come to more than 16 MB\)\. The file is unchanged\.$/);
   assert.ok(over.peakGrewMb < 24, `the host's peak memory rose by ${Math.round(over.peakGrewMb)} MB`);
@@ -506,7 +513,10 @@ test("an open file whose model keeps typed arrays holds them, not the answer the
   }
   const got = await openFresh(new Uint8Array(XLSX.write(book, { type: "buffer", bookType: "xlsx" })), "kept.xlsx", 120000, { heapMb: 1024, timeoutMs: 60000 });
   assert.equal(got.error, undefined);
-  assert.ok(got.held.externalMb < 8, `the open document holds ${Math.round(got.held.externalMb)} MB outside the heap (${Math.round(got.held.arrayBuffersMb)} MB in ArrayBuffers)`);
+  assert.ok(
+    got.held.externalMb < 8,
+    `the open document holds ${Math.round(got.held.externalMb)} MB outside the heap (${Math.round(got.held.arrayBuffersMb)} MB in ArrayBuffers): ${JSON.stringify({ held: got.held, atOpen: got.atOpen })}`,
+  );
 });
 
 // ---------------------------------------------------------------------------- the child's life
