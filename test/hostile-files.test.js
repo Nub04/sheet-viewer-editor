@@ -213,4 +213,108 @@ test("2c: a normal .tar.gz still opens and reads", async () => {
   assert.equal(new TextDecoder().decode(await a.read("hello.txt")), "hello");
 });
 
+// ---------------------------------------------------------------------------
+// 2d. A .mat whose compressed element unpacks to a huge size. inflateSync had no output
+// limit, and the grid was then built from whatever came out, one string per element.
+// ---------------------------------------------------------------------------
+
+const Z = require("zlib");
+
+/**
+ * A zlib stream of `prefix` followed by `zeroMb` MB of zeros, built from full-flush deflate
+ * pieces so the test never deflates (or holds) the zeros: about 1 KB per MB.
+ */
+function zlibOfPrefixAndZeros(prefix, zeroMb) {
+  const head = Z.deflateRawSync(prefix, { finishFlush: Z.constants.Z_FULL_FLUSH });
+  const mb = Z.deflateRawSync(Buffer.alloc(1 << 20), { finishFlush: Z.constants.Z_FULL_FLUSH, level: 9 });
+  const tail = Z.deflateRawSync(Buffer.alloc(0));
+  // Adler-32 of prefix + zeros: a zero byte leaves A as it is and adds A to B.
+  let a = 1;
+  let b = 0;
+  for (const x of prefix) {
+    a = (a + x) % 65521;
+    b = (b + a) % 65521;
+  }
+  b = (b + ((zeroMb * 2 ** 20) % 65521) * a) % 65521;
+  const adler = Buffer.alloc(4);
+  adler.writeUInt32BE(((b << 16) | a) >>> 0);
+  return Buffer.concat([Buffer.from([0x78, 0xda]), head, ...Array(zeroMb).fill(mb), tail, adler]);
+}
+
+const matTag = (type, nbytes) => {
+  const t = Buffer.alloc(8);
+  t.writeUInt32LE(type, 0);
+  t.writeUInt32LE(nbytes, 4);
+  return t;
+};
+
+function matHeader() {
+  const h = Buffer.alloc(128, 0x20);
+  h.write("MATLAB 5.0 MAT-file, written by a test", 0, "latin1");
+  h.fill(0, 116, 124);
+  h.writeUInt16LE(0x0100, 124);
+  h.write("IM", 126, "latin1");
+  return h;
+}
+
+/**
+ * A little-endian .mat holding one compressed miMATRIX: class `cls`, `rows` x `cols`, and,
+ * when `dataType` is given, a data element of `zeroMb` MB of zeros. Without `dataType`
+ * the zeros follow the header anyway, so the element still unpacks to that size.
+ */
+function compressedMat({ cls, rows, cols, dataType, zeroMb }) {
+  const flags = Buffer.concat([matTag(6, 8), Buffer.from([cls, 0, 0, 0, 0, 0, 0, 0])]);
+  const dims = Buffer.concat([matTag(5, 8), Buffer.alloc(8)]);
+  dims.writeInt32LE(rows, 8);
+  dims.writeInt32LE(cols, 12);
+  const name = Buffer.concat([matTag(1, 3), Buffer.from("big\0\0\0\0\0", "latin1")]);
+  const dataHead = dataType ? matTag(dataType, zeroMb * 2 ** 20) : Buffer.alloc(0);
+  const body = Buffer.concat([flags, dims, name, dataHead]);
+  const element = Buffer.concat([matTag(14, body.length + zeroMb * 2 ** 20), body]);
+  const z = zlibOfPrefixAndZeros(element, zeroMb);
+  return new Uint8Array(Buffer.concat([matHeader(), matTag(15, z.length), z]));
+}
+
+test("2d: a .mat element that unpacks past 512 MB is listed as unreadable, kept as it is, and never held whole", () => {
+  // A cell array (shown read-only anyway) whose element unpacks to 640 MB.
+  const bytes = compressedMat({ cls: 1, rows: 1, cols: 1, zeroMb: 640 });
+  assert.ok(bytes.length < 1024 * 1024, `file is ${bytes.length} bytes`);
+  const peakBefore = process.resourceUsage().maxRSS;
+  let model;
+  const t = Date.now();
+  model = wb.parseModel(bytes, "mat");
+  const ms = Date.now() - t;
+  const grewMb = (process.resourceUsage().maxRSS - peakBefore) / 1024;
+  assert.equal(model.sheets.length, 1);
+  assert.equal(model.sheets[0].editable, false);
+  assert.match(model.sheets[0].note, /unpacks to more than 512 MB\. It is kept unchanged when you save\./);
+  assert.ok(ms < 3000, `took ${ms} ms`);
+  assert.ok(grewMb < 900, `peak memory grew by ${Math.round(grewMb)} MB`);
+  // Saving writes the element back byte for byte.
+  assert.deepEqual(wb.serializeModel(model).bytes, bytes);
+});
+
+test("2d: a .mat matrix of more cells than the grid holds is shown read-only instead of built cell by cell", () => {
+  // 4096 x 6144 uint8 = 25,165,824 cells (24 MB of data), over the 20,000,000-cell limit.
+  const bytes = compressedMat({ cls: 9, rows: 4096, cols: 6144, dataType: 2, zeroMb: 24 });
+  const t = Date.now();
+  const model = wb.parseModel(bytes, "mat");
+  const ms = Date.now() - t;
+  const sheet = model.sheets[0];
+  assert.equal(sheet.name, "big");
+  assert.equal(sheet.editable, false);
+  assert.match(sheet.note, /^4096×6144 uint8 array, more than the 20,000,000 cells the grid shows, shown read-only$/);
+  assert.ok(ms < 2000, `took ${ms} ms`);
+  assert.deepEqual(wb.serializeModel(model).bytes, bytes);
+});
+
+test("2d: a small compressed .mat matrix still opens as an editable grid", () => {
+  const bytes = compressedMat({ cls: 9, rows: 1024, cols: 1024, dataType: 2, zeroMb: 1 });
+  const sheet = wb.parseModel(bytes, "mat").sheets[0];
+  assert.equal(sheet.editable, true);
+  assert.equal(sheet.cells.length, 1024);
+  assert.equal(sheet.cells[0].length, 1024);
+  assert.equal(sheet.cells[1023][1023], "0");
+});
+
 module.exports = { zip64CountBomb, timed };

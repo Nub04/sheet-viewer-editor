@@ -3,6 +3,7 @@
 // other variable (cell, struct, object, sparse, complex, N-D) is kept as its
 // original bytes, so it survives a save untouched.
 import { inflateSync } from "zlib";
+import { MAX_MAT_ELEMENT_BYTES, MAX_SHEET_CELLS, countText } from "./limits";
 
 // Data types (miTYPE)
 const miINT8 = 1;
@@ -260,6 +261,13 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
     return v;
   }
 
+  // One string per element (one per row of a char array, as long as the row): a matrix
+  // too big for the grid stays read-only and is kept as it is.
+  if (rows * cols > MAX_SHEET_CELLS) {
+    v.note = `${rows}×${cols} ${className} array, more than the ${countText(MAX_SHEET_CELLS)} cells the grid shows, shown read-only`;
+    return v;
+  }
+
   const dataTag = readTag(view, off, le);
   v.dataAt = dataTag.dataOffset - (start - 8);
   v.dataType = dataTag.type;
@@ -375,6 +383,25 @@ export function parseMat(bytes: Uint8Array): MatFile {
   return { header, littleEndian, variables, tail };
 }
 
+class ElementTooLarge extends Error {
+  constructor() {
+    super(`A compressed element unpacks to more than ${MAX_MAT_ELEMENT_BYTES / 1024 / 1024} MB`);
+  }
+}
+
+/**
+ * A compressed element's bytes, refused past MAX_MAT_ELEMENT_BYTES: a few KB of zlib can
+ * unpack to gigabytes, and without a limit all of it was held at once.
+ */
+function inflateElement(compressed: Uint8Array): Uint8Array {
+  try {
+    return inflateSync(compressed, { maxOutputLength: MAX_MAT_ELEMENT_BYTES });
+  } catch (err) {
+    if ((err as { code?: unknown })?.code === "ERR_BUFFER_TOO_LARGE") throw new ElementTooLarge();
+    throw err;
+  }
+}
+
 function unreadable(raw: Uint8Array, why: string): MatVariable {
   return {
     name: "(unreadable)",
@@ -396,9 +423,9 @@ function parseElement(tag: Tag, bytes: Uint8Array, view: DataView, le: boolean, 
   if (tag.type === miCOMPRESSED) {
     let inflated: Uint8Array;
     try {
-      inflated = inflateSync(bytes.subarray(tag.dataOffset, tag.dataOffset + tag.nbytes));
-    } catch {
-      return unreadable(raw, "A compressed element could not be decompressed");
+      inflated = inflateElement(bytes.subarray(tag.dataOffset, tag.dataOffset + tag.nbytes));
+    } catch (err) {
+      return unreadable(raw, err instanceof ElementTooLarge ? err.message : "A compressed element could not be decompressed");
     }
     const inner = new DataView(inflated.buffer, inflated.byteOffset, inflated.byteLength);
     let innerTag: Tag;
@@ -611,7 +638,7 @@ function toSmallInteger(text: string, className: string): number {
 function elementBytes(le: boolean, v: MatVariable): Uint8Array {
   const view = new DataView(v.raw.buffer, v.raw.byteOffset, v.raw.byteLength);
   if (view.getUint32(0, le) !== miCOMPRESSED) return v.raw;
-  return inflateSync(v.raw.subarray(8, 8 + view.getUint32(4, le)));
+  return inflateElement(v.raw.subarray(8, 8 + view.getUint32(4, le)));
 }
 
 /**
