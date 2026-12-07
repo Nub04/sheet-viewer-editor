@@ -948,8 +948,9 @@ function takenFields(sent: Model, bad: (why: string) => never): Model {
       isObject(n) &&
       typeof n.Name === "string" &&
       typeof n.Ref === "string" &&
-      // A name local to a sheet names one the workbook has (the reader drops any other).
-      (n.Sheet === undefined || (Number.isInteger(n.Sheet) && (n.Sheet as number) >= 0 && (n.Sheet as number) < sent.sheets.length)) &&
+      // A name local to a sheet: a whole number. It may name a sheet the workbook does not have
+      // (a damaged file); nothing here looks the sheet up, and a save writes the name back.
+      (n.Sheet === undefined || (Number.isSafeInteger(n.Sheet) && (n.Sheet as number) >= 0)) &&
       (n.Comment === undefined || typeof n.Comment === "string");
     if (!Array.isArray(sent.names) || !sent.names.every(named)) bad("its defined names are not names");
     model.names = sent.names.map(({ Name, Ref, Sheet, Comment }) => ({ Name, Ref, ...(Sheet !== undefined && { Sheet }), ...(Comment !== undefined && { Comment }) }));

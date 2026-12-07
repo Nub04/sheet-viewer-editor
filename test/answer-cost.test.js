@@ -170,6 +170,8 @@ test("each field the host takes from the reader has its type and range checked: 
   };
   // What an honest reader sends is taken.
   assert.equal(take(answer({ names: [{ Name: "n", Ref: "S!$A$1", Sheet: 0 }], xlsx: xlsx() })), "taken");
+  // A name local to a sheet the workbook does not have (a damaged file) is kept, to be written back.
+  assert.equal(take(answer({ names: [{ Name: "n", Ref: "S!$A$1", Sheet: 5 }] })), "taken");
   const withKept = (k) => {
     const a = answer({});
     a.model.sheets[0].kept = kept(k);
@@ -179,7 +181,6 @@ test("each field the host takes from the reader has its type and range checked: 
   const cases = {
     "a defined name's sheet 1e300": answer({ names: [{ Name: "n", Ref: "S!$A$1", Sheet: 1e300 }] }),
     "a defined name's sheet -5": answer({ names: [{ Name: "n", Ref: "S!$A$1", Sheet: -5 }] }),
-    "a defined name's sheet past the sheets": answer({ names: [{ Name: "n", Ref: "S!$A$1", Sheet: 1 }] }),
     "a formula text that is a Map value of another kind": answer({ xlsx: xlsx({ formulas: [new Map([["0:0", { a: 1 }]])] }) }),
     "more sheet parts than sheet names": answer({ xlsx: xlsx({ sheetParts: ["a", "b"] }) }),
     "a sheet part of 100,000 characters": answer({ xlsx: xlsx({ sheetParts: ["x".repeat(100_000)] }) }),
@@ -196,16 +197,34 @@ test("each field the host takes from the reader has its type and range checked: 
   }
 });
 
-test("a workbook whose defined name names a sheet it does not have opens: the reader drops that name", async () => {
+test("a workbook whose defined name names a sheet it does not have opens, and both saves keep that name", async () => {
   const XLSX = require("xlsx");
+  const { unzipSync, strFromU8 } = require("fflate");
   const book = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["a"]]), "S");
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["a", "b"], ["c", "d"]]), "S");
   book.Workbook = { Names: [{ Name: "kept", Ref: "S!$A$1" }, { Name: "local", Ref: "S!$A$1", Sheet: 0 }, { Name: "stray", Ref: "S!$A$1", Sheet: 5 }] };
   const bytes = new Uint8Array(XLSX.write(book, { type: "buffer", bookType: "xlsx" }));
+  const names = (out) => (strFromU8(unzipSync(out)["xl/workbook.xml"]).match(/<definedName [^>]*>/g) ?? []).join(" ");
   const wb = require(path.join(repo, "dist", "workbook.js"));
   try {
     const model = await wb.parseModel(bytes, "xlsx");
-    assert.deepEqual(model.names.map((n) => n.Name), ["kept", "local"]);
+    assert.deepEqual(model.names.map((n) => [n.Name, n.Sheet]), [["kept", undefined], ["local", 0], ["stray", 5]]);
+    // A cell edit: the package is patched.
+    model.sheets[0].cells[0][0] = "edited";
+    const patched = wb.serializeModel(model);
+    assert.equal(patched.warning, undefined);
+    assert.match(names(patched.bytes), /name="stray" localSheetId="5"/);
+    // A row inserted: the workbook is rebuilt from its cells, and says so.
+    const moved = await wb.parseModel(bytes, "xlsx");
+    const step = wb.structuralStep(moved.sheets[0].cells, "addRow", 0);
+    const refs = wb.referenceStep(moved, 0, step);
+    step.redo(moved.sheets[0].cells);
+    refs.redo(moved);
+    wb.noteMove(moved.sheets[0], step, true);
+    const rebuilt = wb.serializeModel(moved);
+    assert.match(rebuilt.warning ?? "", /rebuilds it/);
+    assert.match(names(rebuilt.bytes), /name="stray" localSheetId="5"/);
+    assert.match(names(rebuilt.bytes), /name="local" localSheetId="0"/);
   } finally {
     wb.stopAllReads();
   }

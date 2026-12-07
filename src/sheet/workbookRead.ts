@@ -198,7 +198,7 @@ function read(bytes: Uint8Array, fileType: LibraryFileType): Model {
   if (sheets.length === 0) sheets.push({ name: "Sheet1", cells: [[""]], editable: true });
   const model: Model = { fileType, sheets };
   if (date1904) model.date1904 = true;
-  const names = definedNames(wb, sheets.length);
+  const names = definedNames(wb);
   if (names.length > 0) model.names = names;
   if (lineBreaks?.unreadable) model.lineBreaksLost = true;
   if (fileType === "xlsx" || fileType === "xlsm") {
@@ -226,14 +226,16 @@ function eachGridCell(
 }
 
 /** The defined names of a workbook, without Excel's hidden filter ranges. */
-function definedNames(wb: XLSX.WorkBook, sheetCount: number): DefinedName[] {
+function definedNames(wb: XLSX.WorkBook): DefinedName[] {
   const out: DefinedName[] = [];
   for (const n of wb.Workbook?.Names ?? []) {
     if (!n || typeof n.Name !== "string" || typeof n.Ref !== "string" || n.Name.startsWith("_xlnm._FilterDatabase")) continue;
     const name: DefinedName = { Name: n.Name, Ref: n.Ref };
-    // A sheet index the workbook does not have (a damaged file) is dropped: the host refuses one.
+    // A name local to a sheet the workbook does not have (a damaged file) is kept as it is, so
+    // a save writes it back. An index that is not a whole number of a safe size is not one a
+    // workbook can hold: the host would refuse it, so the name is left out.
     if (typeof n.Sheet === "number") {
-      if (!(Number.isInteger(n.Sheet) && n.Sheet >= 0 && n.Sheet < sheetCount)) continue;
+      if (!(Number.isSafeInteger(n.Sheet) && n.Sheet >= 0)) continue;
       name.Sheet = n.Sheet;
     }
     if (typeof n.Comment === "string") name.Comment = n.Comment;
