@@ -411,7 +411,9 @@ test("a file that still cannot be read after the retry is reported", async () =>
   await s.send({ type: "ready" });
   const first = s.doc.model;
   await rewrite(s.file, good.subarray(0, 100));
-  await wait(1200);
+  // Two reads in a child process, the retry between them: up to 5 s on a slow runner.
+  for (let t = Date.now(); fake.warnings.length === 0 && Date.now() - t < 5000; ) await wait(20);
+  await wait(300);
   assert.equal(s.doc.model, first);
   assert.equal(fake.warnings.length, 1);
   assert.match(fake.warnings[0].message, /changed on disk but could not be read/);
