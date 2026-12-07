@@ -153,7 +153,7 @@ test("workbook.js: kept while a file is being read for an open", async () => {
   assert.equal(sheetIdle().loaded(), false);
 });
 
-test("workbook.js: an .xlsx edited and saved after a release is saved byte for byte as without one", async () => {
+test("workbook.js: an .xlsx edited and saved after a release saves the same parts as without one", async () => {
   const timers = useFakeTimers();
   const editAndSave = async (name) => {
     const s = await sp.open(fx.buildWorkbook(), name);
@@ -173,7 +173,9 @@ test("workbook.js: an .xlsx edited and saved after a release is saved byte for b
   const afterRelease = await editAndSave("after.xlsx");
   assert.equal(sheetIdle().loaded(), true, "loaded again by the next file");
   assert.equal(afterRelease.length, before.length);
-  assert.equal(sha(afterRelease), sha(before));
+  // The zip's entry times come from the clock (a save across a two-second step differs there): the saved parts are compared.
+  const parts = (bytes) => Object.entries(unzipSync(new Uint8Array(bytes))).map(([n, b]) => `${n}:${sha(b)}`).join("\n");
+  assert.equal(parts(afterRelease), parts(before));
 });
 
 test("idle release: stop() clears the timer and arms no new one", async () => {
@@ -247,7 +249,7 @@ async function listParagraphs(p) {
 
 test("docxedit.js: kept while a Word preview is open, given back after it closes, and collected", async () => {
   const timers = useFakeTimers();
-  const p = await sp.openPreview(docxCopy("idle.docx"));
+  let p = await sp.openPreview(docxCopy("idle.docx"));
   const list = await listParagraphs(p);
   assert.equal(list.paras.length, 2);
   assert.equal(previewIdle().docxLoaded(), true);
@@ -255,6 +257,8 @@ test("docxedit.js: kept while a Word preview is open, given back after it closes
   assert.equal(previewIdle().docxLoaded(), true, "kept while the preview is open");
   const ref = exportsRef(docxFile);
   p.close();
+  // Its handle holds the panel's disposers, which reach the module: let go of it, as VS Code does.
+  p = undefined;
   timers.run(2);
   assert.equal(previewIdle().docxLoaded(), false);
   assert.equal(require.cache[docxFile], undefined);
