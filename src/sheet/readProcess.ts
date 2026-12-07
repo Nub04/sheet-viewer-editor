@@ -41,6 +41,12 @@ export interface ReadOptions {
    * one: its file's name, or undefined when that read gave none.
    */
   onState?: (state: "reading" | { behind: string | undefined }) => void;
+  /**
+   * The document the read is for, the same object for each of its reads: a read that waits for
+   * it takes the place in the queue of its read that waited before (one replaced by a newer
+   * version of the file), not a place at the back.
+   */
+  slot?: { place?: number };
 }
 
 /** The argument that tells the reader's bundle it was started as the reader (see workbookReader.ts). */
@@ -293,6 +299,8 @@ function replyTaker(replyMb: number): (message: unknown) => ReaderAnswer | undef
 }
 
 interface Read {
+  /** Its place in the queue: reads start in this order. */
+  place: number;
   bytes: Uint8Array;
   fileType: LibraryFileType;
   options: ReadOptions;
@@ -307,6 +315,10 @@ interface Read {
 }
 
 const queue: Read[] = [];
+/** The place the next read that has none takes. */
+let nextPlace = 0;
+/** The place of the read that started last: a slot's place before it has been passed. */
+let startedPlace = -1;
 let running: Read | undefined;
 
 /** The error a read ends with when its document closes or the extension stops first. */
@@ -443,7 +455,11 @@ export function readInChild(bytes: Uint8Array, fileType: LibraryFileType, option
   // No closure here refers to `bytes`, only the read, which lets them go when it ends. The stack
   // of a read's error refers to these closures, and a closure that referred to `bytes` kept the
   // whole file for as long as anything kept that error.
-  const read: Read = { bytes, fileType, options, resolve: () => {}, reject: () => {}, settled: false };
+  // A document's read that waited and was replaced left its place in the slot.
+  const kept = options.slot?.place;
+  const place = kept !== undefined && kept > startedPlace ? kept : nextPlace++;
+  if (options.slot) options.slot.place = place;
+  const read: Read = { place, bytes, fileType, options, resolve: () => {}, reject: () => {}, settled: false };
   const done = new Promise<SentModel>((resolve, reject) => {
     read.resolve = resolve;
     read.reject = reject;
@@ -452,7 +468,9 @@ export function readInChild(bytes: Uint8Array, fileType: LibraryFileType, option
     read.onAbort = () => settle(read, new ReadCancelled());
     options.signal.addEventListener("abort", read.onAbort, { once: true });
   }
-  queue.push(read);
+  let at = queue.length;
+  while (at > 0 && queue[at - 1].place > place) at--;
+  queue.splice(at, 0, read);
   if (running) options.onState?.({ behind: running.options.name });
   next();
   return done;
@@ -468,8 +486,13 @@ function next(): void {
   const read = queue.shift();
   if (!read) return;
   running = read;
+  // Started: the document's next read takes a new place.
+  if (read.options.slot) read.options.slot.place = undefined;
+  startedPlace = Math.max(startedPlace, read.place);
   read.options.onState?.("reading");
   for (const waiting of queue) waiting.options.onState?.({ behind: read.options.name });
+  // A callback may have ended it (an abort): then settle let the next read start instead.
+  if (read.settled) return;
   start(read);
 }
 
@@ -523,6 +546,7 @@ function settle(read: Read, result: SentModel | Error, answered = false): void {
 }
 
 function start(read: Read): void {
+  if (read.settled) return;
   const { heapMb, timeoutMs, replyMb, memory, short } = readLimits(read.options);
   const name = read.options.name ? `"${read.options.name}"` : "this file";
   const tooLarge = (why: string, limit: ReadRefused["limit"]) =>
@@ -566,7 +590,9 @@ function start(read: Read): void {
     const answer = take(message);
     if (answer === undefined) return;
     if ("sent" in answer) settle(read, answer.sent, true);
-    else if ("error" in answer) settle(read, new Error(answer.error), true);
+    // The reader does not know the file's name: its refusals say "this workbook", which the
+    // host names, as its own refusals do.
+    else if ("error" in answer) settle(read, new Error(read.options.name ? answer.error.replace(/^Sheet Editor cannot open this workbook:/, `Sheet Editor cannot open ${name}:`) : answer.error), true);
     else if (answer.limit === "reply") settle(read, tooLarge(`its cells and formulas come to more than ${countText(replyMb)} MB`, "reply"), true);
     else settle(read, heapReached());
   });

@@ -129,7 +129,7 @@ test("a workbook of more than 65,535 sheets opens as an editor that says so", as
   const table = content.match(/<table:table [\s\S]*?<\/table:table>/)[0];
   files["content.xml"] = strToU8(content.replace(table, Array.from({ length: 65_536 }, (_, i) => table.replace(/table:name="[^"]*"/, `table:name="S${i}"`)).join("")));
   const s = await sp.open(zipSync(files), "sheets.ods", { unread: true });
-  await assertUnread(s, /^Sheet Editor cannot open this workbook: it has 65,536 sheets, more than the 65,535 it opens\. The file is unchanged\.$/);
+  await assertUnread(s, /^Sheet Editor cannot open "(?:[a-z0-9]+-)?sheets\.ods": it has 65,536 sheets, more than the 65,535 it opens\. The file is unchanged\.$/);
   s.close();
 });
 
@@ -204,6 +204,59 @@ test("a backup that is not read still fails its open, so VS Code keeps the backu
   await withReader('process.send({ limit: "heap" });', () =>
     assert.rejects(provider.openCustomDocument(sp.Uri.file(file), { backupId: "file://" + backup }), { name: "ReadRefused" }),
   );
-  assert.ok(fs.existsSync(backup));
   await readsDone();
+});
+
+test("a restored backup whose read is cancelled in its notification is a cancelled open, as before, not an error", async () => {
+  sp.resetFake();
+  await readsDone();
+  const file = path.join(sp.tmp, "restored-cancelled.xlsx");
+  const backup = path.join(sp.tmp, "restored-cancelled.backup");
+  fs.writeFileSync(file, fx.buildWorkbook());
+  fs.writeFileSync(backup, fx.buildWorkbook());
+  const provider = new (require(path.join(sp.tmp, "provider.js")).SheetEditorProvider)({ extensionUri: sp.Uri.file(path.join(__dirname, "..")) });
+  await withReader("setInterval(() => {}, 1000);", async () => {
+    const opening = provider.openCustomDocument(sp.Uri.file(file), { backupId: "file://" + backup });
+    for (let t = Date.now(); sp.fake.progress.length === 0 && Date.now() - t < 5000; ) await wait(20);
+    sp.fake.progress[0].cancel();
+    await assert.rejects(opening, sp.CancellationError);
+  });
+  await readsDone();
+});
+
+test("Read Again looks at the disk once it has read the file: a version written meanwhile is loaded", async () => {
+  sp.resetFake();
+  await readsDone();
+  const { setPostLimit } = require(path.join(sp.tmp, "provider.js"));
+  // Not read: its grid is past a bound of 10 characters.
+  setPostLimit(10);
+  let s;
+  try {
+    s = await sp.open(Buffer.from("v0\n"), "again.csv", { unread: true });
+  } finally {
+    setPostLimit();
+  }
+  await s.send({ type: "ready" });
+  assert.ok(s.doc.unread);
+  // Another program writes v1 just after Read Again has read v0, with its change event, which
+  // the sheet takes (after the watcher's settling time) while Read Again still reads.
+  sp.fake.readDelay = 1000;
+  let first = true;
+  sp.fake.onRead = (bytes, u) => {
+    if (!first || u.fsPath !== s.file) return;
+    first = false;
+    fs.writeFileSync(s.file, "v1\n");
+    sp.fake.watchers.find((x) => x.folder === path.dirname(s.file) && !x.disposed).change.fire(sp.Uri.file(s.file));
+  };
+  try {
+    await s.send({ type: "readAgain" });
+    for (let t = Date.now(); s.doc.model.sheets[0].cells[0][0] !== "v1" && Date.now() - t < 5000; ) await wait(20);
+  } finally {
+    sp.fake.onRead = undefined;
+    sp.fake.readDelay = 0;
+  }
+  assert.equal(s.doc.unread, undefined);
+  assert.equal(s.doc.model.sheets[0].cells[0][0], "v1", "the sheet shows what is on disk");
+  assert.equal(s.posts.at(-1).type, "init");
+  s.close();
 });

@@ -73,6 +73,7 @@ const fake = {
   postAsJson: false,
   postedChars: [],
   postThrows: 0,
+  postRejects: 0,
 };
 
 /** VS Code's error for a cancelled operation, as the API makes it. */
@@ -122,7 +123,7 @@ const vscodeStub = {
         // A test can make reads slow, to land an edit while one is in flight.
         const bytes = new Uint8Array(fs.readFileSync(u.fsPath));
         // A test can follow what becomes of each file read.
-        fake.onRead?.(bytes);
+        fake.onRead?.(bytes, u);
         if (fake.readDelay) await new Promise((r) => setTimeout(r, fake.readDelay));
         return bytes;
       },
@@ -225,9 +226,15 @@ async function open(bytes, name, { unread = false } = {}) {
       cspSource: "vscode-resource:",
       asWebviewUri: (u) => u,
       postMessage: (m) => {
+        // VS Code's postMessage is async: a message it cannot send rejects (postRejects). A
+        // synchronous throw (postThrows) is kept for a webview of another kind.
         if (fake.postThrows > 0) {
           fake.postThrows--;
           throw new RangeError("Invalid string length");
+        }
+        if (fake.postRejects > 0) {
+          fake.postRejects--;
+          return Promise.reject(new RangeError("Invalid string length"));
         }
         if (fake.postAsJson) fake.postedChars.push(JSON.stringify(m).length);
         posts.push(m);
@@ -312,6 +319,7 @@ function resetFake() {
   fake.postAsJson = false;
   fake.postedChars.length = 0;
   fake.postThrows = 0;
+  fake.postRejects = 0;
 }
 
 module.exports = { open, cleanup, fake, resetFake, workbook, tmp, Uri: vscodeStub.Uri, CancellationError };

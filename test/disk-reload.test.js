@@ -896,3 +896,24 @@ test("package.json shows the button only for Data Wrangler's types, when it is i
   assert.equal(setting.type, "boolean");
   assert.equal(setting.default, true);
 });
+
+test("an open looks at the disk once the sheet watches it: a version written between the open's read and the watch is loaded", async () => {
+  resetFake();
+  let first = true;
+  fake.onRead = (bytes, u) => {
+    if (!first) return;
+    first = false;
+    // Another program writes just after the open read the file, before the watcher is set.
+    fs.writeFileSync(u.fsPath, "name,qty\nlater,9\n");
+  };
+  let s;
+  try {
+    s = await open(Buffer.from(CSV), "window.csv");
+  } finally {
+    fake.onRead = undefined;
+  }
+  await s.send({ type: "ready" });
+  for (let t = Date.now(); s.doc.model.sheets[0].cells[1][0] !== "later" && Date.now() - t < 3000; ) await wait(20);
+  assert.equal(s.doc.model.sheets[0].cells[1][0], "later", "no event came, and the sheet shows what is on disk");
+  s.close();
+});

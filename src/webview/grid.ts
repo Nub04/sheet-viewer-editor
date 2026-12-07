@@ -157,8 +157,19 @@ function dateKindAt(kf: number[] | undefined, r: number, c: number): number {
 let readOnly: string | undefined;
 
 /** Whether the user may change sheet `s`: one with cells, in a workbook that is not read-only. */
+/**
+ * Set while the host hides the grid ("unshown": too large to send after edits, or a post
+ * failed): the cells here are not the model's then, so nothing is edited until an init.
+ */
+let hidden = false;
+
 function canEdit(s: Sheet | undefined): boolean {
-  return !!s && s.editable && readOnly === undefined;
+  return !!s && s.editable && readOnly === undefined && !hidden;
+}
+
+/** Sends an edit to the host, unless the grid is hidden (see hidden). */
+function postEdit(msg: { type: "editCell" | "paste" | "structural" } & Record<string, unknown>): void {
+  if (!hidden) vscode.postMessage(msg);
 }
 
 function updateFormulaBar(): void {
@@ -573,7 +584,7 @@ function commitEdit(): void {
     td.textContent = displayValue(r, c, value);
     td.classList.toggle("num", looksNumeric(displayValue(r, c, value)));
   }
-  if (before !== value) vscode.postMessage({ type: "editCell", sheet: active, row: r, col: c, value });
+  if (before !== value) postEdit({ type: "editCell", sheet: active, row: r, col: c, value });
   // Other formula cells may depend on this one.
   if (formulas && before !== value) render(true);
   layoutAfterEdit();
@@ -582,7 +593,7 @@ function commitEdit(): void {
 function pasteBlock(r: number, c: number, values: string[][]): void {
   if (!canEdit(sheet())) return;
   for (let i = 0; i < values.length; i++) for (let j = 0; j < values[i].length; j++) setLocal(r + i, c + j, values[i][j]);
-  vscode.postMessage({ type: "paste", sheet: active, row: r, col: c, values });
+  postEdit({ type: "paste", sheet: active, row: r, col: c, values });
   render(true);
 }
 
@@ -755,7 +766,7 @@ function commitFormulaBar(): void {
   }
   if (!canEdit(s) || (s.cells[target.r]?.[target.c] ?? "") === value) return;
   setLocal(target.r, target.c, value, s);
-  vscode.postMessage({ type: "editCell", sheet: index, row: target.r, col: target.c, value });
+  postEdit({ type: "editCell", sheet: index, row: target.r, col: target.c, value });
   if (index === active) render(true);
 }
 
@@ -858,7 +869,7 @@ function gridHasFocus(): boolean {
 }
 
 document.addEventListener("keydown", (ev) => {
-  if (!gridHasFocus()) return;
+  if (hidden || !gridHasFocus()) return;
   const s = sheet();
   if (!s || !s.editable) return;
   const mod = ev.ctrlKey || ev.metaKey;
@@ -964,7 +975,7 @@ function structural(op: "addRow" | "addCol" | "delRow" | "delCol"): void {
   if (!canEdit(s)) return;
   commitEdit();
   const index = op === "addRow" ? cursor.r + 1 : op === "addCol" ? cursor.c + 1 : op === "delRow" ? cursor.r : cursor.c;
-  vscode.postMessage({ type: "structural", sheet: active, op, index });
+  postEdit({ type: "structural", sheet: active, op, index });
 }
 document.getElementById("addRow")!.onclick = () => structural("addRow");
 document.getElementById("addCol")!.onclick = () => structural("addCol");
@@ -1008,7 +1019,12 @@ window.addEventListener("message", (ev) => {
       readAgainBtn.disabled = false;
     }
     document.body.classList.add("unshown");
+    // An edit in progress is dropped, not sent when it closes: the host would not take it.
+    hidden = true;
+    editing = null;
+    fxTarget = null;
   } else if (msg?.type === "init") {
+    hidden = false;
     document.body.classList.remove("unshown");
   }
 });

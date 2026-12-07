@@ -219,10 +219,11 @@ export class ZipSizeError extends Error {
 }
 
 /**
- * fflate's unzipSync, after checkZipDirectory, within `budget`. A record that repeats one
- * already taken (the same name, data start, method and sizes: some JAR and installer tools list
- * an entry twice) is skipped: fflate would unpack the same bytes again under the same name, so
- * the result is the same without it. Every other entry it would unpack (each one `opts.filter`
+ * fflate's unzipSync, after checkZipDirectory, within `budget`. A record that repeats the last
+ * one taken under its name (the same data start, method and sizes: some JAR and installer tools
+ * list an entry twice) is skipped: fflate would unpack the same bytes again under the same name,
+ * and keeps the last record of a name, so the result is the same without it. A record of that
+ * name that differs from the last one taken (A, B, A) is unpacked, as fflate does. Every other entry it would unpack (each one `opts.filter`
  * takes) is counted at the size fflate makes for it, and the call throws ZipSizeError before it
  * unpacks an entry past either limit. So records of other names that point at one large entry's
  * data are each counted, and the total bounds them. Entries the filter skips are not counted,
@@ -232,7 +233,8 @@ export function unzipSync(bytes: Uint8Array, opts?: UnzipOptions, budget: ZipBud
   checkZipDirectory(bytes);
   const wanted = opts?.filter;
   let entries: ZipDirectoryEntry[] | undefined;
-  const taken = new Set<string>();
+  /** The last record unpacked under each name. */
+  const taken = new Map<string, string>();
   let index = 0;
   let total = 0;
   return fflateUnzipSync(bytes, {
@@ -243,9 +245,9 @@ export function unzipSync(bytes: Uint8Array, opts?: UnzipOptions, budget: ZipBud
       // Read once, and only when an entry is unpacked.
       entries ??= zipDirectory(bytes);
       const e = entries[i];
-      const key = JSON.stringify([file.name, e.dataStart, e.compression, e.compressedSize, e.originalSize]);
-      if (taken.has(key)) return false;
-      taken.add(key);
+      const key = JSON.stringify([e.dataStart, e.compression, e.compressedSize, e.originalSize]);
+      if (taken.get(file.name) === key) return false;
+      taken.set(file.name, key);
       const size = file.compression === 0 ? file.size : file.originalSize;
       if (size > budget.entryBytes) {
         throw new ZipSizeError(`This file cannot be read here: one of its parts unpacks to more than ${mbText(budget.entryBytes)} MB.`);

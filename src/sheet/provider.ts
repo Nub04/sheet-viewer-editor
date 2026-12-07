@@ -112,6 +112,7 @@ async function readWithProgress(uri: vscode.Uri, bytes: Uint8Array, signal: Abor
   const reading = workbook().parseModel(bytes, workbook().fileTypeOf(uri.path), {
     signal: own.signal,
     name,
+    slot: reload?.slot,
     onState: (s) => {
       if (s === "reading" && reload) reload.started = true;
       state = s === "reading" ? "Reading the file." : `Waiting for ${s.behind === undefined ? "another file" : `"${s.behind}"`} to be read first.`;
@@ -152,6 +153,8 @@ async function readWithProgress(uri: vscode.Uri, bytes: Uint8Array, signal: Abor
 interface ReloadRead {
   replaced: AbortController;
   started: boolean;
+  /** The document's place in the read queue (see ReadOptions.slot): a replaced read leaves it to the next. */
+  slot: { place?: number };
 }
 
 /** Cells one undo or redo step changed, so the webview can patch its copy instead of reloading. */
@@ -240,7 +243,7 @@ export class SheetDocument implements vscode.CustomDocument {
   /** The change stamp at which the model was last found small enough to send to the grid (see checkShowable), so it is not counted again for the same model. */
   checked: number | undefined;
   /** The reload of this document (see diskChanged): whether it runs, and whether it must look at the disk again. */
-  readonly reload: { running: boolean; again: boolean; read?: ReloadRead; failed?: string } = { running: false, again: false };
+  readonly reload: { running: boolean; again: boolean; read?: ReloadRead; failed?: string; slot: { place?: number } } = { running: false, again: false, slot: {} };
   /** A version on disk the user declined to save over: later saves of it stop without asking again (auto-save). */
   private declinedHash: string | undefined;
 
@@ -287,7 +290,8 @@ export class SheetDocument implements vscode.CustomDocument {
       if (token?.isCancellationRequested || (isCancelled(err) && !(err instanceof CancelledInNotification))) throw new vscode.CancellationError();
       // A backup that is not read fails the open, as before: VS Code then keeps the backup,
       // where an editor of nothing that is closed or saved could let it go.
-      if (restored) throw err;
+      // Cancelled in its notification: a cancelled open, as for any other cancel.
+      if (restored) throw err instanceof CancelledInNotification ? new vscode.CancellationError() : err;
       model = undefined;
       unread = notRead(uri, err);
     } finally {
@@ -650,10 +654,20 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     panel.webview.html = this.html(panel.webview, media);
 
     const name = path.basename(doc.uri.path);
-    // Every post goes through here: one that fails (VS Code turns each message into one JSON
-    // string, which can fail) is said in the editor area, and as a notification only when that
+    /**
+     * Whether the grid is hidden: its model was not sent (too large, or its post failed), so
+     * what the webview holds is not the model. While it is, no edit from the webview is taken
+     * (it would land on the cells of the grid the webview still has), and each change of the
+     * model (an undo or redo, a reload) sends the whole model, counted, so the grid comes back
+     * as soon as it fits.
+     */
+    let hidden = false;
+    // Every post goes through here. VS Code's postMessage is async: a message it cannot turn
+    // into JSON rejects (a webview that is gone resolves false). A synchronous throw is caught
+    // too. One that fails is said in the editor area, and as a notification only when that
     // fails too. Never an empty grid with no word.
     const failed = (err: unknown) => {
+      hidden = true;
       const message = `"${name}" could not be shown: ${err instanceof Error ? err.message : String(err)}. Close it and open it again.`;
       const warn = () => void vscode.window.showWarningMessage(message);
       try {
@@ -672,9 +686,16 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     // What the grid is sent is counted first (see MAX_POST_CHARS): a model past the bound is
     // not built into a message. At open and reload it is refused (see checkShowable); one that
     // edits made larger says so.
-    const tooLarge = (msg: object) =>
-      jsonChars(msg, postLimit) > postLimit &&
-      (post({ type: "unshown", message: `"${name}" is too large to show here (${gridTooLarge()}). Undo the last edits to show it again.`, readAgain: false }), true);
+    const tooLarge = (msg: object) => {
+      if (jsonChars(msg, postLimit) <= postLimit) return false;
+      hidden = true;
+      post({
+        type: "unshown",
+        message: `"${name}" is too large to show here (${gridTooLarge()}). Undo the last edits to show it again. Saving writes the file as it is now, which may then not open here.`,
+        readAgain: false,
+      });
+      return true;
+    };
     const sendModel = () => {
       if (doc.unread) {
         post({ type: "unshown", message: doc.unread.message, readAgain: true });
@@ -685,12 +706,14 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       const at = doc.changeStamp();
       if (doc.checked === at || !tooLarge(msg)) {
         doc.checked = at;
+        hidden = false;
         post(msg);
       }
     };
 
     const modelSub = doc.onModelChanged((diff) => {
-      if (!diff) return sendModel();
+      // Hidden: the webview has no grid to patch; the whole model, if it fits now.
+      if (!diff || hidden) return sendModel();
       const msg = { type: "cells", sheet: diff.sheet, updates: diff.updates };
       if (!tooLarge(msg)) post(msg);
     });
@@ -698,6 +721,8 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       if (!isObject(msg) || typeof msg.type !== "string") return;
       // Not read: only the webview's ready, and its button that reads the file again.
       if (doc.unread && msg.type !== "ready" && msg.type !== "readAgain") return;
+      // Hidden: the webview's grid is not the model, so its edits are not taken (see hidden).
+      if (hidden && (msg.type === "editCell" || msg.type === "paste" || msg.type === "structural")) return;
       // A read-only workbook (see readOnlyReason) takes only the messages that change nothing.
       if (workbook().readOnlyReason(doc.model) !== undefined && !VIEW_MESSAGES.has(msg.type)) return;
       switch (msg.type) {
@@ -705,7 +730,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
           sendModel();
           break;
         case "readAgain":
-          if (doc.unread) void this.readAgain(doc);
+          if (doc.unread) void this.readAgain(doc, panel);
           break;
         case "editCell":
           if (isIndex(msg.sheet) && isIndex(msg.row) && isIndex(msg.col) && typeof msg.value === "string") {
@@ -743,6 +768,9 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     // Another program (Data Wrangler, Excel, a script) may rewrite the file while it is open here.
     this.open.set(doc.uri.toString(), { doc, panel });
     const diskSub = watchFile(doc.uri, () => this.diskChanged(doc, panel));
+    // The file was read before it was watched: a change in between came with no event. One
+    // look, which stops at once when the disk holds what was read.
+    if (!doc.unread) this.diskChanged(doc, panel);
 
     panel.onDidDispose(() => {
       // Only this panel's entry: another panel may have opened the same file since.
@@ -958,7 +986,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       this.ask(doc, panel, name, hash);
       return;
     }
-    const read: ReloadRead = { replaced: new AbortController(), started: false };
+    const read: ReloadRead = { replaced: new AbortController(), started: false, slot: reload.slot };
     reload.read = read;
     try {
       // Loaded or not, look at the disk again, as of now: it may hold a version newer than the
@@ -985,8 +1013,10 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         // would refuse it again while memory stays short: the message says how to retry.
         doc.askedHash = hash;
         const retryHow = err.temporary ? " To read it once more memory is free, close the file and open it again." : "";
+        // Its reason, without the words of a refused open ("cannot open ...", "The file is unchanged.").
+        const why = err.message.replace(/^Sheet Editor cannot open (?:"[^"]*"|this file|this workbook): /, "").replace(/ The file is unchanged\.$/, "");
         void vscode.window.showWarningMessage(
-          `"${name}" changed on disk, and the new version was not loaded. ${err.message} The sheet shows the earlier version; saving asks before it replaces the file.${retryHow}`,
+          `"${name}" changed on disk, and Sheet Editor did not load the new version: ${why} The sheet shows the earlier version; saving asks before it replaces the file.${retryHow}`,
         );
         return;
       }
@@ -1015,11 +1045,13 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   }
 
   /** The editor's "Read again" on a file that was not read: read it now, or say again why not. */
-  private async readAgain(doc: SheetDocument): Promise<void> {
+  private async readAgain(doc: SheetDocument, panel: vscode.WebviewPanel): Promise<void> {
     if (doc.readingAgain) return;
     doc.readingAgain = true;
     try {
       await doc.loadFromDisk(await vscode.workspace.fs.readFile(doc.uri), doc.changeStamp(), true);
+      // Changes on disk while it was not read were not looked at (see look): one look now.
+      this.diskChanged(doc, panel);
     } catch (err) {
       if (doc.isClosed) return;
       doc.unread = notRead(doc.uri, err);

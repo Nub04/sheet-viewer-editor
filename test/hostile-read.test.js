@@ -1211,7 +1211,7 @@ test("a version on disk that reaches a limit is read once, not again a second la
   assert.equal(told.length, 1, JSON.stringify(told));
   assert.match(
     told[0],
-    /^"[a-z0-9]+-limit-reload\.xlsx" changed on disk, and the new version was not loaded\. Sheet Editor cannot open "[a-z0-9]+-limit-reload\.xlsx": it is too large or too complex to read here \(reading it took longer than 1 second\)\. The file is unchanged\. The sheet shows the earlier version; saving asks before it replaces the file\.$/,
+    /^"[a-z0-9]+-limit-reload\.xlsx" changed on disk, and Sheet Editor did not load the new version: it is too large or too complex to read here \(reading it took longer than 1 second\)\. The sheet shows the earlier version; saving asks before it replaces the file\.$/,
   );
   assert.equal(s.doc.model.sheets[0].cells[0][0], "1");
   s.close();

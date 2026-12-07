@@ -565,6 +565,41 @@ test("grid: a read-only workbook takes no edit by any key, click, clipboard, but
   assert.equal(copied, "b");
 });
 
+// Fix round 2, A1: the grid hidden by the host ("unshown") takes no edit of any kind, until an
+// init shows it again.
+test("grid: while hidden by the host it sends no edit by any key, click, clipboard, button or the formula bar, and an edit in progress is dropped", async () => {
+  const { dom, $, click, init } = bootGrid({ active: 0 });
+  await init([{ name: "S", cells: [["a", "b"], ["c", "d"]], editable: true }]);
+  const td = (r, c) => $("grid").querySelector(`td[data-row="${r}"][data-col="${c}"]`);
+  const key = (k) => dom.fire(dom.document.activeElement, "keydown", { key: k, shiftKey: false });
+  const edits = () => dom.posted.filter((m) => m.type === "editCell" || m.type === "paste" || m.type === "structural");
+  click(td(1, 1));
+  // A cell is being typed into when the grid is hidden.
+  key("Enter");
+  const input = $("grid").querySelector("input");
+  assert.ok(input, "editing");
+  input.value = "typed before";
+  await dom.message({ type: "unshown", message: "too large", readAgain: false });
+  dom.fire(input, "keydown", { key: "Enter" });
+  dom.fire(input, "blur");
+  for (const k of ["Enter", "F2", "Delete", "Backspace", "x"]) key(k);
+  dom.fire(td(0, 0), "dblclick", {});
+  dom.fire(dom.document.activeElement, "paste", { clipboardData: { getData: () => "p\tq" } });
+  dom.fire(dom.document.activeElement, "cut", { clipboardData: { setData() {}, getData: () => "" } });
+  for (const id of ["addRow", "addCol", "delRow", "delCol"]) $(id).onclick();
+  $("fx").focus();
+  $("fx").value = "typed";
+  dom.fire($("fx"), "keydown", { key: "Enter" });
+  dom.fire($("fx"), "blur");
+  assert.deepEqual(edits(), []);
+  // Shown again by an init: edits are sent.
+  await init([{ name: "S", cells: [["a", "b"], ["c", "d"]], editable: true }]);
+  click(td(0, 0));
+  key("x");
+  dom.fire($("grid").querySelector("input"), "keydown", { key: "Enter" });
+  assert.deepEqual(edits().map((m) => [m.type, m.row, m.col, m.value]), [["editCell", 0, 0, "x"]]);
+});
+
 test("grid: the sheet on screen is reported on load and on each tab change, for Save As .csv", async () => {
   const { dom, $, init } = bootGrid({ active: 1 });
   await init([

@@ -5,7 +5,7 @@
 // unpacks to.
 import { inflateSync } from "fflate";
 import { checkZipDirectory, sheetJsReading, zipDirectory, type ZipDirectoryEntry } from "../zipGuard";
-import { MAX_WORKBOOK_PART_BYTES, MAX_WORKBOOK_UNPACKED_BYTES } from "./limits";
+import { MAX_WORKBOOK_PART_BYTES, MAX_WORKBOOK_UNPACKED_BYTES, countText } from "./limits";
 
 const MB = 1024 * 1024;
 
@@ -40,11 +40,11 @@ export function checkWorkbookZip(bytes: Uint8Array): void {
   let total = 0;
   for (const entry of entries) {
     if (entry.originalSize > MAX_WORKBOOK_PART_BYTES) {
-      throw new Error(`Sheet Editor cannot open this workbook: one of its parts unpacks to more than ${MAX_WORKBOOK_PART_BYTES / MB} MB.`);
+      throw new Error(`Sheet Editor cannot open this workbook: one of its parts unpacks to more than ${countText(MAX_WORKBOOK_PART_BYTES / MB)} MB.`);
     }
     total += entry.originalSize;
     if (total > MAX_WORKBOOK_UNPACKED_BYTES) {
-      throw new Error(`Sheet Editor cannot open this workbook: its parts unpack to more than ${MAX_WORKBOOK_UNPACKED_BYTES / MB} MB.`);
+      throw new Error(`Sheet Editor cannot open this workbook: its parts unpack to more than ${countText(MAX_WORKBOOK_UNPACKED_BYTES / MB)} MB.`);
     }
   }
   entries.forEach((entry, i) => {

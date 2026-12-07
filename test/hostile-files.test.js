@@ -974,7 +974,7 @@ test("item 4: a part whose declared size is over 512 MB, or all of them over 1,0
   const media = Object.fromEntries(["a", "b", "c"].map((n) => [`xl/media/${n}.bin`, new Uint8Array(4)]));
   const declared400 = Object.fromEntries(Object.keys(media).map((n) => [n, (raw, data) => ({ local: [data.length, 400 << 20], cd: [data.length, 400 << 20] })]));
   const big = zipOf(entriesOf({ ...unzipSync(xlsxWith(sharedSheet(10, "SUM(1)"))), ...media }, declared400));
-  assert.throws(() => readModel(new Uint8Array(big), "xlsx"), { message: /^Sheet Editor cannot open this workbook: its parts unpack to more than 1024 MB\.$/ });
+  assert.throws(() => readModel(new Uint8Array(big), "xlsx"), { message: /^Sheet Editor cannot open this workbook: its parts unpack to more than 1,024 MB\.$/ });
 });
 
 test("item 4: ordinary workbooks with shared formulas open as before", () => {
@@ -1122,3 +1122,52 @@ test("item 4, zip: the layouts refused that SheetJS could not read before either
 });
 
 module.exports = { zip64CountBomb, timed };
+
+// Fix round 2, B3: records of one name that are not all the same, in either order.
+test("records of one name give what fflate alone gives: A, B, A gives A; A, A, B gives B", () => {
+  const local = (name, content) => {
+    const n = Buffer.from(name);
+    const h = Buffer.alloc(30);
+    h.writeUInt32LE(0x04034b50, 0);
+    h.writeUInt16LE(20, 4);
+    h.writeUInt32LE(require("zlib").crc32(content), 14);
+    h.writeUInt32LE(content.length, 18);
+    h.writeUInt32LE(content.length, 22);
+    h.writeUInt16LE(n.length, 26);
+    return Buffer.concat([h, n, content]);
+  };
+  const central = (name, content, offset) => {
+    const n = Buffer.from(name);
+    const r = Buffer.alloc(46);
+    r.writeUInt32LE(0x02014b50, 0);
+    r.writeUInt16LE(20, 4);
+    r.writeUInt16LE(20, 6);
+    r.writeUInt32LE(require("zlib").crc32(content), 16);
+    r.writeUInt32LE(content.length, 20);
+    r.writeUInt32LE(content.length, 24);
+    r.writeUInt16LE(n.length, 28);
+    r.writeUInt32LE(offset, 42);
+    return Buffer.concat([r, n]);
+  };
+  const A = Buffer.from("AAAA");
+  const B = Buffer.from("BBBBBB");
+  const la = local("x.txt", A);
+  const lb = local("x.txt", B);
+  const body = Buffer.concat([la, lb]);
+  const at = { A: [A, 0], B: [B, la.length] };
+  const zipOf = (order) => {
+    const cd = Buffer.concat([...order].map((k) => central("x.txt", ...at[k])));
+    const end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50, 0);
+    end.writeUInt16LE(order.length, 8);
+    end.writeUInt16LE(order.length, 10);
+    end.writeUInt32LE(cd.length, 12);
+    end.writeUInt32LE(body.length, 16);
+    return new Uint8Array(Buffer.concat([body, cd, end]));
+  };
+  for (const [order, want] of [["ABA", "AAAA"], ["AAB", "BBBBBB"], ["ABB", "BBBBBB"], ["BAA", "AAAA"]]) {
+    const z = zipOf(order);
+    assert.equal(strFromU8(unzipSync(z)["x.txt"]), want, `${order}: fflate`);
+    assert.equal(strFromU8(guard.unzipSync(z)["x.txt"]), want, `${order}: the guard`);
+  }
+});

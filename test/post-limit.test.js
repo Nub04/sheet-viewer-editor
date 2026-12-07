@@ -113,36 +113,90 @@ test("a workbook whose grid message would pass the bound is not posted: the edit
   assert.ok(got.peakGrewMb < 48, `the host's peak rose by ${Math.round(got.peakGrewMb)} MB (${got.how})`);
 });
 
-test("a post that fails is caught and said in the editor area, not left as an empty grid", async () => {
+test("a post that fails, by a rejection as VS Code's does or by a throw, is said once in the editor area, and the next ready sends the grid", async () => {
   const sp = require("./helpers/sheet-provider");
-  sp.resetFake();
-  const s = await sp.open(Buffer.from("a,b\n1,2\n"), "fails.csv");
-  sp.fake.postThrows = 1;
-  await s.send({ type: "ready" });
-  assert.deepEqual(s.posts.map((m) => m.type), ["unshown"]);
-  assert.match(s.posts[0].message, /could not be shown: Invalid string length/);
-  // The next ready (the webview reloaded) posts the grid.
-  await s.send({ type: "ready" });
-  assert.deepEqual(s.posts.map((m) => m.type), ["unshown", "init"]);
-  s.close();
+  for (const how of ["postRejects", "postThrows"]) {
+    sp.resetFake();
+    const s = await sp.open(Buffer.from("a,b\n1,2\n"), `fails-${how}.csv`);
+    sp.fake[how] = 1;
+    await s.send({ type: "ready" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(s.posts.map((m) => m.type), ["unshown"], how);
+    assert.match(s.posts[0].message, /could not be shown: Invalid string length/);
+    assert.deepEqual(sp.fake.warnings, [], "said once, in the editor area");
+    // Hidden: the webview's edits are not taken.
+    await s.edit(0, 0, 0, "x");
+    assert.equal(s.doc.model.sheets[0].cells[0][0], "a");
+    // The next ready (the webview reloaded) posts the grid.
+    await s.send({ type: "ready" });
+    assert.deepEqual(s.posts.map((m) => m.type), ["unshown", "init"]);
+    s.close();
+  }
 });
 
-test("a sheet that grows past the bound by edits says so in the editor area when the grid is sent again", async () => {
-  const sp = require("./helpers/sheet-provider");
-  sp.resetFake();
-  const s = await sp.open(Buffer.from("a,b\n1,2\n"), "grows.csv");
+/** A CSV of `rows` rows of 10 columns, and an open editor of it whose grid has had its init. */
+async function openWide(sp, name, rows = 3) {
+  const line = Array.from({ length: 10 }, (_, c) => `c${c}`).join(",");
+  const s = await sp.open(Buffer.from(Array.from({ length: rows }, () => line).join("\n") + "\n"), name);
   await s.send({ type: "ready" });
+  return s;
+}
+
+test("a grid that edits take past the bound takes no edit from the webview until it is shown again, and undo shows it with the whole model", async () => {
+  const sp = require("./helpers/sheet-provider");
   const { setPostLimit } = require(path.join(sp.tmp, "provider.js"));
-  await s.edit(0, 1, 1, "22");
+  sp.resetFake();
+  const s = await openWide(sp, "hidden.csv");
+  // The bound: 20 characters more than the grid as sent. A row of ten blanks takes 32.
+  setPostLimit(JSON.stringify(s.posts[0]).length + 20);
   try {
-    setPostLimit(40);
-    await s.send({ type: "ready" });
+    await s.send({ type: "structural", sheet: 0, op: "addRow", index: 1 });
+    assert.deepEqual(s.posts.map((m) => m.type), ["init", "unshown"]);
+    assert.match(s.posts[1].message, /^"(?:[a-z0-9]+-)?hidden\.csv" is too large to show here \(its grid would take more than [0-9.,]+ MB of text to send to the editor\)\. Undo the last edits to show it again\. Saving writes the file as it is now, which may then not open here\.$/);
+    const steps = s.edits.length;
+    const before = JSON.stringify(s.doc.model.sheets[0].cells);
+    // The webview still had the old grid: what it sends for its old selection is not taken.
+    await s.edit(1, 0, 0, "lands on the new row");
+    await s.send({ type: "paste", sheet: 0, row: 1, col: 0, values: [["p"]] });
+    await s.send({ type: "structural", sheet: 0, op: "delRow", index: 0 });
+    assert.equal(JSON.stringify(s.doc.model.sheets[0].cells), before);
+    assert.equal(s.edits.length, steps);
+    // Undo, as VS Code runs it: the model fits again, and the grid gets all of it.
+    s.undo();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(s.posts.map((m) => m.type), ["init", "unshown", "init"]);
+    assert.equal(s.posts[2].sheets[0].cells.length, 3);
+    // Shown again: edits are taken.
+    await s.edit(0, 0, 0, "taken");
+    assert.equal(s.doc.model.sheets[0].cells[0][0], "taken");
   } finally {
     setPostLimit();
   }
-  // The edit came from the grid, which has it: only the grid sent again is counted.
-  assert.deepEqual(s.posts.map((m) => m.type), ["init", "unshown"]);
-  assert.match(s.posts[1].message, /^"(?:[a-z0-9]+-)?grows\.csv" is too large to show here \(its grid would take more than [0-9.]+ MB of text to send to the editor\)\. Undo the last edits to show it again\.$/);
-  assert.deepEqual(sp.fake.warnings, []);
+  s.close();
+});
+
+test("a grid hidden after edits comes back when an undo of a cell fits it again: the whole model is sent, not the cell", async () => {
+  // Fix round 2, A1 sequence 2: the text typed in the grid is not counted (the grid has it);
+  // a row added after it passes the bound; undoing the row leaves it over; undoing the text
+  // gives a cell diff, which alone would leave the grid hidden.
+  const sp = require("./helpers/sheet-provider");
+  const { setPostLimit } = require(path.join(sp.tmp, "provider.js"));
+  sp.resetFake();
+  const s = await openWide(sp, "back.csv");
+  setPostLimit(JSON.stringify(s.posts[0]).length + 20);
+  try {
+    await s.edit(0, 0, 0, "x".repeat(30));
+    assert.deepEqual(s.posts.map((m) => m.type), ["init"], "the grid has the text it sent");
+    await s.send({ type: "structural", sheet: 0, op: "addRow", index: 1 });
+    s.undo(); // the row
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(s.posts.map((m) => m.type), ["init", "unshown", "unshown"]);
+    s.undo(); // the text
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(s.posts.map((m) => m.type), ["init", "unshown", "unshown", "init"]);
+    assert.equal(s.posts[3].sheets[0].cells[0][0], "c0");
+  } finally {
+    setPostLimit();
+  }
   s.close();
 });
