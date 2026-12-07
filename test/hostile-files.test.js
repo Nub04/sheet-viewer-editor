@@ -31,10 +31,9 @@ test.after(() => fs.rmSync(childTmp, { recursive: true, force: true }));
 /**
  * Runs `run` (the body of an async function that sees `bytes`, and whatever `setup` defined)
  * in a new Node process, and gives what it returned or threw, how long it took and how far
- * that process's peak memory rose while it ran. Peak memory is one high-water mark per
- * process, so in this one it would be shared with every test before. On Linux the child
- * reads VmHWM, the peak of its own memory: getrusage's maxRSS keeps the parent's peak
- * across exec, which hid a 160 MB rise behind an earlier 600 MB one.
+ * that process's peak memory rose while it ran (see helpers/memory-watch.js, which measures it
+ * on every system). Peak memory is one high-water mark per process, so in this one it would be
+ * shared with every test before.
  */
 function inFreshProcess(bytes, setup, run) {
   const input = path.join(childTmp, `input-${process.hrtime.bigint()}`);
@@ -44,20 +43,16 @@ const fs = require("fs");
 const { loadTs } = require(${JSON.stringify(path.join(__dirname, "helpers", "bundle.js"))});
 ${setup}
 const bytes = new Uint8Array(fs.readFileSync(${JSON.stringify(input)}));
-const peakKb = () => {
-  try {
-    const m = /VmHWM:\\s+(\\d+) kB/.exec(fs.readFileSync("/proc/self/status", "utf8"));
-    if (m) return Number(m[1]);
-  } catch {}
-  return process.resourceUsage().maxRSS;
-};
+const { watchMemory } = require(${JSON.stringify(path.join(__dirname, "helpers", "memory-watch.js"))});
 (async () => {
-  const before = peakKb();
+  const memory = await watchMemory();
   const t = Date.now();
   let result, error;
   try { result = await (async () => { ${run} })(); } catch (e) { error = e instanceof Error ? e.message : String(e); }
   const ms = Date.now() - t;
-  process.stdout.write(JSON.stringify({ result, error, ms, grewMb: (peakKb() - before) / 1024 }));
+  const grewMb = memory.peakGrewMb();
+  await memory.stop();
+  process.stdout.write(JSON.stringify({ result, error, ms, grewMb, how: memory.how }));
 })();`;
   try {
     return JSON.parse(require("child_process").execFileSync(process.execPath, ["-e", script], { cwd: repo, encoding: "utf8", timeout: 120000 }));
@@ -602,6 +597,74 @@ test("2a, fix round 1 item 5: in the editor a workbook with a truncated sheet is
   // The save block stays behind it: a save that reaches the document anyway is refused.
   await assert.rejects(s.save(), { message: REFUSED });
   assert.deepEqual(new Uint8Array(fs.readFileSync(s.file)), bytes);
+  s.close();
+});
+
+/** An .xlsx whose sheets are the [name, sheetData] pairs of `sheets`, in order. */
+function xlsxSheets(sheets) {
+  const head = '<?xml version="1.0"?>';
+  const pkgRels = "http://schemas.openxmlformats.org/package/2006/relationships";
+  const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const files = {
+    "[Content_Types].xml": strToU8(
+      `${head}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
+        sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("") +
+        "</Types>",
+    ),
+    "_rels/.rels": strToU8(`${head}<Relationships xmlns="${pkgRels}"><Relationship Id="rId1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`),
+    "xl/workbook.xml": strToU8(
+      `${head}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${rel}"><sheets>${sheets.map(([name], i) => `<sheet name="${name}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets></workbook>`,
+    ),
+    "xl/_rels/workbook.xml.rels": strToU8(
+      `${head}<Relationships xmlns="${pkgRels}">${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="${rel}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}</Relationships>`,
+    ),
+  };
+  sheets.forEach(([, data], i) => (files[`xl/worksheets/sheet${i + 1}.xml`] = strToU8(`${head}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${data}</worksheet>`)));
+  return zipSync(files);
+}
+
+/** Big: cells in both corners, 19,988,480 shown; Column: 20,000 rows of one column; One: one cell. */
+const threeSheets = () =>
+  xlsxSheets([
+    ["Big", wholeSheet([[1, inline("A1", "first")], [1048576, inline("XFD1048576", "last")]])],
+    ["Column", `<sheetData>${Array.from({ length: 20000 }, (_, i) => `<row r="${i + 1}">${inline(`A${i + 1}`, `r${i + 1}`)}</row>`).join("")}</sheetData>`],
+    ["One", `<sheetData><row r="1">${inline("A1", "one")}</row></sheetData>`],
+  ]);
+
+test("item 11: all the sheets of a workbook together show at most 20,000,000 cells; the sheets after are cut, and the workbook is read-only", () => {
+  assert.equal(loadTs("src/sheet/limits.ts").MAX_WORKBOOK_CELLS, 20000000);
+  const model = readModel(threeSheets(), "xlsx");
+  const [big, column, one] = model.sheets;
+  // The first sheet as a sheet on its own: 1,220 rows of 16,384 cells, 19,988,480.
+  assert.equal(big.cells.length, SHOWN_ROWS);
+  assert.match(big.truncated, NOTICE);
+  // The 11,520 cells left go to the next sheet.
+  assert.equal(column.cells.length, 11520);
+  assert.deepEqual(column.cells[11519], ["r11520"]);
+  assert.equal(
+    column.truncated,
+    "This sheet is too large to edit here: only the first 11,520 of 20,000 rows are shown, because the grid holds at most 20,000,000 cells for all the sheets of a workbook, and the sheets before this one take 19,988,480. The workbook is read-only, so the rows not shown stay in the file.",
+  );
+  // None are left for the last one.
+  assert.deepEqual(one.cells, []);
+  assert.equal(
+    one.truncated,
+    "This sheet is not shown: it holds 1 row by 1 column, and the grid holds at most 20,000,000 cells for all the sheets of a workbook, which the sheets before this one take. The workbook is read-only, so this sheet stays in the file as it is.",
+  );
+  assert.equal(model.sheets.reduce((n, s) => n + gridCells(s), 0), 20000000);
+  assert.match(wb.readOnlyReason(model), /^This workbook is read-only: its sheet "Big" is too large to edit here\./);
+  assert.throws(() => wb.serializeModel(model), { message: /^Sheet Editor cannot save this workbook: the sheet "Big" is larger than the grid holds/ });
+});
+
+test("item 11: in the editor, the sheets that are cut are named in one message", async () => {
+  sheetEditor.resetFake();
+  const s = await sheetEditor.open(threeSheets(), "three.xlsx");
+  const told = sheetEditor.fake.warnings.filter((w) => !w.modal);
+  assert.equal(told.length, 1, JSON.stringify(told.map((w) => w.message)));
+  assert.match(
+    told[0].message,
+    /^"(?:[a-z0-9]+-)?three\.xlsx": 3 sheets are too large to edit here and are shown in part or not at all: "Big", "Column" and "One"\. The workbook is read-only, so what is not shown stays in the file\. Each sheet says above the grid what it shows\.$/,
+  );
   s.close();
 });
 

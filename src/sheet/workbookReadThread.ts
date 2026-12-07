@@ -12,19 +12,27 @@ import { readWorkbook } from "./workbookRead";
 // Tests load this file as a module to read a workbook in their own process and compare.
 export { readWorkbook };
 
-const job = (workerData as { readerJob?: { bytes: Uint8Array; fileType: LibraryFileType; replyMb: number } } | undefined)?.readerJob;
-if (!isMainThread && parentPort && job) {
-  const most = job.replyMb * 1024 * 1024;
+/**
+ * The reader's answer for `bytes`, serialized: the model as sentModel packs it, the message of
+ * the error the read threw, or that the model is larger than `replyMb` MB.
+ */
+export function replyFor(bytes: Uint8Array, fileType: LibraryFileType, replyMb: number): Uint8Array {
+  const most = replyMb * 1024 * 1024;
   let reply: Buffer;
   try {
     // Counted as it is packed, so a model far over the limit is never serialized.
-    const sent = sentModel(readWorkbook(job.bytes, job.fileType), most);
+    const sent = sentModel(readWorkbook(bytes, fileType), most);
     reply = sent ? serialize(sent) : serialize({ replyOver: true });
     if (reply.length > most) reply = serialize({ replyOver: true });
   } catch (err) {
     reply = serialize({ error: err instanceof Error ? err.message : String(err) });
   }
-  const answer = new Uint8Array(reply.buffer, reply.byteOffset, reply.byteLength);
+  return new Uint8Array(reply.buffer, reply.byteOffset, reply.byteLength);
+}
+
+const job = (workerData as { readerJob?: { bytes: Uint8Array; fileType: LibraryFileType; replyMb: number } } | undefined)?.readerJob;
+if (!isMainThread && parentPort && job) {
+  const answer = replyFor(job.bytes, job.fileType, job.replyMb);
   try {
     parentPort.postMessage(answer, [answer.buffer as ArrayBuffer]);
   } catch {

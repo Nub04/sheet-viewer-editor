@@ -11,6 +11,16 @@
  */
 export const MAX_SHEET_CELLS = 20_000_000;
 
+/**
+ * Most cells all the sheets of one workbook show in the grid together, counted the same way.
+ * The sheets are filled in order: a sheet that would take more than the cells left shows its
+ * first rows, or nothing when none are left, says so, and makes the workbook read-only, as
+ * a sheet over MAX_SHEET_CELLS does. It bounds what one file can make the extension host
+ * hold (see READ_REPLY_MB), which before was bounded by the reader's heap alone: a workbook
+ * of two sheets of short cells opened with 27,000,000 of them.
+ */
+export const MAX_WORKBOOK_CELLS = 20_000_000;
+
 /** Most bytes one compressed .mat element may unpack to. */
 export const MAX_MAT_ELEMENT_BYTES = 512 * 1024 * 1024;
 

@@ -5,7 +5,8 @@
 // the test (test/helpers/hostile-books.js). The first tests open the file through the editor
 // in a new process with small limits, as the extension host would, and measure that process:
 // the file is refused with the plain message, within the time limit, while the host's timers
-// keep running and the host itself does not grow. The others follow the child's life.
+// keep running and the host itself does not grow. The others follow the child's life. Memory
+// is measured the same way on every system (test/helpers/memory-watch.js).
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
@@ -29,9 +30,11 @@ const refused = (name) =>
 /**
  * Opens `bytes` as `name` through the editor (test/helpers/sheet-provider.js) in a new Node
  * process that reads with LIMITS, and gives what happened: the error, or that it opened; how
- * long the open took; how often a 10 ms timer of that process ran meanwhile; how far its heap
- * grew, and how far its peak memory (VmHWM) rose. A process still busy after `wait` ms is
- * ended, and says so.
+ * long the open took; the longest gap between two runs of a 10 ms timer of that process
+ * meanwhile; how far its heap grew; how far its peak memory rose (`how` says how that was
+ * measured); and, for a file that opened, what the open document holds: `heldMb`, its heap
+ * and the memory outside the heap (external, which counts the ArrayBuffers, also given
+ * apart). A process still busy after `wait` ms is ended, and says so.
  */
 function openFresh(bytes, name, wait = 60000, limits = LIMITS) {
   const input = path.join(childTmp, `input-${process.hrtime.bigint()}`);
@@ -39,36 +42,54 @@ function openFresh(bytes, name, wait = 60000, limits = LIMITS) {
   const script = `
 const fs = require("fs");
 const sp = require(${JSON.stringify(path.join(__dirname, "helpers", "sheet-provider.js"))});
+const { watchMemory } = require(${JSON.stringify(path.join(__dirname, "helpers", "memory-watch.js"))});
 if (sp.workbook.setReadLimits) sp.workbook.setReadLimits(${JSON.stringify(limits)});
 const bytes = new Uint8Array(fs.readFileSync(${JSON.stringify(input)}));
-const mb = (field) => Number(new RegExp(field + ":\\\\s+(\\\\d+) kB").exec(fs.readFileSync("/proc/self/status", "utf8"))[1]) / 1024;
-global.gc();
-const rss0 = mb("VmRSS");
-const heap0 = process.memoryUsage().heapUsed;
-let ticks = 0;
-const timer = setInterval(() => ticks++, 10);
-const t0 = Date.now();
+const MB = 1048576;
+// V8 counts memory outside the heap as it frees it, over a few collections: so several, apart.
+const settle = async () => {
+  for (let i = 0; i < 4; i++) {
+    global.gc();
+    await new Promise((r) => setTimeout(r, 50));
+  }
+};
 (async () => {
+  global.gc();
+  const memory = await watchMemory();
+  const m0 = process.memoryUsage();
+  let last = performance.now();
+  let gapMs = 0;
+  const timer = setInterval(() => {
+    const now = performance.now();
+    gapMs = Math.max(gapMs, now - last);
+    last = now;
+  }, 10);
+  const t0 = Date.now();
   let error;
   let opened = false;
-  let heldMb;
+  let held;
   try {
     const s = await sp.open(bytes, ${JSON.stringify(name)});
+    // The answer is taken in and the model built in steps that may end just before this one.
+    gapMs = Math.max(gapMs, performance.now() - last);
     opened = true;
-    global.gc();
-    heldMb = (process.memoryUsage().heapUsed - heap0) / 1048576;
+    await settle();
+    const m = process.memoryUsage();
+    held = { heapMb: (m.heapUsed - m0.heapUsed) / MB, externalMb: (m.external - m0.external) / MB, arrayBuffersMb: (m.arrayBuffers - m0.arrayBuffers) / MB };
     s.close();
     s.doc.dispose();
   } catch (e) {
+    gapMs = Math.max(gapMs, performance.now() - last);
     error = e instanceof Error ? e.message : String(e);
   }
   const ms = Date.now() - t0;
-  const counted = ticks;
   clearInterval(timer);
-  const peakGrewMb = mb("VmHWM") - rss0;
-  global.gc();
-  const heapGrewMb = (process.memoryUsage().heapUsed - heap0) / 1048576;
-  process.stdout.write(JSON.stringify({ error, opened, ms, ticks: counted, heapGrewMb, peakGrewMb, heldMb }));
+  const peakGrewMb = memory.peakGrewMb();
+  await settle();
+  const heapGrewMb = (process.memoryUsage().heapUsed - m0.heapUsed) / MB;
+  const heldMb = held && held.heapMb + held.externalMb;
+  process.stdout.write(JSON.stringify({ error, opened, ms, gapMs, heapGrewMb, peakGrewMb, heldMb, held, how: memory.how }));
+  await memory.stop();
   sp.cleanup();
   process.exit(0);
 })();`;
@@ -86,12 +107,33 @@ function assertRefused(got, name) {
   assert.equal(got.ended, undefined, `${name}: ${got.ended}`);
   assert.match(got.error ?? "(opened)", refused(name), name);
   assert.ok(got.ms < LIMITS.timeoutMs + 4000, `${name}: took ${got.ms} ms`);
-  // The host's timer ran while the child read: at least a quarter of the ticks it could have.
-  assert.ok(got.ticks >= got.ms / 40, `${name}: the host's 10 ms timer ran ${got.ticks} times in ${got.ms} ms`);
+  // The host's timer ran while the child read: it never waited long for its turn.
+  assert.ok(got.gapMs < 1500, `${name}: the host's 10 ms timer waited ${Math.round(got.gapMs)} ms once, in ${got.ms} ms`);
   // The memory the read takes is the child's: the host neither builds the model nor holds SheetJS's work.
   assert.ok(got.heapGrewMb < 32, `${name}: the host's heap grew by ${Math.round(got.heapGrewMb)} MB`);
   assert.ok(got.peakGrewMb < 100, `${name}: the host's peak memory rose by ${Math.round(got.peakGrewMb)} MB`);
 }
+
+test("the memory measure of a new process sees a rise it is shown, on this system", () => {
+  // 200 MB written page by page and held for a moment, then let go: the rise must be seen.
+  const script = `
+const { watchMemory } = require(${JSON.stringify(path.join(__dirname, "helpers", "memory-watch.js"))});
+(async () => {
+  const memory = await watchMemory();
+  const idle = memory.peakGrewMb();
+  let big = Buffer.alloc(200 * 1048576, 1);
+  await new Promise((r) => setTimeout(r, 50));
+  big = null;
+  const grew = memory.peakGrewMb();
+  process.stdout.write(JSON.stringify({ idle, grew, how: memory.how }));
+  await memory.stop();
+  process.exit(0);
+})();`;
+  const got = JSON.parse(require("child_process").execFileSync(process.execPath, ["-e", script], { encoding: "utf8", timeout: 60000 }));
+  assert.ok(got.idle < 32, `before: ${Math.round(got.idle)} MB (${got.how})`);
+  assert.ok(got.grew > 180 && got.grew < 260, `after 200 MB: ${Math.round(got.grew)} MB (${got.how})`);
+  if (process.platform === "linux") assert.match(got.how, /VmHWM/);
+});
 
 // ---------------------------------------------------------------------------- refused within the limits
 
@@ -156,10 +198,11 @@ const DEFAULTS = {
 const machine = (availableMb) => () => ({ totalMb: 16384, availableMb });
 const small = () => books.xlsxWith('<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>');
 /** Resolves once no read's child is running or waiting, or fails after `ms`. */
-async function settled(ms = 3000) {
+/** Waits until no read runs or waits in `reads` (this file's workbook module unless another copy is named). */
+async function settled(ms = 3000, reads = wb) {
   const t = Date.now();
-  while (wb.readState().running || wb.readState().waiting) {
-    if (Date.now() - t > ms) assert.fail(`a read is still ${JSON.stringify(wb.readState())} after ${ms} ms`);
+  while (reads.readState().running || reads.readState().waiting) {
+    if (Date.now() - t > ms) assert.fail(`a read is still ${JSON.stringify(reads.readState())} after ${ms} ms`);
     await new Promise((r) => setTimeout(r, 10));
   }
 }
@@ -233,31 +276,49 @@ test("available memory is read on Windows (os.freemem) and Linux (MemAvailable),
   if (process.platform === "linux") assert.ok(wb.availableMb() > 0);
 });
 
+/** The same folder: both resolved by the system (macOS's /var is /private/var, Windows has short names), in any case where names ignore it. */
+function sameFolder(a, b) {
+  const norm = (p) => {
+    const real = fs.realpathSync.native(p);
+    return process.platform === "win32" || process.platform === "darwin" ? real.toLowerCase() : real;
+  };
+  return norm(a) === norm(b);
+}
+
 test("the child gets the heap limit, the reader's own folder, and none of the host's environment but what Node needs", async () => {
   const file = fakeReader(
     "show.js",
-    'answer({ fileType: "xls", sheets: [], seen: { execArgv: process.execArgv, argv: process.argv.slice(2), env: { ...process.env }, cwd: process.cwd(), heapMb: job.heapMb } });',
+    'answer({ fileType: "xls", sheets: [], seen: { execArgv: process.execArgv, argv: process.argv.slice(2), env: { ...process.env }, cwd: process.cwd(), heapMb: job.heapMb, deadlineMs: job.deadlineMs } });',
   );
-  const before = process.env.NODE_OPTIONS;
-  process.env.NODE_OPTIONS = "--max-old-space-size=99";
-  process.env.SHEET_EDITOR_TEST_SECRET = "host only";
+  // Set in the host only: none may reach the child. TZ is passed on.
+  const set = { NODE_OPTIONS: "--max-old-space-size=99", SHEET_EDITOR_TEST_MARKER: "host only", TZ: "Etc/GMT-3" };
+  const before = Object.fromEntries(Object.keys(set).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, set);
   let got;
   try {
     wb.setReadLimits({ memory: machine(3000) });
     got = await wb.parseModel(small(), "xls", { readerFile: file });
   } finally {
     wb.setReadLimits(DEFAULTS);
-    if (before === undefined) delete process.env.NODE_OPTIONS;
-    else process.env.NODE_OPTIONS = before;
-    delete process.env.SHEET_EDITOR_TEST_SECRET;
+    for (const [k, v] of Object.entries(before)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
   assert.deepEqual(got.seen.execArgv, ["--max-old-space-size=1500"]);
   assert.equal(got.seen.heapMb, 1500);
+  // The child ends itself a little after the host's time limit.
+  assert.equal(got.seen.deadlineMs, limitsTs.READ_TIME_MS + 5000);
   assert.deepEqual(got.seen.argv, ["--sheet-editor-reader"]);
-  assert.equal(got.seen.cwd, fs.realpathSync(childTmp));
-  const env = Object.keys(got.seen.env).filter((k) => !k.startsWith("NODE_CHANNEL_"));
-  assert.deepEqual(env.filter((k) => k !== "TZ" && k !== "SystemRoot"), ["ELECTRON_RUN_AS_NODE"]);
-  assert.equal(got.seen.env.ELECTRON_RUN_AS_NODE, "1");
+  assert.ok(sameFolder(got.seen.cwd, childTmp), `${got.seen.cwd} is the reader's folder`);
+  const env = got.seen.env;
+  assert.equal(env.ELECTRON_RUN_AS_NODE, "1");
+  assert.equal(env.TZ, "Etc/GMT-3");
+  assert.equal(env.NODE_OPTIONS, undefined, "NODE_OPTIONS is not passed on");
+  assert.equal(env.SHEET_EDITOR_TEST_MARKER, undefined, "the host's own variables are not passed on");
+  // On Linux nothing else is added to what the extension passes. (Windows adds the variables a
+  // process needs there, such as PATH and TEMP, from the host's; macOS may add its own.)
+  if (process.platform === "linux") assert.deepEqual(Object.keys(env).filter((k) => !k.startsWith("NODE_CHANNEL_")).sort(), ["ELECTRON_RUN_AS_NODE", "TZ"]);
   await settled();
 });
 
@@ -291,6 +352,94 @@ test("a model larger than the reply limit is refused in the child, before it is 
   await settled();
 });
 
+/** Every typed array (and Buffer) reachable from `value`, with where it is. */
+function typedArrays(value, at = "model", seen = new Set(), out = []) {
+  if (typeof value !== "object" || value === null || seen.has(value)) return out;
+  seen.add(value);
+  if (ArrayBuffer.isView(value)) {
+    out.push({ at, view: value });
+    return out;
+  }
+  const entries = value instanceof Map ? [...value] : Object.entries(value);
+  for (const [k, v] of entries) typedArrays(v, `${at}.${k}`, seen, out);
+  return out;
+}
+
+test("the model the host keeps holds no view of the reader's answer: each typed array has its own memory", async () => {
+  // Node gives typed arrays read from a message as views of that message, so one kept array,
+  // even an empty one, kept the whole answer alive while the file was open. Three sheets of
+  // cells the model keeps (text that reads as a number, dates, errors, formulas shown as dates).
+  const XLSX = require("xlsx");
+  const book = XLSX.utils.book_new();
+  for (let s = 0; s < 3; s++) {
+    const rows = [];
+    for (let r = 0; r < 2000 + s * 7; r++) rows.push(["007", { t: "n", v: 45000 + r, z: "yyyy-mm-dd" }, { t: "e", v: 0x2a }, { t: "n", v: 45000, f: `B${r + 1}+1`, z: "d-mmm" }, "x".repeat(100 + s)]);
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(rows), `S${s}`);
+  }
+  const bytes = new Uint8Array(XLSX.write(book, { type: "buffer", bookType: "xlsx" }));
+  const model = await wb.parseModel(bytes, "xlsx");
+  const views = typedArrays(model).filter((v) => v.at !== "model.xlsx.bytes");
+  assert.ok(views.length >= 18, `${views.length} typed arrays`);
+  for (const { at, view } of views) assert.equal(view.buffer.byteLength, view.byteLength, `${at} is a view of ${view.buffer.byteLength} bytes`);
+  // The bytes of the file are the host's own.
+  assert.equal(model.xlsx.bytes, bytes);
+  await settled();
+});
+
+const UNREADABLE = /^Sheet Editor could not read this file: its reader's answer could not be read \(.+\)\.$/;
+
+test("the host checks the form of the reader's answer, and the lengths and indexes in its model, before it takes it in", () => {
+  const { serialize } = require("v8");
+  // Messages that are not in the reader's form.
+  for (const m of [null, 5, "x", [], { reply: "x" }, { reply: serialize(5) }, { reply: serialize({}) }, { reply: serialize({ error: 5 }) }]) {
+    assert.match(wb.readerAnswer(m, 256).error ?? "(taken)", UNREADABLE, JSON.stringify(m));
+  }
+  // Larger than the reply limit allows, by its size alone.
+  assert.match(wb.readerAnswer({ reply: new Uint8Array(3 * MB) }, 1).error, /more than the reply limit/);
+  // Models whose lengths or indexes are out of range: each refused at once, before a cell is unpacked.
+  const one = (cells, extra = {}) => ({ fileType: "xls", sheets: [{ name: "S", cells, editable: true, ...extra }] });
+  const sparse = [];
+  sparse[2 ** 32 - 2] = "x";
+  const noKept = { textAt: new Uint32Array(0), text: [], valueAt: new Uint32Array(0), valueText: [], value: new Float64Array(0), format: new Uint16Array(0), formats: [""], formulaAt: new Uint32Array(0), formulaFormat: new Uint16Array(0) };
+  const cases = {
+    "a row of 4,294,967,295 cells": one([sparse]),
+    "more rows than the grid holds": one(Object.assign([], { length: 20000001 })),
+    "two sheets over the grid together": { fileType: "xls", sheets: [0, 1].map((i) => ({ name: `S${i}`, cells: Array.from({ length: 2 }, () => Object.assign([], { length: 6000000 })), editable: true })) },
+    "a text index past the table": one([[5]]),
+    "a negative text index": one([[-1]]),
+    "a cell that is not text": one([[[{}]]]),
+    "a formula cache key outside the grid": one([["=A1"]], { fc: { "3:0": [null, 1] } }),
+    "a formula cache key __proto__": one([["=A1"]], { fc: JSON.parse('{"__proto__": [null, 1]}') }),
+    "kept arrays of different lengths": one([["007"]], { kept: { width: 1, ...noKept, textAt: new Uint32Array(2), text: ["007"] } }),
+    "a kept format past its table": one([["1/1/2020"]], { kept: { width: 1, ...noKept, valueAt: new Uint32Array(1), valueText: ["1/1/2020"], value: new Float64Array(1), format: new Uint16Array([9]) } }),
+    "a formula text key outside the grid": {
+      fileType: "xlsx",
+      sheets: [{ name: "S", cells: [["=A1"]], editable: true }],
+      xlsx: { fileType: "xlsx", bytes: new Uint8Array(0), sheetNames: ["S"], sheetParts: [null], workbookPart: "", snapshot: [], formulas: [new Map([["0:9", null]])] },
+    },
+  };
+  for (const [what, model] of Object.entries(cases)) {
+    const answer = wb.readerAnswer({ reply: serialize({ model, strings: ["a long text"] }) }, 256);
+    assert.ok(answer.sent, what);
+    const t = Date.now();
+    assert.throws(() => wb.receivedModel(answer.sent, new Uint8Array(4)), { message: UNREADABLE }, what);
+    assert.ok(Date.now() - t < 1000, `${what}: refused after ${Date.now() - t} ms`);
+  }
+  // In range, the same forms are taken.
+  const fine = wb.readerAnswer({ reply: serialize({ model: one([[0, "b"]], { fc: { "0:1": [null, 1] } }), strings: ["a long text"] }) }, 256);
+  assert.deepEqual(wb.receivedModel(fine.sent, new Uint8Array(4)).sheets[0].cells, [["a long text", "b"]]);
+});
+
+test("a reader that sends anything but its answer ends the read with a plain error, at once, and the host goes on", async () => {
+  await assert.rejects(wb.parseModel(small(), "xls", { readerFile: fakeReader("five.js", "process.send(5);") }), { message: UNREADABLE });
+  const sparse = fakeReader("sparse.js", 'const row = []; row[2 ** 32 - 2] = "x"; answer({ fileType: "xls", sheets: [{ name: "S", cells: [row], editable: true }] });');
+  const t = Date.now();
+  await assert.rejects(wb.parseModel(small(), "xls", { readerFile: sparse }), { message: UNREADABLE });
+  assert.ok(Date.now() - t < 5000, `refused after ${Date.now() - t} ms`);
+  await settled(5000);
+  assert.equal((await wb.parseModel(small(), "xlsx")).sheets[0].cells[0][0], "1");
+});
+
 test("the reply limit is 256 MB", () => {
   assert.equal(limitsTs.READ_REPLY_MB, 256);
   wb.setReadLimits(DEFAULTS);
@@ -322,9 +471,28 @@ test("what a file can make the host take: just under the reply limit it opens wi
   assert.ok(under.opened);
   assert.ok(under.peakGrewMb < 3.3 * 16 + 24, `the host's peak memory rose by ${Math.round(under.peakGrewMb)} MB`);
   assert.ok(under.heldMb < 16 + 8, `the open document holds ${Math.round(under.heldMb)} MB of heap`);
+  assert.ok(under.held.externalMb < 4, `the open document holds ${Math.round(under.held.externalMb)} MB outside the heap`);
   const over = await openFresh(books.sharedForm("upperSI", 1900), "over.xlsx", 60000, limits);
   assert.match(over.error ?? "(opened)", /^Sheet Editor cannot open "(?:[a-z0-9]+-)?over\.xlsx": it is too large or too complex to read here \(its cells and formulas come to more than 16 MB\)\. The file is unchanged\.$/);
   assert.ok(over.peakGrewMb < 24, `the host's peak memory rose by ${Math.round(over.peakGrewMb)} MB`);
+});
+
+test("an open file whose model keeps typed arrays holds them, not the answer they came in", async () => {
+  // Four sheets of 25,000 rows of text that reads as a number, a date and about 400 characters
+  // of text: an answer of about 45 MB, and 1.8 MB of typed arrays. Before, an array that was a
+  // view of the answer kept all of it. Node reads an array as a view only when its place in the
+  // answer suits its element size, so there are four sheets with texts of other lengths.
+  const XLSX = require("xlsx");
+  const book = XLSX.utils.book_new();
+  for (let s = 0; s < 4; s++) {
+    const rows = [];
+    const long = "L".repeat(400 + s);
+    for (let r = 0; r < 25000; r++) rows.push(["007", { t: "n", v: 45000 + (r % 999), z: "yyyy-mm-dd" }, long + r]);
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(rows), `S${s}`);
+  }
+  const got = await openFresh(new Uint8Array(XLSX.write(book, { type: "buffer", bookType: "xlsx" })), "kept.xlsx", 120000, { heapMb: 1024, timeoutMs: 60000 });
+  assert.equal(got.error, undefined);
+  assert.ok(got.held.externalMb < 8, `the open document holds ${Math.round(got.held.externalMb)} MB outside the heap (${Math.round(got.held.arrayBuffersMb)} MB in ArrayBuffers)`);
 });
 
 // ---------------------------------------------------------------------------- the child's life
@@ -355,9 +523,9 @@ test("an abort kills the child that is reading, and a read aborted before it sta
   const t = Date.now();
   ac.abort();
   await assert.rejects(reading, { name: "AbortError", message: "The file was closed before it was read." });
-  await gone(pid, 1000);
-  await settled(1000);
-  assert.ok(Date.now() - t < 1000, `ended after ${Date.now() - t} ms`);
+  await gone(pid, 5000);
+  await settled(5000);
+  assert.ok(Date.now() - t < 5000, `ended after ${Date.now() - t} ms`);
   const before = new AbortController();
   before.abort();
   await assert.rejects(wb.parseModel(small(), "xlsx", { signal: before.signal }), { name: "AbortError" });
@@ -368,8 +536,8 @@ test("the time limit kills the child", async () => {
   const reading = wb.parseModel(books.sharedForm("farCell"), "xlsx", { timeoutMs: 1000, name: "far.xlsx" });
   const pid = wb.readState().pid;
   await assert.rejects(reading, { message: /^Sheet Editor cannot open "far\.xlsx": it is too large or too complex to read here \(reading it took longer than 1 second\)\./ });
-  await gone(pid, 1000);
-  await settled(1000);
+  await gone(pid, 5000);
+  await settled(5000);
 });
 
 test("two reads at once: the second waits until the first's child has exited", async () => {
@@ -403,8 +571,8 @@ test("stopping every read (the extension's deactivate) kills the running child a
   wb.stopAllReads();
   await assert.rejects(running, { name: "AbortError" });
   await assert.rejects(waiting, { name: "AbortError" });
-  await gone(pid, 1000);
-  await settled(1000);
+  await gone(pid, 5000);
+  await settled(5000);
 });
 
 test("a child that does not exit after it answered is killed", async () => {
@@ -414,8 +582,107 @@ test("a child that does not exit after it answered is killed", async () => {
   const pid = wb.readState().pid;
   assert.deepEqual((await reading).sheets, []);
   assert.ok(alive(pid), "it still runs right after its answer");
-  await gone(pid, 4000);
-  await settled(1000);
+  await gone(pid, 7000);
+  await settled(5000);
+});
+
+test("the reader answers, then stays until the host closes the channel, and then ends", async () => {
+  // So the host has the answer before it sees the exit: on Windows the exit can come before
+  // the last read of the channel, which made a good file "stop before it answered".
+  const reader = path.join(repo, "dist", "workbookReader.js");
+  const child = fork(reader, ["--sheet-editor-reader"], { serialization: "advanced", stdio: ["ignore", "ignore", "ignore", "ipc"], env: { ELECTRON_RUN_AS_NODE: "1" } });
+  const exited = new Promise((r) => child.once("exit", r));
+  const answer = new Promise((r) => child.once("message", r));
+  child.send({ bytes: small(), fileType: "xlsx", heapMb: 512, replyMb: 8, deadlineMs: 60000 });
+  const message = await answer;
+  assert.ok(message.reply, "it answered");
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(child.exitCode, null, "it has not exited");
+  assert.equal(child.signalCode, null, "it has not exited");
+  const t = Date.now();
+  child.disconnect();
+  await exited;
+  assert.ok(Date.now() - t < 5000, `ended ${Date.now() - t} ms after the channel closed`);
+});
+
+test("300 small reads in a row all read", async () => {
+  const bytes = small();
+  const failed = [];
+  for (let i = 0; i < 300; i++) {
+    try {
+      const model = await wb.parseModel(bytes, "xlsx");
+      if (model.sheets[0].cells[0][0] !== "1") failed.push(`read ${i}: ${model.sheets[0].cells[0][0]}`);
+    } catch (err) {
+      failed.push(`read ${i}: ${err.message}`);
+    }
+  }
+  assert.deepEqual(failed, []);
+  await settled(5000);
+});
+
+/** A copy of the real reader in a folder of its own, beside a stand-in for its thread that runs `thread`. */
+function readerWithThread(name, thread) {
+  const dir = path.join(childTmp, name);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.copyFileSync(path.join(repo, "dist", "workbookReader.js"), path.join(dir, "workbookReader.js"));
+  fs.writeFileSync(path.join(dir, "workbookReadThread.js"), thread);
+  return path.join(dir, "workbookReader.js");
+}
+
+test("the reader ends at once when its channel closes, even inside a long call of V8's own", async () => {
+  // A replace over 150,000,000 characters runs for seconds and cannot be interrupted; an exit
+  // that waits for the thread would wait for it.
+  const reader = readerWithThread("busy-builtin", 'const s = "a".repeat(150000000); s.replace(/a/g, "b"); require("worker_threads").parentPort.postMessage(new Uint8Array(1));');
+  const child = fork(reader, ["--sheet-editor-reader"], { serialization: "advanced", stdio: ["ignore", "ignore", "ignore", "ipc"], env: { ELECTRON_RUN_AS_NODE: "1" } });
+  const exited = new Promise((r) => child.once("exit", r));
+  child.send({ bytes: small(), fileType: "xlsx", heapMb: 1024, replyMb: 8, deadlineMs: 60000 });
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(child.exitCode, null, "it is reading");
+  const t = Date.now();
+  child.disconnect();
+  await exited;
+  assert.ok(Date.now() - t < 3000, `ended ${Date.now() - t} ms after the channel closed`);
+});
+
+test("the reader ends itself at its deadline when the host neither closes the channel nor kills it", async () => {
+  const reader = readerWithThread("endless", "for (;;) {}");
+  const child = fork(reader, ["--sheet-editor-reader"], { serialization: "advanced", stdio: ["ignore", "ignore", "ignore", "ipc"], env: { ELECTRON_RUN_AS_NODE: "1" } });
+  const exited = new Promise((r) => child.once("exit", r));
+  const t = Date.now();
+  child.send({ bytes: small(), fileType: "xlsx", heapMb: 256, replyMb: 8, deadlineMs: 1000 });
+  const ended = await Promise.race([exited.then(() => true), new Promise((r) => setTimeout(() => r(false), 8000))]);
+  if (!ended) child.kill("SIGKILL");
+  assert.ok(ended, "it still ran 8 s after its 1 s deadline");
+  assert.ok(Date.now() - t >= 900, `ended after ${Date.now() - t} ms`);
+});
+
+test("a killed child that does not exit holds up the next read for 5 s at most, and that is logged", async () => {
+  assert.equal(wb.RELEASE_AFTER_KILL_MS, 5000);
+  // A child that never answers, ignores the closed channel, and here survives its kill.
+  const file = fakeReader("survivor.js", 'process.on("disconnect", () => {}); setInterval(() => {}, 1000);');
+  const logged = [];
+  const before = wb.setReadHooks({ kill: () => {}, releaseAfterKillMs: 300, log: (line) => logged.push(line) });
+  let pid;
+  try {
+    const ac = new AbortController();
+    const stuck = wb.parseModel(small(), "xlsx", { readerFile: file, signal: ac.signal });
+    await new Promise((r) => setTimeout(r, 300));
+    pid = wb.readState().pid;
+    const next = wb.parseModel(small(), "xlsx");
+    ac.abort();
+    await assert.rejects(stuck, { name: "AbortError" });
+    const t = Date.now();
+    assert.equal((await next).sheets[0].cells[0][0], "1");
+    assert.ok(Date.now() - t < 5000, `the next read ended ${Date.now() - t} ms later`);
+    assert.ok(alive(pid), "the stand-in for a child that cannot be ended still runs");
+    assert.equal(logged.length, 1);
+    assert.match(logged[0], new RegExp(`^Sheet Editor: the workbook reader \\(process ${pid}\\) has not exited 300 ms after it was killed; the next read starts anyway\\.$`));
+  } finally {
+    wb.setReadHooks(before);
+    if (pid && alive(pid)) process.kill(pid, "SIGKILL");
+  }
+  await gone(pid, 5000);
+  await settled(5000);
 });
 
 test("the reader exits when its channel to the host closes, also in the middle of a read", async () => {
@@ -428,7 +695,7 @@ test("the reader exits when its channel to the host closes, also in the middle o
   const t = Date.now();
   child.disconnect();
   await exited;
-  assert.ok(Date.now() - t < 1000, `exited ${Date.now() - t} ms after the channel closed`);
+  assert.ok(Date.now() - t < 5000, `exited ${Date.now() - t} ms after the channel closed`);
   // Before its job, the same.
   const idle = fork(reader, ["--sheet-editor-reader"], { serialization: "advanced", stdio: ["ignore", "ignore", "ignore", "ipc"], env: { ELECTRON_RUN_AS_NODE: "1" } });
   const idleExit = new Promise((r) => idle.once("exit", r));
@@ -453,7 +720,7 @@ setTimeout(() => process.stdout.write(String(wb.readState().pid) + "\\n"), 500);
   const pid = Number(await new Promise((r) => host.stdout.once("data", (d) => r(String(d).trim()))));
   assert.ok(pid > 0 && alive(pid), "the reader runs");
   host.kill("SIGKILL");
-  await gone(pid, 2000);
+  await gone(pid, 5000);
 });
 
 test("a reader that cannot start gives a plain error, and the next read still runs", async () => {
@@ -479,7 +746,7 @@ test("in the editor: closing a document ends its read, VS Code's cancel ends an 
   s.close();
   s.doc.dispose();
   await assert.rejects(reload, { name: "AbortError" });
-  await gone(pid, 1000);
+  await gone(pid, 5000);
   assert.equal(s.doc.model.sheets[0].cells[0][0], "1", "the model is the one opened");
   // An open that VS Code cancels (its editor closed while the file was read).
   const file = path.join(sp.tmp, "far-open.xlsx");
@@ -491,12 +758,13 @@ test("in the editor: closing a document ends its read, VS Code's cancel ends an 
   const openPid = sp.workbook.readState().pid;
   for (const f of listeners) f();
   await assert.rejects(opening, { name: "AbortError" });
-  await gone(openPid, 1000);
+  await gone(openPid, 5000);
   // The extension stopping.
   const late = new provider.SheetEditorProvider({ extensionUri: sp.Uri.file(repo) }).openCustomDocument(sp.Uri.file(file), {});
   await new Promise((r) => setTimeout(r, 200));
   const latePid = sp.workbook.readState().pid;
   provider.stopWorkbookReads();
   await assert.rejects(late, { name: "AbortError" });
-  await gone(latePid, 1000);
+  await gone(latePid, 5000);
 });
+

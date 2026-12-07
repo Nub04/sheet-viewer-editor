@@ -7,10 +7,13 @@
 //
 // The child is the extension's own bundled reader, started by its absolute path with Node's
 // fork (in VS Code, Electron run as Node), no shell, no inherited stdio but its error output,
-// and an environment reduced to what Node needs. It ends when it has answered, and the host
-// kills it when the read is aborted (the document closed), when it reaches the time limit,
-// when the extension stops, and when it has not exited soon after it answered. The child
-// itself exits when its channel to the host closes, also while it reads.
+// and an environment reduced to what Node needs. It answers and then waits: the host closes
+// the channel once it holds the answer, and the child ends itself when the channel closes,
+// also while it reads. So its exit never comes before its answer (on Windows the exit can be
+// delivered before the last read of the channel). The host kills it when the read is aborted
+// (the document closed), when it reaches the time limit, when the extension stops, and when
+// it has not exited soon after the channel closed. The child also ends itself a little after
+// the host's time limit, in case the channel's end never reaches it.
 //
 // One read runs at a time, and the others wait their turn: each child may use up to its heap
 // limit, so two at once could use twice that.
@@ -39,10 +42,41 @@ export interface ReadOptions {
 export const READER_ARG = "--sheet-editor-reader";
 /** How long a child may take to exit after it answered before it is killed. */
 const EXIT_GRACE_MS = 2000;
+/** How long past the host's time limit the child ends itself (see workbookReader.ts). */
+export const CHILD_DEADLINE_EXTRA_MS = 5000;
+/** How long after a kill the next read may start even if the killed child has not exited. */
+export const RELEASE_AFTER_KILL_MS = 5000;
 const MB = 1024 * 1024;
 
-/** What the child sends: its answer (a v8-serialized { model } or { error }), or that its read reached the heap limit. */
-type Message = { reply: Uint8Array } | { limit: "heap" };
+/** Room above the reply limit for the few bytes around the model in a serialized answer. */
+const REPLY_HEADROOM = 1024 * 1024;
+
+/**
+ * What a message from the reader says: the model it sent, that its read reached the heap limit
+ * or the model the reply limit, or the error it gives. The reader sends `{ limit: "heap" }`, or
+ * `{ reply }` with a v8-serialized `{ model, strings }`, `{ error }` or `{ replyOver: true }`.
+ * The form is checked here and the model's in receivedModel (workbook.ts): only a reader that
+ * does not run the extension's own code could send another, so this is cheap, not complete.
+ */
+export function readerAnswer(message: unknown, replyMb: number): { sent: SentModel } | { limit: "heap" | "reply" } | { error: string } {
+  const unreadable = (why: string) => ({ error: `Sheet Editor could not read this file: its reader's answer could not be read (${why}).` });
+  if (typeof message !== "object" || message === null) return unreadable("it is not an object");
+  if ((message as { limit?: unknown }).limit === "heap") return { limit: "heap" };
+  const bytes = (message as { reply?: unknown }).reply;
+  if (!(bytes instanceof Uint8Array)) return unreadable("it holds no answer");
+  if (bytes.byteLength > replyMb * MB + REPLY_HEADROOM) return unreadable(`it is ${countText(bytes.byteLength)} bytes, more than the reply limit`);
+  let reply: unknown;
+  try {
+    reply = deserialize(bytes);
+  } catch (err) {
+    return unreadable(err instanceof Error ? err.message : String(err));
+  }
+  if (typeof reply !== "object" || reply === null) return unreadable("it is not an object");
+  if ("model" in reply) return { sent: reply as SentModel };
+  if ("replyOver" in reply) return { limit: "reply" };
+  if ("error" in reply && typeof reply.error === "string") return { error: reply.error };
+  return unreadable("it holds no model and no error");
+}
 
 interface Read {
   bytes: Uint8Array;
@@ -53,6 +87,8 @@ interface Read {
   settled: boolean;
   child?: ChildProcess;
   timer?: ReturnType<typeof setTimeout>;
+  /** Started by a kill: lets the next read start if this child does not exit. */
+  releaseTimer?: ReturnType<typeof setTimeout>;
   onAbort?: () => void;
 }
 
@@ -119,6 +155,18 @@ export function setReadLimits(next: { heapMb?: number; timeoutMs?: number; reply
   settings = { ...settings, ...next };
 }
 
+/** How a child is killed, how long after a kill the next read may start anyway, and where that is logged: tests use their own. */
+let hooks: { kill: (child: ChildProcess) => void; releaseAfterKillMs: number; log: (line: string) => void } = {
+  kill: (child) => child.kill("SIGKILL"),
+  releaseAfterKillMs: RELEASE_AFTER_KILL_MS,
+  log: (line) => console.warn(line),
+};
+export function setReadHooks(next: Partial<typeof hooks>): typeof hooks {
+  const before = hooks;
+  hooks = { ...hooks, ...next };
+  return before;
+}
+
 /**
  * The limits a read starting now uses, the memory reading they follow, and whether available
  * memory set the heap limit below its ceiling.
@@ -178,9 +226,21 @@ function release(read: Read): void {
   next();
 }
 
-/** Ends the child now: SIGKILL, or TerminateProcess on Windows (fork runs no shell, so it is the reader itself). */
-function kill(child: ChildProcess): void {
-  if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+/**
+ * Ends the child now: SIGKILL, or TerminateProcess on Windows (fork runs no shell, so it is
+ * the reader itself). A child that has still not exited RELEASE_AFTER_KILL_MS later (a process
+ * the system cannot end at once) no longer holds up the reads after it: they start, and that
+ * is logged.
+ */
+function kill(read: Read, child: ChildProcess): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  hooks.kill(child);
+  if (read.releaseTimer) return;
+  read.releaseTimer = setTimeout(() => {
+    if (running !== read || child.exitCode !== null || child.signalCode !== null) return;
+    hooks.log(`Sheet Editor: the workbook reader (process ${child.pid}) has not exited ${hooks.releaseAfterKillMs} ms after it was killed; the next read starts anyway.`);
+    release(read);
+  }, hooks.releaseAfterKillMs);
 }
 
 /** Ends `read` once, with its model or an error. A child that answered is left to exit, and killed if it does not; any other is killed. */
@@ -193,10 +253,10 @@ function settle(read: Read, result: SentModel | Error, answered = false): void {
   if (waiting >= 0) queue.splice(waiting, 1);
   const child = read.child;
   if (!child) release(read);
-  else if (!answered) kill(child);
+  else if (!answered) kill(read, child);
   else {
-    // It exits once its answer is sent; one that does not is killed.
-    const late = setTimeout(() => kill(child), EXIT_GRACE_MS);
+    // It ends itself when the channel closes; one that does not is killed.
+    const late = setTimeout(() => kill(read, child), EXIT_GRACE_MS);
     child.once("exit", () => clearTimeout(late));
     if (child.connected) child.disconnect();
   }
@@ -238,21 +298,12 @@ function start(read: Read): void {
   // The end of its error output, to tell a heap limit from another failure.
   let stderr = "";
   child.stderr?.on("data", (chunk: Buffer) => (stderr = (stderr + chunk.toString("utf8")).slice(-8192)));
-  child.on("message", (message: Message) => {
-    if ("limit" in message) {
-      settle(read, heapReached());
-      return;
-    }
-    let reply: SentModel | { error: string } | { replyOver: true };
-    try {
-      reply = deserialize(message.reply) as typeof reply;
-    } catch (err) {
-      settle(read, new Error(`Sheet Editor could not read this file: its reader's answer could not be read (${err instanceof Error ? err.message : String(err)}).`));
-      return;
-    }
-    if ("model" in reply) settle(read, reply, true);
-    else if ("replyOver" in reply) settle(read, tooLarge(`its cells and formulas come to more than ${countText(replyMb)} MB`), true);
-    else settle(read, new Error(reply.error), true);
+  child.on("message", (message: unknown) => {
+    const answer = readerAnswer(message, replyMb);
+    if ("sent" in answer) settle(read, answer.sent, true);
+    else if ("error" in answer) settle(read, new Error(answer.error), true);
+    else if (answer.limit === "reply") settle(read, tooLarge(`its cells and formulas come to more than ${countText(replyMb)} MB`), true);
+    else settle(read, heapReached());
   });
   child.on("error", (err) => {
     settle(read, cannotStart(err.message));
@@ -264,6 +315,12 @@ function start(read: Read): void {
   let stderrOpen = child.stderr !== null;
   child.stderr?.once("close", () => (stderrOpen = false));
   child.on("exit", (code, signal) => {
+    if (read.releaseTimer) clearTimeout(read.releaseTimer);
+    // Answered, aborted or timed out already: nothing to judge, and the next read may start.
+    if (read.settled) {
+      release(read);
+      return;
+    }
     const judge = () => {
       if (/heap out of memory|Reached heap limit|Allocation failed/i.test(stderr)) settle(read, heapReached());
       else settle(read, new Error(`Sheet Editor could not read this file: its reader stopped (${signal ?? `exit code ${code}`}) before it answered.`));
@@ -281,7 +338,7 @@ function start(read: Read): void {
   });
   const seconds = Math.round(timeoutMs / 1000);
   read.timer = setTimeout(() => settle(read, tooLarge(`reading it took longer than ${countText(seconds)} second${seconds === 1 ? "" : "s"}`)), timeoutMs);
-  child.send({ bytes: read.bytes, fileType: read.fileType, heapMb, replyMb }, (err) => {
+  child.send({ bytes: read.bytes, fileType: read.fileType, heapMb, replyMb, deadlineMs: timeoutMs + CHILD_DEADLINE_EXTRA_MS }, (err) => {
     if (err) settle(read, cannotStart(err.message));
   });
 }

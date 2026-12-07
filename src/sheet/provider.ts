@@ -20,6 +20,7 @@ export function stopWorkbookReads(): void {
   workbookModule?.stopAllReads();
 }
 
+
 /** Cells one undo or redo step changed, so the webview can patch its copy instead of reloading. */
 export interface CellsDiff {
   sheet: number;
@@ -411,8 +412,16 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     const doc = await SheetDocument.create(uri, ctx.backupId, token);
     doc.onDidChangeCustomDocument((e) => this._onDidChangeCustomDocument.fire(e));
     // A sheet larger than the grid holds: said once here, and above the grid while it is on screen.
-    for (const s of doc.model.sheets) {
-      if (s.truncated) void vscode.window.showWarningMessage(`"${path.basename(uri.path)}", sheet "${s.name}": ${s.truncated}`);
+    // Several (the sheets after the grid is full): one message names them.
+    const cut = doc.model.sheets.filter((s) => s.truncated);
+    if (cut.length === 1) void vscode.window.showWarningMessage(`"${path.basename(uri.path)}", sheet "${cut[0].name}": ${cut[0].truncated}`);
+    else if (cut.length > 1) {
+      const names = cut.slice(0, 5).map((s) => `"${s.name}"`);
+      const list = cut.length > 5 ? `${names.join(", ")} and ${cut.length - 5} more` : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+      void vscode.window.showWarningMessage(
+        `"${path.basename(uri.path)}": ${cut.length} sheets are too large to edit here and are shown in part or not at all: ${list}. ` +
+          "The workbook is read-only, so what is not shown stays in the file. Each sheet says above the grid what it shows.",
+      );
     }
     const stray = workbook().strayByteCount(doc.model);
     if (stray > 0) {

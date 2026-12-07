@@ -2,22 +2,37 @@
 // file, dist/workbookReader.js, and started by the extension host with fork and READER_ARG.
 //
 // Its main thread only waits: for the one job the host sends, for the read, and for its channel
-// to the host, and it exits when that channel closes, also while the read runs. The read runs
-// in a thread of its own (workbookReadThread.ts) with the heap limit the host chose, so SheetJS
-// never holds up the main thread, which never loads it. When the read reaches that limit, the
-// thread is ended, or this whole process if V8 ends it, and the host says the file is too large
-// either way. The thread is ended before its answer is sent on.
+// to the host. The read runs in a thread of its own (workbookReadThread.ts) with the heap limit
+// the host chose, so SheetJS never holds up the main thread, which never loads it. When the
+// read reaches that limit, the thread is ended, or this whole process if V8 ends it, and the
+// host says the file is too large either way. The thread is ended before its answer is sent on.
+//
+// After its answer the process waits for the host to close the channel, so the host has the
+// answer before it sees the exit. When the channel closes, before, during or after the read,
+// the process ends at once: with SIGKILL to itself, not process.exit, which first waits for
+// the thread, and a thread inside one long call of V8's own (a replace on a long string) does
+// not stop until that call returns. It also ends itself when the job's deadline passes, a
+// little after the host's time limit, in case the channel's end never reaches it.
 import * as path from "path";
 import { isMainThread, Worker } from "worker_threads";
 import { serialize } from "v8";
 import { READER_ARG } from "./readProcess";
 
+/** Ends this process now, its threads too. */
+function end(): void {
+  try {
+    process.kill(process.pid, "SIGKILL");
+  } catch {
+    process.exit(0);
+  }
+}
+
 if (isMainThread && process.argv.includes(READER_ARG) && process.send) {
   const send = process.send.bind(process);
-  const done = () => process.exit(0);
-  // The host went away, or closed the channel: nothing is left to read for.
-  process.on("disconnect", done);
-  process.once("message", (job: { bytes: Uint8Array; fileType: string; heapMb: number; replyMb: number }) => {
+  // The host went away, or closed the channel: nothing is left to read or answer for.
+  process.on("disconnect", end);
+  process.once("message", (job: { bytes: Uint8Array; fileType: string; heapMb: number; replyMb: number; deadlineMs?: number }) => {
+    if (typeof job.deadlineMs === "number" && job.deadlineMs > 0) setTimeout(end, job.deadlineMs);
     const reader = new Worker(path.join(__dirname, "workbookReadThread.js"), {
       workerData: { readerJob: { bytes: job.bytes, fileType: job.fileType, replyMb: job.replyMb } },
       resourceLimits: { maxOldGenerationSizeMb: job.heapMb },
@@ -27,13 +42,13 @@ if (isMainThread && process.argv.includes(READER_ARG) && process.send) {
     const answer = (message: object) => {
       if (answered) return;
       answered = true;
-      send(message, done);
+      send(message);
     };
     reader.once("message", (reply: Uint8Array) => {
       if (answered) return;
       answered = true;
       // The answer is all this process holds now: end the thread and its heap first.
-      void reader.terminate().then(() => send({ reply }, done));
+      void reader.terminate().then(() => send({ reply }));
     });
     reader.once("error", (err: Error & { code?: string }) => {
       if (err.code === "ERR_WORKER_OUT_OF_MEMORY") answer({ limit: "heap" });

@@ -2,10 +2,13 @@
 // process (src/sheet/readProcess.ts), so its parseModel returns a promise. readModel gives the
 // model at once: it reads in this process, with the reader the child runs
 // (dist/workbookReadThread.js), and records each file it reads so. After the test file, each
-// recorded file is read again both ways, in this process and through the child, and the two
-// models must be equal, or both reads must fail with the same message (sameModel).
+// recorded file is read again both ways, in this process and in one other process for all of
+// them (helpers/batch-reader.js), whose answers the extension's own code takes in, and the two
+// models must be equal, or both reads must fail with the same message. sameModel does the same
+// for one file through the extension's own child process.
 const path = require("path");
 const assert = require("node:assert/strict");
+const { fork } = require("child_process");
 const { after } = require("node:test");
 
 const dist = path.join(__dirname, "..", "..", "dist");
@@ -18,6 +21,8 @@ function readInProcess(bytes, fileType) {
   if (own) return own;
   const backup = wb.backupParts(bytes, fileType);
   const model = reader.readWorkbook(backup ? backup.packageBytes : bytes, fileType);
+  // As the extension host does when the model arrives (see receivedModel).
+  if (model.xlsx) model.xlsx.snapshot = wb.snapshotOf(model.sheets);
   return backup ? wb.restoredBackup(model, backup.saved) : model;
 }
 
@@ -76,8 +81,44 @@ async function sameModel(bytes, fileType, options) {
   }
 }
 
-after(async () => {
-  for (const { bytes, fileType } of recorded.splice(0)) await sameModel(bytes, fileType);
-});
+/** Reads each of `files` in this process and in one other process, and asserts the two give the same model or the same error. */
+async function sameModels(files) {
+  if (files.length === 0) return;
+  const child = fork(path.join(__dirname, "batch-reader.js"), [], { serialization: "advanced", stdio: ["ignore", "inherit", "inherit", "ipc"] });
+  const replyMb = wb.readLimits().replyMb;
+  try {
+    for (const { bytes, fileType } of files) {
+      const here = outcome(() => readInProcess(bytes, fileType));
+      // What parseModel does with the answer of its child. A damaged backup ends there, before any read.
+      let backup;
+      const unpacked = outcome(() => (backup = wb.backupParts(bytes, fileType)));
+      if (unpacked.error !== undefined) {
+        assert.deepStrictEqual({ error: unpacked.error }, here, `${fileType} of ${bytes.length} bytes: a backup refused in one reading only`);
+        continue;
+      }
+      const source = backup ? backup.packageBytes : bytes;
+      const message = await new Promise((resolve, reject) => {
+        child.once("message", resolve);
+        child.send({ bytes: source, fileType, replyMb }, (err) => err && reject(err));
+      });
+      const answer = wb.readerAnswer(message, replyMb);
+      const there = outcome(() => {
+        if (answer.error !== undefined) throw new Error(answer.error);
+        if (answer.limit) throw new Error(`the ${answer.limit} limit`);
+        const model = wb.receivedModel(answer.sent, source);
+        return backup ? wb.restoredBackup(model, backup.saved) : model;
+      });
+      try {
+        assert.deepStrictEqual(there, here);
+      } catch {
+        assert.fail(`${fileType} of ${bytes.length} bytes read in another process differs from the read in this process at ${firstDifference(there, here)}`);
+      }
+    }
+  } finally {
+    child.disconnect();
+  }
+}
 
-module.exports = { readModel, readInProcess, sameModel };
+after(() => sameModels(recorded.splice(0)));
+
+module.exports = { readModel, readInProcess, sameModel, sameModels };

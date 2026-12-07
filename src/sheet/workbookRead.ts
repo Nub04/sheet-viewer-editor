@@ -21,6 +21,7 @@ import {
   withPrototypeGuard,
 } from "./workbook";
 import { checkWorkbookZip, readsAsZip } from "./workbookZip";
+import { MAX_WORKBOOK_CELLS } from "./limits";
 
 /** The model of a workbook SheetJS reads. Throws with a message for the user when it cannot. */
 export function readWorkbook(bytes: Uint8Array, fileType: LibraryFileType): Model {
@@ -139,11 +140,14 @@ function read(bytes: Uint8Array, fileType: LibraryFileType): Model {
   const lineBreaks = layout ? carriageReturnTexts(parts, layout, sstTexts) : null;
   parts.clear();
   const formulas: Map<string, string>[] = [];
+  // The cells the sheets may still show (MAX_WORKBOOK_CELLS for them all), in order.
+  let left = MAX_WORKBOOK_CELLS;
   const sheets: Sheet[] = wb.SheetNames.map((name, si) => {
     const ws = wb.Sheets[name];
     const data = denseRows(ws);
     // Starts at A1 even if the used range doesn't, so references stay right.
-    const { cells, kept, truncated } = gridOf(ws, data, dates);
+    const { cells, kept, truncated } = gridOf(ws, data, dates, left);
+    left -= cells.length * (cells[0]?.length ?? 0);
     const fc: Record<string, [string, unknown]> = {};
     const rawFormulas = new Map<string, string>();
     const setFormula = (r: number, c: number, text: string, cell: XLSX.CellObject | undefined) => {

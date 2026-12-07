@@ -18,10 +18,22 @@ import {
   storedFormula,
 } from "./xlsxPatch";
 import { DATE_PART, ELAPSED, PLACES, SECONDS, TIME_PART, dateText } from "./dateText";
-import { MAX_SHEET_CELLS, countText } from "./limits";
+import { MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, countText } from "./limits";
 import { ReadOptions, readInChild } from "./readProcess";
 
-export { stopAllReads, readLimits, readHeapMb, readHeapCeilingMb, availableMb, readState, setReadLimits, ReadCancelled } from "./readProcess";
+export {
+  stopAllReads,
+  readLimits,
+  readHeapMb,
+  readHeapCeilingMb,
+  availableMb,
+  readState,
+  setReadLimits,
+  setReadHooks,
+  readerAnswer,
+  ReadCancelled,
+  RELEASE_AFTER_KILL_MS,
+} from "./readProcess";
 export type { ReadOptions, MemoryReading } from "./readProcess";
 
 // The formula engine is plain JS shared with the webview; it sits next to
@@ -421,13 +433,15 @@ function retyped(text: string): boolean {
 
 /**
  * The rows and columns of the grid for a used range of `rows` by `width`, no more
- * than MAX_SHEET_CELLS. The range a file states can be far past its cells (a 1.4 KB
+ * than MAX_SHEET_CELLS, nor than the `left` cells the sheets before it left of
+ * MAX_WORKBOOK_CELLS. The range a file states can be far past its cells (a 1.4 KB
  * file can claim all 17 billion), so a range over the limit shrinks to the cells
- * there are; when those still span more, only the first rows are shown, and
- * `truncated` says so.
+ * there are; when those still span more, only the first rows are shown, or none,
+ * and `truncated` says so.
  */
-function gridSize(data: (XLSX.CellObject | undefined)[][], rows: number, width: number): { rows: number; width: number; truncated?: string } {
-  if (rows * width <= MAX_SHEET_CELLS) return { rows, width };
+function gridSize(data: (XLSX.CellObject | undefined)[][], rows: number, width: number, left: number): { rows: number; width: number; truncated?: string } {
+  const limit = Math.min(MAX_SHEET_CELLS, left);
+  if (rows * width <= limit) return { rows, width };
   // The last row and column that hold a value or a formula. Keys, not indexes: the rows are
   // sparse arrays, and a walk over every index would take as long as the range claims.
   let lastRow = -1;
@@ -447,17 +461,31 @@ function gridSize(data: (XLSX.CellObject | undefined)[][], rows: number, width: 
   if (lastRow < 0) return { rows: 0, width: 1 };
   const usedRows = lastRow + 1;
   const usedCols = lastCol + 1;
-  if (usedRows * usedCols <= MAX_SHEET_CELLS) return { rows: usedRows, width: usedCols };
-  const shownCols = Math.min(usedCols, MAX_SHEET_CELLS);
-  const shownRows = Math.max(1, Math.floor(MAX_SHEET_CELLS / shownCols));
+  if (usedRows * usedCols <= limit) return { rows: usedRows, width: usedCols };
+  const byWorkbook = limit < MAX_SHEET_CELLS;
+  if (limit < 1) {
+    const plural = (n: number, noun: string) => `${countText(n)} ${noun}${n === 1 ? "" : "s"}`;
+    return {
+      rows: 0,
+      width: 1,
+      truncated:
+        `This sheet is not shown: it holds ${plural(usedRows, "row")} by ${plural(usedCols, "column")}, and the grid holds at most ${countText(MAX_WORKBOOK_CELLS)} cells ` +
+        "for all the sheets of a workbook, which the sheets before this one take. The workbook is read-only, so this sheet stays in the file as it is.",
+    };
+  }
+  const shownCols = Math.min(usedCols, limit);
+  const shownRows = Math.max(1, Math.floor(limit / shownCols));
   const what =
     shownCols < usedCols
       ? `the first ${countText(shownRows)} rows and ${countText(shownCols)} columns of ${countText(usedRows)} by ${countText(usedCols)}`
       : `the first ${countText(shownRows)} of ${countText(usedRows)} rows`;
+  const why = byWorkbook
+    ? `the grid holds at most ${countText(MAX_WORKBOOK_CELLS)} cells for all the sheets of a workbook, and the sheets before this one take ${countText(MAX_WORKBOOK_CELLS - left)}`
+    : `the grid holds at most ${countText(MAX_SHEET_CELLS)} cells`;
   return {
     rows: shownRows,
     width: shownCols,
-    truncated: `This sheet is too large to edit here: only ${what} are shown, because the grid holds at most ${countText(MAX_SHEET_CELLS)} cells. The workbook is read-only, so the rows not shown stay in the file.`,
+    truncated: `This sheet is too large to edit here: only ${what} are shown, because ${why}. The workbook is read-only, so the rows not shown stay in the file.`,
   };
 }
 
@@ -487,11 +515,16 @@ function refuseTruncated(sheets: readonly Sheet[]): void {
  * turns date-formatted numbers into local-time Dates). Also lists the cells a
  * rewrite must keep (see KeptCells), or none.
  */
-export function gridOf(ws: XLSX.WorkSheet, data: (XLSX.CellObject | undefined)[][], dates: DateTexts): { cells: string[][]; kept?: KeptCells; truncated?: string } {
+export function gridOf(
+  ws: XLSX.WorkSheet,
+  data: (XLSX.CellObject | undefined)[][],
+  dates: DateTexts,
+  left = MAX_WORKBOOK_CELLS,
+): { cells: string[][]; kept?: KeptCells; truncated?: string } {
   const ref = ws["!ref"];
   if (!ref) return { cells: [] };
   const end = XLSX.utils.decode_range(ref).e;
-  const size = gridSize(data, end.r + 1, Math.max(1, end.c + 1));
+  const size = gridSize(data, end.r + 1, Math.max(1, end.c + 1), left);
   const { width, truncated } = size;
   const cells: string[][] = new Array(size.rows);
   // Gathered in plain arrays, then kept in exact-size typed arrays.
@@ -802,14 +835,117 @@ export function sentModel(model: Model, maxChars = Infinity): SentModel | undefi
   return { model, strings };
 }
 
-/** The model the reader sent (see sentModel), with its texts and what it left out put back; `bytes` are the ones it read. */
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
+
+/**
+ * Throws unless `sent` has the form sentModel gives, with every length and index in range: at
+ * most MAX_WORKBOOK_CELLS cells in all the grids, formula caches and formula texts at cells of
+ * the grid, and the kept cells' arrays of matching lengths. Only a reader that does not run
+ * the extension's own code could send another, so this is cheap rather than complete: it
+ * looks at lengths and keys, not at each cell (receivedModel checks each text index as it
+ * unpacks it). Without it a 39-byte row of 4,294,967,295 cells would hold the host for minutes.
+ */
+function checkSent(sent: SentModel): void {
+  const bad = (why: string): never => {
+    throw new Error(`Sheet Editor could not read this file: its reader's answer could not be read (${why}).`);
+  };
+  const s = sent as unknown as Record<string, unknown>;
+  if (!isObject(s) || !Array.isArray(s.strings) || !isObject(s.model) || !Array.isArray(s.model.sheets)) bad("it holds no model");
+  for (const t of sent.strings) if (typeof t !== "string") bad("a shared text is not text");
+  const { model } = sent;
+  if (!["xlsx", "xlsm", "xlsb", "xls", "ods"].includes(model.fileType)) bad("its file type is not one the reader reads");
+  const inGrid = (cells: unknown[][], key: string) => {
+    const [r, c] = cellAt(key);
+    return Number.isInteger(r) && r >= 0 && r < cells.length && Number.isInteger(c) && c >= 0 && c < cells[r].length;
+  };
+  let all = 0;
+  for (const sheet of model.sheets as unknown[]) {
+    if (!isObject(sheet) || typeof sheet.name !== "string" || !Array.isArray(sheet.cells)) bad("a sheet has no name or no cells");
+    const cells = (sheet as { cells: unknown[] }).cells;
+    // The length first: a walk over a sparse array of billions of rows would take minutes.
+    if (cells.length > MAX_WORKBOOK_CELLS) bad("a sheet has more rows than the grid holds");
+    let width = 0;
+    for (let r = 0; r < cells.length; r++) {
+      const row = cells[r];
+      if (!Array.isArray(row)) return bad("a row is not a row");
+      if (row.length > width) width = row.length;
+      if (width > MAX_WORKBOOK_CELLS) bad("a row has more cells than the grid holds");
+    }
+    all += cells.length * width;
+    if (all > MAX_WORKBOOK_CELLS) bad("its sheets have more cells than the grid holds");
+    const fc = (sheet as Sheet).fc;
+    if (fc !== undefined) {
+      if (!isObject(fc)) bad("a formula cache is not one");
+      for (const [key, cached] of Object.entries(fc)) {
+        if (!inGrid(cells as unknown[][], key) || !Array.isArray(cached) || cached.length !== 2) bad("a formula cache is outside the grid");
+      }
+    }
+    const kept = (sheet as Sheet).kept;
+    if (kept !== undefined) {
+      const typed = (a: unknown) => ArrayBuffer.isView(a) && !(a instanceof DataView);
+      const texts = (a: unknown) => Array.isArray(a) && a.every((t) => typeof t === "string");
+      if (
+        !isObject(kept) ||
+        !Number.isInteger(kept.width) ||
+        kept.width < 1 ||
+        ![kept.textAt, kept.valueAt, kept.value, kept.format, kept.formulaAt, kept.formulaFormat].every(typed) ||
+        ![kept.text, kept.valueText, kept.formats].every(texts) ||
+        kept.textAt.length !== kept.text.length ||
+        kept.valueAt.length !== kept.valueText.length ||
+        kept.value.length !== kept.valueAt.length ||
+        kept.format.length !== kept.valueAt.length ||
+        kept.formulaFormat.length !== kept.formulaAt.length ||
+        kept.format.some((i) => i >= kept.formats.length) ||
+        kept.formulaFormat.some((i) => i >= kept.formats.length)
+      ) {
+        bad("its kept cells do not match");
+      }
+    }
+  }
+  const xlsx = model.xlsx as unknown;
+  if (xlsx !== undefined) {
+    if (!isObject(xlsx) || !Array.isArray(xlsx.formulas) || !xlsx.formulas.every((m) => m instanceof Map)) bad("its formula texts are not a list");
+    const formulas = (xlsx as unknown as XlsxSource).formulas;
+    formulas.slice(0, model.sheets.length).forEach((texts, n) => {
+      for (const key of texts.keys()) if (!inGrid(model.sheets[n].cells, key)) bad("a formula text is outside the grid");
+    });
+  }
+}
+
+/** The model the reader sent (see sentModel), with its texts and what it left out put back; `bytes` are the ones it read. Throws a plain message when it is not in that form (see checkSent). */
 export function receivedModel(sent: SentModel, bytes: Uint8Array): Model {
+  checkSent(sent);
   const { model, strings } = sent;
-  const unpacked = (v: unknown): unknown => (typeof v === "number" ? strings[v] : Array.isArray(v) ? v[0] : v);
+  const unpacked = (v: unknown): unknown => {
+    if (typeof v !== "number") return Array.isArray(v) ? v[0] : v;
+    if (!(Number.isInteger(v) && v >= 0 && v < strings.length)) {
+      throw new Error("Sheet Editor could not read this file: its reader's answer could not be read (a text index is past its table).");
+    }
+    return strings[v];
+  };
   const formulas = (model.xlsx?.formulas ?? []) as Map<string, unknown>[];
   for (const [n, sheet] of model.sheets.entries()) {
+    // A typed array read from a message is a view of the whole message, which it would keep
+    // alive while the file is open (up to the reply limit for a few MB of arrays): a copy of
+    // its own instead.
+    const kept = sheet.kept;
+    if (kept) {
+      kept.textAt = kept.textAt.slice();
+      kept.valueAt = kept.valueAt.slice();
+      kept.value = kept.value.slice();
+      kept.format = kept.format.slice();
+      kept.formulaAt = kept.formulaAt.slice();
+      kept.formulaFormat = kept.formulaFormat.slice();
+    }
     const cells = sheet.cells as unknown[][];
-    for (const row of cells) for (let c = 0; c < row.length; c++) if (c in row) row[c] = unpacked(row[c]);
+    for (const row of cells) {
+      for (let c = 0; c < row.length; c++) {
+        if (!(c in row)) continue;
+        const text = unpacked(row[c]);
+        if (typeof text !== "string") throw new Error("Sheet Editor could not read this file: its reader's answer could not be read (a cell is not text).");
+        row[c] = text;
+      }
+    }
     for (const [key, cached] of Object.entries(sheet.fc ?? {}) as [string, unknown[]][]) {
       if (cached[0] !== null) cached[0] = unpacked(cached[0]);
       else {
