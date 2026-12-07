@@ -192,7 +192,7 @@ const DEFAULTS = {
   heapMb: undefined,
   timeoutMs: limitsTs.READ_TIME_MS,
   replyMb: limitsTs.READ_REPLY_MB,
-  memory: () => ({ totalMb: Math.floor(os.totalmem() / MB), availableMb: wb.availableMb() }),
+  memory: () => ({ totalMb: wb.totalMb ? wb.totalMb() : Math.floor(os.totalmem() / MB), availableMb: wb.availableMb() }),
 };
 /** A machine with 16 GB and `availableMb` MB available. */
 const machine = (availableMb) => () => ({ totalMb: 16384, availableMb });
@@ -284,6 +284,20 @@ function sameFolder(a, b) {
   };
   return norm(a) === norm(b);
 }
+
+test("in a container whose memory limit is below the machine's, that limit is the total the heap limit follows", () => {
+  const GB = 1024 * 1024 * 1024;
+  // No limit known (0), none given (an older Node), or "no limit" as a number above the machine's.
+  for (const none of [0, undefined, 2 ** 64, 16 * GB]) assert.equal(wb.totalMb(16 * GB, none), 16384, String(none));
+  assert.equal(wb.totalMb(16 * GB, 2 * GB), 2048);
+  assert.equal(wb.totalMb(16 * GB, 6 * GB), 6144);
+  // So a container of 2 GB on a machine of 16 GB reads with 1,024 MB, not 3,072.
+  assert.equal(wb.readHeapMb({ totalMb: wb.totalMb(16 * GB, 2 * GB) }), 1024);
+  assert.equal(wb.readHeapMb({ totalMb: wb.totalMb(16 * GB, 8 * GB) }), 2048);
+  // This process: what Node gives, read the same way.
+  const constrained = process.constrainedMemory?.();
+  assert.equal(wb.totalMb(), Math.floor((constrained > 0 && constrained < os.totalmem() ? constrained : os.totalmem()) / MB));
+});
 
 test("the child gets the heap limit, the reader's own folder, and none of the host's environment but what Node needs", async () => {
   const file = fakeReader(

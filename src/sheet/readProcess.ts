@@ -144,10 +144,24 @@ export function availableMb(
   }
 }
 
+/**
+ * The machine's memory in MB, or the limit of the container this runs in where that is lower:
+ * process.constrainedMemory(), where Node has it (not in the Node of older VS Code) and it
+ * gives a real limit, not 0 (none known) and not more than the machine has (some systems give
+ * the largest number there is for "no limit").
+ */
+export function totalMb(
+  totalmem: number = os.totalmem(),
+  constrained: number | undefined = (process as { constrainedMemory?: () => number }).constrainedMemory?.(),
+): number {
+  const limit = typeof constrained === "number" && constrained > 0 && constrained < totalmem ? constrained : totalmem;
+  return Math.floor(limit / MB);
+}
+
 let settings: { heapMb?: number; timeoutMs: number; replyMb: number; memory: () => MemoryReading } = {
   timeoutMs: READ_TIME_MS,
   replyMb: READ_REPLY_MB,
-  memory: () => ({ totalMb: Math.floor(os.totalmem() / MB), availableMb: availableMb() }),
+  memory: () => ({ totalMb: totalMb(), availableMb: availableMb() }),
 };
 
 /** Sets the limits of the reads whose options give none, and how memory is read: tests use their own. */

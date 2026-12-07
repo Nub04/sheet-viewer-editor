@@ -27,6 +27,7 @@ export {
   readHeapMb,
   readHeapCeilingMb,
   availableMb,
+  totalMb,
   readState,
   setReadLimits,
   setReadHooks,
