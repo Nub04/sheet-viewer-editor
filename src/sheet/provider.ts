@@ -694,6 +694,8 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
           "The workbook is read-only, so what is not shown stays in the file. Each sheet says above the grid what it shows.",
       );
     }
+    // More defined names than the editor keeps (see Model.namesCut): said once here, and above the grid.
+    if (cut.length === 0 && doc.model.namesCut !== undefined) void vscode.window.showWarningMessage(`"${fileName}": ${workbook().readOnlyReason(doc.model)}`);
     const stray = workbook().strayByteCount(doc.model);
     if (stray > 0) {
       // Not awaited: the editor should open while the message is up.

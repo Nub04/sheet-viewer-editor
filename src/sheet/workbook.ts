@@ -18,7 +18,7 @@ import {
   storedFormula,
 } from "./xlsxPatch";
 import { DATE_PART, ELAPSED, PLACES, SECONDS, TIME_PART, dateText } from "./dateText";
-import { MAX_PART_NAME, MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_SHEETS, countText } from "./limits";
+import { MAX_DEFINED_NAMES, MAX_PART_NAME, MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_SHEETS, countText } from "./limits";
 import { ReadOptions, readInChild } from "./readProcess";
 import { shownText } from "../shown";
 
@@ -172,6 +172,11 @@ export interface Model {
   bare?: boolean;
   /** The workbook's defined names, carried into a rewrite and adjusted by row and column moves. */
   names?: DefinedName[];
+  /**
+   * Set by the reader when the file has more defined names than MAX_DEFINED_NAMES: how many it
+   * has. `names` holds the first ones; the workbook is read-only (see readOnlyReason).
+   */
+  namesCut?: number;
   /** Dates count from 1904, not 1900; a rewrite says so too, so its date serials mean the same days. */
   date1904?: boolean;
   /** Set when a restored backup did not say where rows and columns moved, so cells kept as they were (see KeptCells) are not known. */
@@ -436,16 +441,34 @@ function retyped(text: string): boolean {
 }
 
 /**
+ * A bound on the rows a sheet may show, besides the cells: `rows`, and what the sheet says
+ * when it cuts it, `why` after "because" when the first rows are shown, and `none(usedRows)`
+ * when none are.
+ */
+export interface RowCap {
+  rows: number;
+  why: string;
+  none: (usedRows: number) => string;
+}
+
+/**
  * The rows and columns of the grid for a used range of `rows` by `width`, no more
  * than MAX_SHEET_CELLS, nor than the `left` cells the sheets before it left of
  * MAX_WORKBOOK_CELLS. The range a file states can be far past its cells (a 1.4 KB
  * file can claim all 17 billion), so a range over the limit shrinks to the cells
  * there are; when those still span more, only the first rows are shown, or none,
- * and `truncated` says so.
+ * and `truncated` says so. `cap` bounds the rows the same way (see RowCap).
  */
-function gridSize(data: (XLSX.CellObject | undefined)[][], rows: number, width: number, left: number): { rows: number; width: number; truncated?: string } {
+function gridSize(
+  data: (XLSX.CellObject | undefined)[][],
+  rows: number,
+  width: number,
+  left: number,
+  cap?: RowCap,
+): { rows: number; width: number; truncated?: string } {
   const limit = Math.min(MAX_SHEET_CELLS, left);
-  if (rows * width <= limit) return { rows, width };
+  const rowLimit = cap ? cap.rows : Infinity;
+  if (rows * width <= limit && rows <= rowLimit) return { rows, width };
   // The last row and column that hold a value or a formula. Keys, not indexes: the rows are
   // sparse arrays, and a walk over every index would take as long as the range claims.
   let lastRow = -1;
@@ -465,7 +488,24 @@ function gridSize(data: (XLSX.CellObject | undefined)[][], rows: number, width: 
   if (lastRow < 0) return { rows: 0, width: 1 };
   const usedRows = lastRow + 1;
   const usedCols = lastCol + 1;
-  if (usedRows * usedCols <= limit) return { rows: usedRows, width: usedCols };
+  if (usedRows * usedCols <= limit && usedRows <= rowLimit) return { rows: usedRows, width: usedCols };
+  // The rows the cells allow; when a row bound (see RowCap) allows fewer, it is what cuts.
+  const cellCols = Math.min(usedCols, Math.max(limit, 1));
+  const cellRows = usedRows * usedCols <= limit ? usedRows : limit < 1 ? 0 : Math.max(1, Math.floor(limit / cellCols));
+  if (cap && rowLimit < cellRows) {
+    if (rowLimit < 1) {
+      return { rows: 0, width: 1, truncated: `This sheet is not shown: ${cap.none(usedRows)}. The workbook is read-only, so this sheet stays in the file as it is.` };
+    }
+    const what =
+      cellCols < usedCols
+        ? `the first ${countText(rowLimit)} rows and ${countText(cellCols)} columns of ${countText(usedRows)} by ${countText(usedCols)}`
+        : `the first ${countText(rowLimit)} of ${countText(usedRows)} rows`;
+    return {
+      rows: rowLimit,
+      width: cellCols,
+      truncated: `This sheet is too large to edit here: only ${what} are shown, because ${cap.why}. The workbook is read-only, so the rows not shown stay in the file.`,
+    };
+  }
   const byWorkbook = limit < MAX_SHEET_CELLS;
   if (limit < 1) {
     const plural = (n: number, noun: string) => `${countText(n)} ${noun}${n === 1 ? "" : "s"}`;
@@ -500,12 +540,24 @@ function gridSize(data: (XLSX.CellObject | undefined)[][], rows: number, width: 
  */
 export function readOnlyReason(model: Model): string | undefined {
   const cut = model.sheets.find((s) => s.truncated);
-  if (!cut) return undefined;
-  // A cut sheet with no rows shows nothing: the sheets before it took every cell the grid holds.
+  if (!cut) return model.namesCut === undefined ? undefined : `This workbook is read-only: ${namesCutText(model)}, and a save would drop the rest.`;
+  // A cut sheet with no rows shows nothing: the sheets before it took every cell, row or formula the grid holds.
   if (cut.cells.length === 0) {
-    return `This workbook is read-only: its sheet "${cut.name}" is not shown, because the sheets before it take all the cells the grid holds, and a save would drop it.`;
+    const what = /at most [\d,]+ rows /.test(cut.truncated!) ? "rows" : / formulas /.test(cut.truncated!) ? "formulas" : "cells";
+    return `This workbook is read-only: its sheet "${cut.name}" is not shown, because the sheets before it take all the ${what} the grid holds, and a save would drop it.`;
   }
   return `This workbook is read-only: its sheet "${cut.name}" is too large to edit here. Only part of it is shown, and a save would drop the rest.`;
+}
+
+/** "it has 100,001 defined names, more than the 100,000 the editor keeps": why `model`, which keeps fewer names than its file (see Model.namesCut), is read-only. */
+function namesCutText(model: Model): string {
+  return `it has ${countText(model.namesCut ?? 0)} defined names, more than the ${countText(model.names?.length ?? 0)} the editor keeps`;
+}
+
+/** Throws when `model` holds fewer defined names than its file (see Model.namesCut): a save would drop the rest. */
+function refuseNamesCut(model: Model): void {
+  if (model.namesCut === undefined) return;
+  throw new Error(`Sheet Editor cannot save this workbook: ${namesCutText(model)}, so a save would drop the rest. The file was left unchanged.`);
 }
 
 /** Throws when a sheet of `sheets` shows only part of itself (see Sheet.truncated): a save would drop the rest. */
@@ -520,7 +572,7 @@ function refuseTruncated(sheets: readonly Sheet[]): void {
 /**
  * The grid of a sheet read with `dense: true`: every row from row 1 to the
  * end of the used range, each as wide as the range from column A, within the
- * limit gridSize sets. Built from the cells directly (not sheet_to_json, which
+ * limits gridSize sets (`left` cells, and `cap` rows). Built from the cells directly (not sheet_to_json, which
  * turns date-formatted numbers into local-time Dates). Also lists the cells a
  * rewrite must keep (see KeptCells), or none.
  */
@@ -529,11 +581,12 @@ export function gridOf(
   data: (XLSX.CellObject | undefined)[][],
   dates: DateTexts,
   left = MAX_WORKBOOK_CELLS,
+  cap?: RowCap,
 ): { cells: string[][]; kept?: KeptCells; truncated?: string } {
   const ref = ws["!ref"];
   if (!ref) return { cells: [] };
   const end = XLSX.utils.decode_range(ref).e;
-  const size = gridSize(data, end.r + 1, Math.max(1, end.c + 1), left);
+  const size = gridSize(data, end.r + 1, Math.max(1, end.c + 1), left, cap);
   const { width, truncated } = size;
   const cells: string[][] = new Array(size.rows);
   // Gathered in plain arrays, then kept in exact-size typed arrays.
@@ -942,6 +995,10 @@ function takenFields(sent: Model, bad: (why: string) => never): Model {
   };
   if (sent.date1904 === true) model.date1904 = true;
   if (sent.lineBreaksLost === true) model.lineBreaksLost = true;
+  if (sent.namesCut !== undefined) {
+    if (!Number.isSafeInteger(sent.namesCut) || sent.namesCut <= (Array.isArray(sent.names) ? sent.names.length : 0)) bad("its count of defined names is not one");
+    model.namesCut = sent.namesCut;
+  }
   if (sent.names !== undefined) {
     const named = (n: unknown): n is DefinedName =>
       isObject(n) &&
@@ -951,7 +1008,7 @@ function takenFields(sent: Model, bad: (why: string) => never): Model {
       // (a damaged file); nothing here looks the sheet up, and a save writes the name back.
       (n.Sheet === undefined || (Number.isSafeInteger(n.Sheet) && (n.Sheet as number) >= 0)) &&
       (n.Comment === undefined || typeof n.Comment === "string");
-    if (!Array.isArray(sent.names) || !sent.names.every(named)) bad("its defined names are not names");
+    if (!Array.isArray(sent.names) || sent.names.length > MAX_DEFINED_NAMES || !sent.names.every(named)) bad("its defined names are not names");
     model.names = sent.names.map(({ Name, Ref, Sheet, Comment }) => ({ Name, Ref, ...(Sheet !== undefined && { Sheet }), ...(Comment !== undefined && { Comment }) }));
   }
   const x = sent.xlsx;
@@ -1804,6 +1861,7 @@ function rereadNote(bytes: Uint8Array, text: string, bom: boolean, model: Model,
 
 export function serializeModel(model: Model): SerializeResult {
   refuseTruncated(model.sheets);
+  refuseNamesCut(model);
   if (model.fileType === "mat" && model.mat) {
     const { file, sheetVars, original } = model.mat;
     const edited = new Map<MatVariable, MatEdit>();
@@ -2283,6 +2341,8 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
   // format of a workbook that holds one, would drop the rows not shown.
   const toText = (target === "csv" || target === "tsv") && model.fileType !== "csv" && model.fileType !== "tsv";
   refuseTruncated(toText ? [model.sheets[sheet < model.sheets.length ? sheet : 0]] : model.sheets);
+  // A .csv or .tsv holds no defined names: one made from a workbook that kept fewer than its file drops none.
+  if (!toText) refuseNamesCut(model);
   if (target === "mat") {
     throw new Error("Sheet Editor cannot save this file as .mat. Save it as .xlsx or .csv instead.");
   }
@@ -2334,6 +2394,7 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
       mat: undefined,
       xlsx: undefined,
       delimited: undefined,
+      namesCut: undefined,
       sheets: [{ ...chosen, cells }],
       oneOf: others.length > 0 ? { index: si, name: chosen.name, others, noun } : undefined,
       runnable,

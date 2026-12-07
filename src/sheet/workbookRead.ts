@@ -12,6 +12,7 @@ import {
   FileType,
   LibraryFileType,
   Model,
+  RowCap,
   Sheet,
   XlsxSource,
   cellText,
@@ -20,11 +21,81 @@ import {
   withPrototypeGuard,
 } from "./workbook";
 import { checkWorkbookZip, readsAsZip } from "./workbookZip";
-import { MAX_PART_NAME, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_SHEETS, countText } from "./limits";
+import {
+  MAX_DEFINED_NAMES,
+  MAX_FORMULA_CHARS,
+  MAX_PART_NAME,
+  MAX_POST_CHARS,
+  MAX_WORKBOOK_CELLS,
+  MAX_WORKBOOK_FORMULAS,
+  MAX_WORKBOOK_ROWS,
+  MAX_WORKBOOK_SHEETS,
+  countText,
+} from "./limits";
 
 /** The model of a workbook SheetJS reads. Throws with a message for the user when it cannot. */
-export function readWorkbook(bytes: Uint8Array, fileType: LibraryFileType): Model {
-  return withPrototypeGuard(() => read(bytes, fileType));
+export function readWorkbook(bytes: Uint8Array, fileType: LibraryFileType, bounds: Partial<ReadBounds> = {}): Model {
+  return withPrototypeGuard(() => read(bytes, fileType, { ...READ_BOUNDS, ...bounds }));
+}
+
+/**
+ * The bounds on what a file can make the reader send (see limits.ts): rows, formulas and their
+ * characters for all the sheets of a workbook, defined names, and the characters of the grid's
+ * message. Tests pass lower ones.
+ */
+export interface ReadBounds {
+  rows: number;
+  formulas: number;
+  formulaChars: number;
+  names: number;
+  postChars: number;
+}
+
+export const READ_BOUNDS: Readonly<ReadBounds> = {
+  rows: MAX_WORKBOOK_ROWS,
+  formulas: MAX_WORKBOOK_FORMULAS,
+  formulaChars: MAX_FORMULA_CHARS,
+  names: MAX_DEFINED_NAMES,
+  postChars: MAX_POST_CHARS,
+};
+
+/** The row bound of a sheet when the sheets before it left `left` of `bounds.rows` (see RowCap). */
+function rowsCap(left: number, bounds: ReadBounds): RowCap {
+  const most = `the grid holds at most ${countText(bounds.rows)} rows for all the sheets of a workbook`;
+  return {
+    rows: left,
+    why: left < bounds.rows ? `${most}, and the sheets before this one take ${countText(bounds.rows - left)}` : most,
+    none: (usedRows) => `it holds ${countText(usedRows)} row${usedRows === 1 ? "" : "s"}, and ${most}, which the sheets before this one take`,
+  };
+}
+
+/** The bound of a sheet whose formulas pass what is left of the formula bounds at row `rows`. */
+function formulasCap(rows: number, bounds: ReadBounds): RowCap {
+  const most = `its formulas pass what the grid holds: at most ${countText(bounds.formulas)} formulas and ${countText(bounds.formulaChars)} characters of formula text for all the sheets of a workbook`;
+  return { rows, why: most, none: () => `${most}, which the sheets before this one take` };
+}
+
+/**
+ * The first row of a sheet at which its formulas `texts` (by "row:column") pass `formulas`
+ * formulas or `chars` characters, or -1 when they do not.
+ */
+function formulasPassAt(texts: Map<string, string>, rows: number, formulas: number, chars: number): number {
+  if (texts.size === 0) return -1;
+  const count = new Float64Array(rows);
+  const length = new Float64Array(rows);
+  for (const [key, text] of texts) {
+    const r = Number(key.slice(0, key.indexOf(":")));
+    count[r]++;
+    length[r] += text.length;
+  }
+  let n = 0;
+  let c = 0;
+  for (let r = 0; r < rows; r++) {
+    n += count[r];
+    c += length[r];
+    if (n > formulas || c > chars) return r;
+  }
+  return -1;
 }
 
 /**
@@ -112,7 +183,7 @@ function odsForSheetJS(bytes: Uint8Array): Uint8Array {
   return zipSync(files, { level: 0 });
 }
 
-function read(bytes: Uint8Array, fileType: LibraryFileType): Model {
+function read(bytes: Uint8Array, fileType: LibraryFileType, bounds: ReadBounds): Model {
   // xlfn keeps the _xlfn. prefix on formulas, so they can be written back as Excel stores them.
   // Dense sheets (rows of cell arrays) read faster and use less memory than one key per cell.
   // Dates stay serial numbers (cellDates off) and keep their number format (cellNF), so they read the same in every time zone.
@@ -145,14 +216,15 @@ function read(bytes: Uint8Array, fileType: LibraryFileType): Model {
   const lineBreaks = layout ? carriageReturnTexts(parts, layout, sstTexts) : null;
   parts.clear();
   const formulas: Map<string, string>[] = [];
-  // The cells the sheets may still show (MAX_WORKBOOK_CELLS for them all), in order.
+  // The cells, rows, formulas and characters of formula text the sheets may still show, in order.
   let left = MAX_WORKBOOK_CELLS;
-  const sheets: Sheet[] = wb.SheetNames.map((name, si) => {
-    const ws = wb.Sheets[name];
-    const data = denseRows(ws);
+  let rowsLeft = bounds.rows;
+  let formulasLeft = bounds.formulas;
+  let charsLeft = bounds.formulaChars;
+  /** Sheet `si` as the grid shows it, within `left` cells and the rows of `cap`, and its formula texts. */
+  const sheetOf = (name: string, si: number, ws: XLSX.WorkSheet, data: (XLSX.CellObject | undefined)[][], cap: RowCap) => {
     // Starts at A1 even if the used range doesn't, so references stay right.
-    const { cells, kept, truncated } = gridOf(ws, data, dates, left);
-    left -= cells.length * (cells[0]?.length ?? 0);
+    const { cells, kept, truncated } = gridOf(ws, data, dates, left, cap);
     const fc: Record<string, [string, unknown]> = {};
     const rawFormulas = new Map<string, string>();
     const setFormula = (r: number, c: number, text: string, cell: XLSX.CellObject | undefined) => {
@@ -174,7 +246,6 @@ function read(bytes: Uint8Array, fileType: LibraryFileType): Model {
       if (!cells[r] || c >= cells[r].length) continue;
       setFormula(r, c, text, data[r]?.[c]);
     }
-    formulas.push(rawFormulas);
     // A plain string cell SheetJS read wrongly (see carriageReturnTexts): its text from the XML.
     for (const [key, text] of lineBreaks?.texts[si] ?? []) {
       const [r, c] = key.split(":").map(Number);
@@ -190,6 +261,21 @@ function read(bytes: Uint8Array, fileType: LibraryFileType): Model {
     const sheet: Sheet = { name, cells, editable: true, fc };
     if (kept) sheet.kept = kept;
     if (truncated) sheet.truncated = truncated;
+    return { sheet, rawFormulas };
+  };
+  const sheets: Sheet[] = wb.SheetNames.map((name, si) => {
+    const ws = wb.Sheets[name];
+    const data = denseRows(ws);
+    let got = sheetOf(name, si, ws, data, rowsCap(rowsLeft, bounds));
+    // Formulas past their bounds: the sheet again, with the rows before the one that passes them.
+    const passAt = formulasPassAt(got.rawFormulas, got.sheet.cells.length, formulasLeft, charsLeft);
+    if (passAt >= 0) got = sheetOf(name, si, ws, data, formulasCap(passAt, bounds));
+    const { sheet, rawFormulas } = got;
+    left -= sheet.cells.length * (sheet.cells[0]?.length ?? 0);
+    rowsLeft -= sheet.cells.length;
+    formulasLeft -= rawFormulas.size;
+    for (const text of rawFormulas.values()) charsLeft -= text.length;
+    formulas.push(rawFormulas);
     return sheet;
   });
   // SheetJS holds the last shared-string table in a module variable until the next read.
@@ -199,6 +285,11 @@ function read(bytes: Uint8Array, fileType: LibraryFileType): Model {
   const model: Model = { fileType, sheets };
   if (date1904) model.date1904 = true;
   const names = definedNames(wb);
+  // Past the bound, the first ones: the workbook is then read-only (see readOnlyReason).
+  if (names.length > bounds.names) {
+    model.namesCut = names.length;
+    names.length = bounds.names;
+  }
   if (names.length > 0) model.names = names;
   if (lineBreaks?.unreadable) model.lineBreaksLost = true;
   if (fileType === "xlsx" || fileType === "xlsm") {

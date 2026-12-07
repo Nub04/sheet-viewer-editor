@@ -251,6 +251,25 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     the same way. The sheets are filled in order, and a sheet past that shows its
     first rows or nothing, says so above the grid, and makes the workbook
     read-only, as above.
+  - All the sheets of a workbook together show at most 2,097,152 rows, the rows
+    of two full Excel sheets, filled the same way. The cell limits count an
+    empty row as wide as the sheet, so before this a small file with one cell
+    in the last row of 20 sheets made the extension host hold 20,000,000 empty
+    rows.
+  - All the sheets of a workbook together show at most 1,048,576 formulas and
+    100,000,000 characters of formula text. The sheet whose formulas pass
+    either shows the rows before the row that passes it and says so above the
+    grid, the sheets after it show nothing (a sheet without formulas still
+    shows), and the workbook is read-only, as above. A sheet of 1,000,000 rows
+    of one formula opens in full.
+  - A workbook opens with at most 100,000 defined names. One with more keeps
+    the first 100,000, says so, and is read-only, since a save would drop the
+    rest.
+  - The process that reads a workbook counts these, and the size of the
+    grid's message (below), before it sends anything back, so the extension
+    host never takes in more. What they cost the host at the bound is
+    measured under "Bounds on what a file can make the extension host hold"
+    below.
   - A `.mat` variable of more than 20,000,000 cells is shown read-only, and a
     compressed `.mat` element that unpacks past 512 MB is listed as unreadable.
     Both are kept unchanged when you save.
@@ -296,15 +315,19 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
       23 MB included), and the host stopped for 1.6 seconds to take it in.
       With long texts that bring it just under the 256 MB limit: 1,466 MB,
       1,012 MB and 1.7 seconds.
-    - Formula cells cost more, and the reader's memory limit, not the number
-      of cells, bounds them. An 18 MB file of 4,000,000 rows of a short shared
-      formula raised the peak by 2,590 MB, kept 1,366 MB and stopped the host
-      for 18 seconds. One of 4,500,000 rows was refused at the memory limit.
-      (Since the bound on what the grid is sent, below, this file is refused
-      after it is read.)
+    - Formula cells cost more. Before 0.5.6 only the reader's memory limit
+      bounded them: an 18 MB file of 4,000,000 rows of a short shared formula
+      raised the peak by 2,590 MB, kept 1,366 MB and stopped the host for 18
+      seconds. Now the formula limits above bound them: such a file opens
+      with its first 1,048,576 rows, read-only. At that limit a file of one
+      shared formula raised the peak by 946 MB, kept 396 MB and stopped the
+      host for 6.6 seconds (see "Bounds on what a file can make the extension
+      host hold").
     - A file of 243,000,000 characters of long text (27,000 cells of a
-      9,006-character formula) raised the peak by 633 MB and kept 241 MB.
-      (This one too is now refused after it is read.)
+      9,006-character formula) raised the peak by 633 MB and kept 241 MB, and
+      later was refused after it was read, by the bound on what the grid is
+      sent. Now it opens with its first 11,100 rows, read-only, cut by the
+      limit on formula text: 154 MB, 99 MB and 0.2 seconds.
     - Sheets of 1,000,000 rows of one formula, of 1,000,000 rows of four
       columns and of 880,000 rows of 20 columns of numbers raised the peak by
       865 MB, 1,044 MB and 1,190 MB, and stopped the host for 3.3, 3.4 and 1.4
@@ -342,9 +365,14 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     four columns come to about 116 MB, 1,000,000 rows of one formula to about
     99 MB, and 20,000,000 short cells to about 120 MB. Files whose cells share
     one long formula come to far more than they hold. By the same scaling,
-    two of the files measured above come to more and are now refused:
-    4,000,000 rows of a 30-character shared formula (about 398 MB) and 27,000
-    cells of a 9,006-character one (about 487 MB). Counting takes about as
+    two of the files measured above came to more and were refused: 4,000,000
+    rows of a 30-character shared formula (about 398 MB) and 27,000 cells of a
+    9,006-character one (about 487 MB). The formula limits now cut both
+    before that, so they open in part, read-only. The process that reads a
+    workbook counts the part of the message it can see (cells, formulas and
+    sheet names) and refuses a workbook past the bound there, so the
+    extension host does not take it in: 9,000 cells of one 32,000-character
+    text, a 42 KB file, are refused that way. Counting takes about as
     long as building the text would. Measured on 100,000 rows and scaled to
     1,000,000, not run at that size: 0.4 to 0.7 seconds. A cell edit is sent
     to the grid as a small change, so the grid stays shown and editable while
@@ -378,20 +406,37 @@ Bitwise operators alone do not speed up much in JavaScript. The gains come from 
 
 Search matches are stored as one number per cell, `row * width + col`. It is plain arithmetic, not a bit shift, because an Excel address needs 34 bits and JavaScript bit operators work on 32. A test checks a key above 2^32.
 
-A 50,000-row `.xlsx` still peaks near 290 MB of process memory while SheetJS reads it. Since 0.5.6 that is the reader's own process: the extension host peaked near 134 MB, and about 25 MB stayed in its heap while the file was open (measured before the reader sent its result back in parts; see below). These changes were tried and reverted because they made no measurable difference: numeric keys for the formula cache, one shared key string, the SheetJS `cellText` and `cellHTML` options, pre-sized `.mat` rows, and reading the workbook layout before the cells.
+A 50,000-row `.xlsx` still peaks near 290 MB of process memory while SheetJS reads it. Since 0.5.6 that is the reader's own process: the extension host peaked near 162 MB, and about 28 MB stayed in its heap while the file was open (35 MB with memory outside the heap; median of 3 opens of the final 0.5.6 code, see below). These changes were tried and reverted because they made no measurable difference: numeric keys for the formula cache, one shared key string, the SheetJS `cellText` and `cellHTML` options, pre-sized `.mat` rows, and reading the workbook layout before the cells.
 
 ### Reading workbooks in a separate process (0.5.6)
 
-From 0.5.6 the `xlsx` library reads workbooks in a process of its own (see Size limits). Median of 5 opens through the editor on the same machine, measured on an earlier build of 0.5.6, before the reader sent its result back in parts; these figures are to be measured again. The peaks are of each process; "together" is the largest sum of the two measured at the same moment.
+From 0.5.6 the `xlsx` library reads workbooks in a process of its own (see Size limits). Median of 3 opens through the tests' stand-in for VS Code, each in a new process, on one WSL2 machine with 16 GB and Node 26: "in the host" is the code from before that change, "own process" the final 0.5.6 code. The peaks are of each process; "together" is the largest sum of the two measured at the same moment. "Host stop" is the longest the extension host's timers were held during the open.
 
-| File | Open, in the host | Open, own process | Peak, in the host | Peak now: host / reader / together | Host after close, before / now |
-|------|------:|------:|------:|------:|------:|
-| Small `.xlsx` | 17 ms | 132 ms | 79 MB | 76 / 75 / 150 MB | 79 / 76 MB |
-| 50,000 rows | 967 ms | 1,077 ms | 295 MB | 134 / 288 / 387 MB | 266 / 117 MB |
-| 1,000,000 rows, one formula column | 12.5 s | 18.5 s | 1,471 MB | 880 / 1,923 / 2,015 MB | 1,040 / 576 MB |
-| 1,000,000 rows, four columns | 19.7 s | 28.1 s | 2,322 MB | 1,194 / 2,733 / 2,915 MB | 1,640 / 779 MB |
+| File | Open, in the host | Open, own process | Peak, in the host | Peak now: host / reader / together | Host stop now | Host after close, before / now |
+|------|------:|------:|------:|------:|------:|------:|
+| Small `.xlsx` | 18 ms | 182 ms | 79 MB | 77 / 75 / 151 MB | 35 ms | 79 / 77 MB |
+| 50,000 rows | 1,054 ms | 1,311 ms | 293 MB | 162 / 292 / 394 MB | 107 ms | 263 / 142 MB |
+| 1,000,000 rows, one formula column | 14.3 s | 23.4 s | 1,255 MB | 1,075 / 1,881 / 1,971 MB | 5.5 s | 950 / 624 MB |
+| 1,000,000 rows, four columns | 23.4 s | 34.6 s | 2,320 MB | 1,354 / 2,677 / 2,864 MB | 6.5 s | 1,628 / 818 MB |
 
-Most of the extra time on the large sheets is the copy of the opened sheet from the reader to the extension host, 79 MB and 109 MB here, which the host takes in at once: it stops for 3 to 4 seconds. Before, it stopped for the whole read.
+Most of the extra time on the large sheets is the copy of the opened sheet from the reader to the extension host, which the host takes in at once: for these two sheets it stopped for 4.9 to 6.6 seconds over the runs. Before, it stopped for the whole read. A model just under the 256 MB reply limit (26,000 cells of distinct 10,000-character texts, a 260,451,774-byte answer) raised the host's peak by 641 to 676 MB, stopped it for 382 to 431 ms, and the open file held 255 MB.
+
+### Bounds on what a file can make the extension host hold (0.5.6)
+
+Each bound is counted in the process that reads the workbook, so a file past it costs the host what a file at it costs. Measured on one WSL2 machine with Node 26: the real reader on a generated file, then the host's part (checking the answer and unpacking the model) in a new process. "Peak" is how far that process's peak rose, "kept" what the open model held in heap and outside it after garbage collection, "stop" the time the host's thread was held. The largest real values come from the 835 files of the Apache POI project's spreadsheet test data (790 open).
+
+| Shape | Bound | At the bound: peak / kept / stop | Just under | Just past | Largest real value | Bound / real |
+|------|------:|------:|------:|------:|------:|------:|
+| Empty rows (one cell at the last row of each sheet) | 2,097,152 rows | 433 MB / 256 MB / 1.2 s | 2,000,000 rows: 441 / 244 MB / 1.0 s | 3 sheets: third not shown, 474 / 256 MB / 1.2 s | 65,536 rows | 32 |
+| One short shared formula a row | 1,048,576 formulas | 946 MB / 396 MB / 6.6 s | 1,000,000 rows open in full: 786 / 381 MB / 5.5 s | 1,100,000 rows: cut at 1,048,576, 832 / 324 MB / 5.6 s | 16,702 formulas | 63 |
+| A cross-sheet and an array formula a row | 1,048,576 formulas | 524,288 rows (the cut file below) | 500,000 rows: 715 / 320 MB / 4.7 s | 540,000 rows: cut at 524,288, 725 / 292 MB / 4.6 s | 16,702 formulas | 63 |
+| Long unique formulas (about 215 characters) | 100,000,000 characters | 464,995 rows (the cut file below) | 400,000 rows: 422 / 241 MB / 1.9 s | 480,000 rows: cut at 464,995, 435 / 242 MB / 2.6 s | 1,962,586 characters | 51 |
+| Defined names | 100,000 names | 38 MB / 18 MB / 58 ms | 99,000: 37 / 17 MB / 65 ms | 100,001: first 100,000 kept, read-only, 43 / 18 MB / 70 ms | 5,529 names | 18 |
+| Grid message (one 32,000-character text in many cells) | 268,434,432 characters | | 8,300 cells open: 2 / 1 MB / 4 ms | 8,400 cells: refused in the reader, nothing sent | | |
+
+None of the 835 files is cut by these bounds, and each opens with the same sheets, cells, names and read-only state as before them (compared by a hash of each).
+
+Shapes that needed no new bound, with their cost now (the same as before): a dimension of the whole sheet with two cells (the 20,000,000-cell cap) 324 to 329 MB peak, 305 MB kept, 1.1 s; 5,000 sheets 14 MB, 4 MB, 19 ms (65,535 sheets is the cap); 100,000 merged ranges, which are not sent, nothing; one long shared text in many cells, sent once, about 1 MB until the grid message bound. Before 0.5.6's bounds, the empty-row shape cost the host 128 MB kept for each full sheet, up to 20 sheets by the cell cap (about 2,560 MB, not run at that size; 4 sheets measured 1,015 MB peak and 512 MB kept), and formula cells were bounded only by the reader's memory (4,000,000 rows: 2,590 MB peak, 1,366 MB kept, 18 s). The worst short-cell case, 20,000,000 cells with long texts just under the reply limit, raised the peak by 1,466 MB and kept 1,012 MB; every formula case at its bound costs less.
 
 ### Memory over a working day (0.5.6)
 

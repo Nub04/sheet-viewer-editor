@@ -23,7 +23,7 @@ import * as os from "os";
 import * as path from "path";
 import { deserialize } from "v8";
 import type { LibraryFileType, SentModel } from "./workbook";
-import { READ_HEAP_MAX_MB, READ_HEAP_MIN_MB, READ_REPLY_MB, READ_TIME_MS, countText } from "./limits";
+import { MAX_POST_CHARS, READ_HEAP_MAX_MB, READ_HEAP_MIN_MB, READ_REPLY_MB, READ_TIME_MS, countText } from "./limits";
 
 export interface ReadOptions {
   /** Ends the read (the child, or its place in the queue) when it aborts. */
@@ -75,8 +75,8 @@ const unreadable = (why: string) => ({ error: `Sheet Editor could not read this 
 /**
  * What the reader's answer says: the model it sent, that its read reached the heap limit or the
  * model the reply limit, or the error it gives. The answer is `{ limit: "heap" }`, or, put
- * together by replyParts, `{ reply }` with a v8-serialized `{ model, strings }`, `{ error }` or
- * `{ replyOver: true }`.
+ * together by replyParts, `{ reply }` with a v8-serialized `{ model, strings }`, `{ error }`,
+ * `{ replyOver: true }` or `{ gridOver: true }` (the grid's message would pass MAX_POST_CHARS).
  * The form is checked here and the model's in receivedModel (workbook.ts): the answer must have
  * the shape the reader sends, so a file cannot make the host take in something else. The reader
  * runs the extension's own code with VS Code's rights, not in a sandbox: this is no bound on
@@ -105,6 +105,7 @@ export function readerAnswer(message: unknown, replyMb: number): ReaderAnswer {
   const r = reply as Record<string, unknown>;
   if ("model" in r) return { sent: r as unknown as SentModel };
   if ("replyOver" in r) return { limit: "reply" };
+  if ("gridOver" in r) return { limit: "grid" };
   if (typeof r.error === "string") return { error: r.error };
   return unreadable("it holds no model and no error");
 }
@@ -112,7 +113,7 @@ export function readerAnswer(message: unknown, replyMb: number): ReaderAnswer {
 /**
  * Why the deserialized answer `value` is not one the reader sends, or undefined when it is.
  * The reader sends one known shape (see sentModel in workbook.ts): `{ model, strings }`,
- * `{ replyOver: true }` or `{ error }`. Each value of it is checked for its type here: plain
+ * `{ replyOver: true }`, `{ gridOver: true }` or `{ error }`. Each value of it is checked for its type here: plain
  * objects with only the reader's keys, lists, Maps and the typed arrays each field holds.
  * Anything else that v8 can carry (a boxed string, whose Object.keys gives one key per
  * character; a Date; a Set; an object of another prototype) is refused before it is looked
@@ -169,17 +170,19 @@ export function answerShapeError(value: unknown, budget: number): string | undef
 
   const check = (): string | undefined => {
     if (!plain(value)) return "it is not an object";
-    let why = keysOf(value, ["model", "strings", "replyOver", "error"], "it holds a field the reader does not send");
+    let why = keysOf(value, ["model", "strings", "replyOver", "gridOver", "error"], "it holds a field the reader does not send");
     if (why) return why;
     if ("error" in value) return typeof value.error === "string" && !("model" in value) ? undefined : "its error is not text";
     if ("replyOver" in value) return value.replyOver === true && !("model" in value) ? undefined : "it says its reply is over the limit in another way";
+    if ("gridOver" in value) return value.gridOver === true && !("model" in value) ? undefined : "it says its grid is over the bound in another way";
     if ((why = texts(value.strings, "its shared texts are not texts"))) return why;
     const model = value.model;
     if (!plain(model)) return "it holds no model";
-    if ((why = keysOf(model, ["fileType", "sheets", "names", "xlsx", "date1904", "lineBreaksLost"], "its model holds a field the reader does not send"))) return why;
+    if ((why = keysOf(model, ["fileType", "sheets", "names", "namesCut", "xlsx", "date1904", "lineBreaksLost"], "its model holds a field the reader does not send"))) return why;
     if (typeof model.fileType !== "string") return "its file type is not text";
     if (model.date1904 !== undefined && typeof model.date1904 !== "boolean") return "its date system is not true or false";
     if (model.lineBreaksLost !== undefined && typeof model.lineBreaksLost !== "boolean") return "its line breaks are not true or false";
+    if (model.namesCut !== undefined && !index(model.namesCut)) return "its count of defined names is not a count";
     const sheets = model.sheets;
     if (!list(sheets)) return "its sheets are not a list";
     if (!spend(sheets.length)) return over;
@@ -263,7 +266,7 @@ export function answerShapeError(value: unknown, budget: number): string | undef
   return why !== undefined && shared ? twice : why;
 }
 
-type ReaderAnswer = { sent: SentModel } | { limit: "heap" | "reply" } | { error: string };
+type ReaderAnswer = { sent: SentModel } | { limit: "heap" | "reply" | "grid" } | { error: string };
 
 /**
  * Puts the reader's answer together. The reader sends `{ limit: "heap" }` alone, or
@@ -567,6 +570,11 @@ function start(read: Read): void {
   const name = read.options.name ? `"${read.options.name}"` : "this file";
   const tooLarge = (why: string, limit: ReadRefused["limit"]) =>
     new ReadRefused(`Sheet Editor cannot open ${name}: it is too large or too complex to read here (${why}). The file is unchanged.`, limit);
+  const gridTooLarge = () =>
+    new ReadRefused(
+      `Sheet Editor cannot open ${name}: it is too large to show here (its grid would take more than ${countText(Math.round(MAX_POST_CHARS / MB))} MB of text to send to the editor). The file is unchanged.`,
+      "grid",
+    );
   const heapReached = () =>
     short
       ? new ReadRefused(
@@ -611,6 +619,8 @@ function start(read: Read): void {
     // A function, so a "$&" or "$'" in the file's name is not read as a pattern.
     else if ("error" in answer) settle(read, new Error(read.options.name ? answer.error.replace(/^Sheet Editor cannot open this workbook:/, () => `Sheet Editor cannot open ${name}:`) : answer.error), true);
     else if (answer.limit === "reply") settle(read, tooLarge(`its cells and formulas come to more than ${countText(replyMb)} MB`, "reply"), true);
+    // As the editor says it when it counts the message itself (see provider.ts's checkShowable).
+    else if (answer.limit === "grid") settle(read, gridTooLarge(), true);
     else settle(read, heapReached());
   });
   child.on("error", (err) => {

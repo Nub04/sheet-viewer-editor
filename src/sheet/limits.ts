@@ -18,9 +18,42 @@ export const MAX_SHEET_CELLS = 20_000_000;
  * a sheet over MAX_SHEET_CELLS does. With READ_REPLY_MB it bounds what a file of short cells
  * and text can make the extension host hold, which before only the reader's heap limit
  * bounded: a workbook of two sheets of short cells opened with 27,000,000 of them. Formula
- * cells cost the host more, and the heap limit, not this, bounds them (see READ_REPLY_MB).
+ * cells cost the host more, and MAX_WORKBOOK_FORMULAS bounds them; empty rows cost more than
+ * short cells, and MAX_WORKBOOK_ROWS bounds them.
  */
 export const MAX_WORKBOOK_CELLS = 20_000_000;
+
+/**
+ * Most rows all the sheets of one workbook show in the grid together, counted in the reader as
+ * the cells are, and filled the same way: the sheet that passes it shows its first rows, the
+ * sheets after it none, and the workbook is read-only. The cell caps count a row as its width,
+ * so before this a file of one cell at the last row of 20 sheets made the host hold 20,000,000
+ * empty rows (about 2.4 GB). It is two of Excel's sheets of 1,048,576 rows; the largest real
+ * workbook of the test corpus has 65,536 rows in all, 32 times fewer. Measured figures at the
+ * bound are in the readme ("Bounds on what a file can make the extension host hold").
+ */
+export const MAX_WORKBOOK_ROWS = 2_097_152;
+
+/**
+ * Most formula cells, and most characters of formula text, all the sheets of one workbook show
+ * together, counted in the reader. The sheet whose formulas pass either shows the rows before
+ * the row that passes it, the sheets after it show none (a sheet without formulas still shows),
+ * and the workbook is read-only. A formula cell costs the host far more than a short cell: its
+ * text, its cached value and its formula text are kept, so before this only the reader's heap
+ * limit bounded them, and 4,000,000 rows of a short shared formula raised the host's peak by
+ * 2,590 MB and stopped it for 18 s. The count bounds the host's cost per cell; the text bounds
+ * long formulas and the grid's message, which carries each formula twice. 1,000,000 rows of one
+ * formula open in full. The largest real workbook of the test corpus has 16,702 formulas.
+ */
+export const MAX_WORKBOOK_FORMULAS = 1_048_576;
+export const MAX_FORMULA_CHARS = 100_000_000;
+
+/**
+ * Most defined names a workbook opens with. Past it the first ones are kept and the workbook is
+ * read-only, since a save would drop the rest. The largest real workbook of the test corpus
+ * has 5,529.
+ */
+export const MAX_DEFINED_NAMES = 100_000;
 
 /**
  * Most sheets a workbook the reader sends back may have; one with more is refused as an answer
@@ -90,11 +123,11 @@ export const READ_TIME_MS = 120_000;
  * crosses once for its cell, its formula cache and its formula text (see workbook.ts's
  * sentModel). Measured on Node 26: the largest honest sheets send 79 MB (1,000,000 rows of
  * one formula), 109 MB (1,000,000 rows of four columns) and 123 MB (880,000 rows of twenty
- * columns of numbers), so this is 2.1 times the largest. Measured before the answer was sent
- * in parts (see readProcess.ts), and to be measured again: a file built to send just under it
- * (261,000,000 characters) raised the host's peak by 816 to 823 MB while it was taken in,
- * which stopped the host for 430 ms, and the open file held 259 MB of the host's heap. With
- * the answer in parts, the readme gives 633 MB and 241 MB for 243,000,000 characters.
+ * columns of numbers), so this is 2.1 times the largest. Measured with the answer in parts
+ * (see readProcess.ts), through the editor on Node 26: a model just under it (26,000 cells of
+ * distinct 10,000-character texts, a 260,451,774-byte answer) raised the host's peak by 641 to
+ * 676 MB while it was taken in, which stopped the host for 382 to 431 ms, and the open file held
+ * 255 MB.
  *
  * This limit bounds text, not the number of cells, and the host's cost is mostly per cell.
  * MAX_WORKBOOK_CELLS bounds the cells. Measured with the heap limit at 3,072 MB, as the
@@ -102,8 +135,9 @@ export const READ_TIME_MS = 120_000;
  * and the longest the host stopped: 20,000,000 short cells (a 23 MB file) 1,196 MB, 888 MB
  * and 1.6 s; 19,900,000 short cells and 100,000 texts of 1,190 characters, just under this
  * limit, 1,466 MB, 1,012 MB and 1.7 s (with 1,230 characters, refused here). Formula cells cost
- * more, and only the heap limit bounds them: 4,000,000 rows of a short shared formula (an
- * 18 MB file) 2,590 MB, 1,366 MB and 18 s; 4,500,000 rows were refused at the heap limit.
+ * more; MAX_WORKBOOK_FORMULAS and MAX_FORMULA_CHARS bound them. Before those, only the heap
+ * limit did: 4,000,000 rows of a short shared formula (an 18 MB file) 2,590 MB, 1,366 MB and
+ * 18 s; at MAX_WORKBOOK_FORMULAS, 1,048,576 rows of it 946 MB, 396 MB and 6.6 s.
  */
 export const READ_REPLY_MB = 256;
 
