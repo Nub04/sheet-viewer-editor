@@ -261,19 +261,28 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     16 GB. What the process sends back may come to at most 256 MB. A file that
     needs more is refused with a message, and the file is unchanged. A sheet of
     880,000 rows of 20 columns of numbers opened with a memory limit of 2,048 MB
-    and not with 1,536 MB. So it opens on a machine with 8 GB or more while at
-    least 4 GB are available, and on Windows or Linux it is refused while only
-    3 GB are available, with a message that says it needs more memory than is
-    free right now.
+    and not with 1,900 MB. So it needs a machine that reports at least 8,192 MB
+    of memory (one sold as 8 GB usually reports a little less) and, on Windows
+    and Linux, 4,096 MB available. With 3 GB available it is refused, with a
+    message that says it needs more memory than is free right now. On a machine
+    with 4 GB the limit is 1,024 MB: a sheet of 1,000,000 rows of four columns
+    is refused there, and one of 1,000,000 rows of one formula still opens.
   - The `xlsx` library can make far more of a file than the file holds: it
-    copies a shared formula into every cell that shares it. Such a file is not
-    refused as such. If it fits in the limits above it opens, and if not it is
-    refused. The extension host keeps running while the file is read. Measured
-    on one machine: a file built to come just under the 256 MB limit made the
-    extension host's memory peak about 820 MB higher while it took in the
-    result, about 0.4 seconds, and the open file kept about 260 MB of heap.
-    With that limit, this is about the most such a file can add. A sheet of
-    1,000,000 rows of four columns adds more: a peak about 1,090 MB higher.
+    copies a shared formula into every cell that shares it, and a small,
+    well-compressed file can hold millions of cells. Such a file is not refused
+    as such. If it fits in the limits above it opens, and if not it is refused.
+    The extension host keeps running while the file is read, and stops only
+    while it takes in the result. What it then holds is bounded by the 256 MB
+    limit on text and, for the number of cells, by the reader's memory limit.
+    Measured on one machine with the 3,072 MB limit: a 33 MB file of
+    27,000,000 short cells in two sheets raised the extension host's peak by
+    1,722 MB, the open file kept 1,168 MB of its heap, and the host stopped for
+    2.3 seconds to take it in; one of 30,000,000 cells was refused. A file of
+    long texts just under the 256 MB limit raised the peak by about 820 MB and
+    kept about 260 MB. From these, a file can raise the extension host's peak
+    by at most about 1,900 MB and keep at most about 1,300 MB while it is open.
+    A sheet of 880,000 rows of 20 columns of numbers raises the peak by about
+    1,240 MB.
   - Before the library reads a workbook, the workbook is refused when a part
     unpacks to more than 512 MB, when its parts together unpack to more than
     1,024 MB, when a part does not hold the size its zip entry declares, and

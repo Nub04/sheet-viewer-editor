@@ -34,9 +34,12 @@ export const MAX_MAT_ELEMENT_BYTES = 512 * 1024 * 1024;
  * one shared formula opened with 768 MB and not with 512 MB; one of 1,000,000 rows of four
  * columns (two numbers, a shared formula, text) with 1,280 MB and not with 1,024 MB; and one
  * of 880,000 rows of twenty columns of numbers, 17,600,000 cells, the largest whose sheet
- * fits in MAX_WORKBOOK_PART_BYTES, with 2,048 MB and not with 1,536 MB. So that sheet opens on
- * a machine with 8 GB or more, and is refused, as needing more memory than is free, on Windows
- * or Linux while 3 GB are available (a limit of 1,536 MB).
+ * fits in MAX_WORKBOOK_PART_BYTES, with 2,048 MB and not with 1,536 MB; in the child process it
+ * opened with 2,048 MB and not with 1,900 MB. So that sheet needs a machine with 8,192 MB or
+ * more (one sold as 8 GB usually reports a little less) and, on Windows and Linux, 4,096 MB
+ * available; with 3 GB available it is refused as needing more memory than is free. With
+ * 4 GB the limit is 1,024 MB: the sheet of four columns is refused, the one of one formula
+ * opens.
  */
 export const READ_HEAP_MAX_MB = 3072;
 export const READ_HEAP_MIN_MB = 1024;
@@ -60,8 +63,15 @@ export const READ_TIME_MS = 120_000;
  * one formula), 109 MB (1,000,000 rows of four columns) and 123 MB (880,000 rows of twenty
  * columns of numbers), so this is 2.1 times the largest. A file built to send just under it
  * (261,000,000 characters) raised the host's peak by 816 to 823 MB while it was taken in,
- * which stopped the host for 430 ms, and the open file held 259 MB of the host's heap; the
- * sheet of four columns raises the peak by 1,093 MB.
+ * which stopped the host for 430 ms, and the open file held 259 MB of the host's heap.
+ *
+ * This limit bounds text, not the number of cells, and the host's cost is mostly per cell:
+ * short cells cost it about 64 MB of peak and 43 MB of heap per million. The cells are
+ * bounded by the child's heap limit: at 3,072 MB, a 33 MB file of 27,000,000 short cells in
+ * two sheets opened (the host's peak 1,722 MB higher, 1,168 MB of heap held) and one of
+ * 30,000,000 was refused. So a file can raise the host's peak by at most about 1,900 MB and
+ * keep at most about 1,300 MB of its heap. Text in short cells counts here too: 20,000,000
+ * short cells with 200,000,000 characters of long text was refused at this limit.
  */
 export const READ_REPLY_MB = 256;
 
