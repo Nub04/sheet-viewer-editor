@@ -486,6 +486,89 @@ function readPackageParts(bytes: Uint8Array): { rels: Map<string, Uint8Array>; p
   return { rels, presentation };
 }
 
+/** The elements that use a hyperlink as one: PowerPoint follows it on a click or a hover in a slide show. */
+const CLICK_ELEMENTS = new Set(["hlinkClick", "hlinkHover", "hlinkMouseOver"]);
+
+/** The part a relationships part belongs to ("ppt/slides/_rels/slide1.xml.rels" -> "ppt/slides/slide1.xml"); undefined for the package's own. */
+function sourceOf(rels: string): string | undefined {
+  const m = /^(.*?)_rels\/([^/]*)\.rels$/.exec(rels);
+  return m && m[2] ? m[1] + m[2] : undefined;
+}
+
+/**
+ * True when part `bytes` uses one of the relationship `ids` from anything but a click or
+ * hover element (a picture's r:link, say), or cannot be read to the end: XML that is not
+ * UTF-8 or UTF-16, has a document type declaration, or stops before its root closes.
+ * A relationship is used through a prefixed attribute, so only those are looked at.
+ */
+function usesOtherThanClick(bytes: Uint8Array, ids: Set<string>): boolean {
+  const xml = xmlText(bytes);
+  if (xml === undefined || /<!DOCTYPE|<!ENTITY/i.test(xml)) return true;
+  let used = false;
+  let depth = 0;
+  let roots = 0;
+  let closed = false;
+  const scan = scanXml(
+    xml,
+    {
+      open(name, raw) {
+        if (closed) used = true;
+        if (depth === 0) roots++;
+        depth++;
+        if (used || CLICK_ELEMENTS.has(name)) return;
+        for (const a of raw.matchAll(XML_ATTR)) {
+          if (a[1].includes(":") && !a[1].startsWith("xmlns:") && ids.has(decodeEntities(a[2] ?? a[3] ?? ""))) used = true;
+        }
+      },
+      close() {
+        depth--;
+        if (depth < 0) used = true;
+        if (depth === 0) closed = true;
+      },
+      text() {},
+    },
+    // Bounded by the part size, not by a token count a large real slide could pass.
+    MAX_PART_BYTES,
+  );
+  return used || !scan.complete || roots !== 1 || !closed;
+}
+
+/**
+ * Hyperlinks are allowed because PowerPoint follows one only on a click. That holds for a
+ * hyperlink used as one. A part that uses an outside hyperlink's id for anything else might
+ * have PowerPoint fetch it on open, so such a deck counts as linking to outside files, and
+ * so does one whose parts with outside hyperlinks are too large to read. `bySource` maps
+ * each part name to the ids of its outside hyperlinks; only those parts are read.
+ */
+function misusesHyperlinks(bytes: Uint8Array, bySource: Map<string, Set<string>>): boolean {
+  let total = 0;
+  let tooLarge = false;
+  const names = new Map<string, string>(); // zip entry name -> part name
+  let files: Record<string, Uint8Array>;
+  try {
+    files = unzipSync(bytes, {
+      filter: (f) => {
+        const name = partNameOf(f.name);
+        if (name === undefined || !bySource.has(name)) return false;
+        if (f.originalSize > MAX_PART_BYTES || total + f.originalSize > MAX_TOTAL_BYTES) {
+          tooLarge = true;
+          return false;
+        }
+        total += f.originalSize;
+        names.set(f.name, name);
+        return true;
+      },
+    });
+  } catch {
+    return true;
+  }
+  if (tooLarge) return true;
+  for (const [entry, data] of Object.entries(files)) {
+    if (usesOtherThanClick(data, bySource.get(names.get(entry)!)!)) return true;
+  }
+  return false;
+}
+
 /**
  * What a .pptx or .pptm must look like before PowerPoint is asked to open it.
  *
@@ -497,7 +580,7 @@ function readPackageParts(bytes: Uint8Array): { rels: Map<string, Uint8Array>; p
  *   renders the slides, from any web or network address the file names, which tells that
  *   server the file was opened and can send the user's Windows sign-in to it. Every
  *   relationships part is read, in any folder, and hyperlinks are the one external kind
- *   allowed.
+ *   allowed, when they are used as hyperlinks (see misusesHyperlinks).
  * - A package this reader cannot read the way PowerPoint does is not checked, so it is
  *   not opened either.
  *
@@ -509,13 +592,19 @@ export function checkPackage(bytes: Uint8Array): ExportError | undefined {
   const unchecked = (why: string) => new ExportError("invalid-package", `This file isn't a valid PowerPoint package: ${why}.`);
   const parts = readPackageParts(bytes);
   if (!parts) return unchecked("its zip entries could not all be read");
+  const linksOut = () => new ExportError("external-links", "The presentation links to outside files.");
+  const hyperlinks = new Map<string, Set<string>>();
   for (const [name, data] of parts.rels) {
     const rels = readRelationships(name, data);
     if (!rels) return unchecked(`the relationships part ${name} could not be read`);
-    if (rels.some((r) => r.external && !HYPERLINK_TYPES.has(r.type))) {
-      return new ExportError("external-links", "The presentation links to outside files.");
+    for (const r of rels) {
+      if (!r.external) continue;
+      if (!HYPERLINK_TYPES.has(r.type)) return linksOut();
+      const source = sourceOf(name);
+      if (source !== undefined) (hyperlinks.get(source) ?? hyperlinks.set(source, new Set()).get(source)!).add(r.id);
     }
   }
+  if (hyperlinks.size > 0 && misusesHyperlinks(bytes, hyperlinks)) return linksOut();
   const pres = parts.presentation;
   if (pres && /<(?:[\w.-]+:)?modifyVerifier[\s/>]/.test(strFromU8(pres))) {
     return new ExportError("write-protected", "The presentation has a password to modify.");

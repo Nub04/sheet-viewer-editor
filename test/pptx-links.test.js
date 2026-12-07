@@ -141,6 +141,35 @@ test("only TargetMode left out or exactly Internal, with a target inside the pac
   }
 });
 
+// ---------------------------------------------------------------------------- hyperlinks used as something else
+
+const outsideHyperlink = [{ id: "rId9", type: "hyperlink", target: "https://files.example/logo.png", mode: "External" }];
+
+test("an outside hyperlink used by a picture, not clicked, keeps the deck from PowerPoint", () => {
+  assert.equal(code(deck({ slideRels: outsideHyperlink, slideShapes: linkedPicture("rId9") })), "external-links");
+  // Whatever prefix the relationships namespace has.
+  const other = `<p:pic xmlns:zz="${REL}"><p:nvPicPr><p:cNvPr id="3" name="Logo"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip zz:embed="rId9"/></p:blipFill><p:spPr/></p:pic>`;
+  assert.equal(code(deck({ slideRels: outsideHyperlink, slideShapes: other })), "external-links");
+});
+
+test("an outside hyperlink used by hlinkClick or hlinkHover passes, and so does one no part uses", () => {
+  assert.equal(code(deck({ slideRels: outsideHyperlink, slideShapes: clickLink("rId9") })), undefined);
+  assert.equal(code(deck({ slideRels: outsideHyperlink, slideShapes: clickLink("rId9").replace("hlinkClick", "hlinkHover") })), undefined);
+  assert.equal(code(deck({ slideRels: outsideHyperlink })), undefined);
+  // A shape id that happens to read like the relationship id is not a use of it.
+  assert.equal(code(deck({ slideRels: [{ ...outsideHyperlink[0], id: "3" }], slideShapes: clickLink("3") + linkedPicture("rId1").replace('r:link="rId1"', "") })), undefined);
+});
+
+test("a part with an outside hyperlink that is too large to read, or cut short, counts as linking to outside files", () => {
+  const huge = `<p:sp><p:nvSpPr><p:cNvPr id="5" name="Text 4"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:txBody><a:bodyPr/><a:p><a:r><a:t>${"x".repeat(2_200_000)}</a:t></a:r></a:p></p:txBody></p:sp>`;
+  assert.equal(code(deck({ slideRels: outsideHyperlink, slideShapes: clickLink("rId9") + huge })), "external-links");
+  // The same large slide without an outside hyperlink is not read, and passes.
+  assert.equal(code(deck({ slideShapes: huge })), undefined);
+  const parts = deckParts({ slideRels: outsideHyperlink, slideShapes: clickLink("rId9") });
+  parts["ppt/slides/slide1.xml"] = parts["ppt/slides/slide1.xml"].replace("</p:sld>", "");
+  assert.equal(code(pack(parts)), "external-links");
+});
+
 // ---------------------------------------------------------------------------- read as PowerPoint reads
 
 /** The deck with the slide's relationships part stored under another entry name, or with other bytes. */
