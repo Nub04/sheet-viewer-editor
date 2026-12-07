@@ -7,6 +7,7 @@
 // package.json allows VS Code ^1.75, whose Node is older) is compared
 // against the native one.
 const test = require("node:test");
+const { readModel } = require("./helpers/read-model");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const os = require("os");
@@ -286,13 +287,13 @@ test("xlsx patch save produces an archive whose every entry checks out, in node 
   }
   for (const bytes of variants) {
     if (!bytes) continue;
-    const model = wb.parseModel(bytes, "xlsx");
+    const model = readModel(bytes, "xlsx");
     model.sheets[0].cells[1][0] = "42";
     const out = wb.serializeModel(model).bytes;
     assert.ok(!Buffer.from(out).equals(Buffer.from(bytes)));
     const names = verifyZip(out);
     if (HAVE_PY) assert.equal(pythonCheck(out), names.length);
-    assert.equal(wb.parseModel(out, "xlsx").sheets[0].cells[1][0], "42");
+    assert.equal(readModel(out, "xlsx").sheets[0].cells[1][0], "42");
   }
 });
 
@@ -316,13 +317,13 @@ for (const target of ["/constructor", "/toString"]) {
     const rels = "xl/_rels/workbook.xml.rels";
     entries[rels] = strToU8(Buffer.from(entries[rels]).toString().replace('Target="styles.xml"', `Target="${target}"`));
     const bytes = withZip64Locator(zipSync(entries, { level: 6 }));
-    const model = wb.parseModel(bytes, "xlsx");
+    const model = readModel(bytes, "xlsx");
     model.sheets[0].cells[1][0] = "42";
     const { bytes: out, warning } = wb.serializeModel(model);
     // A styles part that is not there is no reason to rebuild the workbook from its values.
     assert.equal(warning, undefined);
     assert.deepEqual(verifyZip(out), Object.keys(entries));
-    assert.equal(wb.parseModel(out, "xlsx").sheets[0].cells[1][0], "42");
+    assert.equal(readModel(out, "xlsx").sheets[0].cells[1][0], "42");
   });
 }
 
@@ -334,12 +335,12 @@ test("xlsx patch through fflate does not lose a part named __proto__ without a w
   const entries = Object.assign(Object.create(null), fx.entriesOf(fx.buildWorkbook()), { ["__proto__"]: strToU8("odd part") });
   const good = pythonZip(entries);
   assert.ok(verifyZip(good).includes("__proto__"));
-  const model = wb.parseModel(withZip64Locator(good), "xlsx");
+  const model = readModel(withZip64Locator(good), "xlsx");
   model.sheets[0].cells[1][0] = "42";
   const { bytes: out, warning } = wb.serializeModel(model);
   assert.match(warning ?? "", /cannot keep the original formatting.*__proto__/s);
   assert.ok(!verifyZip(out).some((n) => /^\d+\/$/.test(n)), "no junk folder entries");
-  assert.equal(wb.parseModel(out, "xlsx").sheets[0].cells[1][0], "42");
+  assert.equal(readModel(out, "xlsx").sheets[0].cells[1][0], "42");
 });
 
 // Through fflate two parts with the same name became one, the last, with no
@@ -347,24 +348,24 @@ test("xlsx patch through fflate does not lose a part named __proto__ without a w
 test("xlsx patch through fflate does not merge two parts with the same name without a word", () => {
   const good = withDuplicateName(fx.entriesOf(fx.buildWorkbook()));
   for (const bytes of [good, withZip64Locator(good)]) {
-    const model = wb.parseModel(bytes, "xlsx");
+    const model = readModel(bytes, "xlsx");
     model.sheets[0].cells[1][0] = "42";
     const { bytes: out, warning } = wb.serializeModel(model);
     assert.match(warning ?? "", /cannot keep the original formatting.*two parts with the same name/s);
-    assert.equal(wb.parseModel(out, "xlsx").sheets[0].cells[1][0], "42");
+    assert.equal(readModel(out, "xlsx").sheets[0].cells[1][0], "42");
   }
 });
 
 test("xlsx patch through the fast zip reader keeps a part named __proto__", { skip: !HAVE_PY && "python3 not found" }, () => {
   const entries = Object.assign(Object.create(null), fx.entriesOf(fx.buildWorkbook()), { ["__proto__"]: strToU8("odd part") });
   const good = pythonZip(entries);
-  const model = wb.parseModel(good, "xlsx");
+  const model = readModel(good, "xlsx");
   model.sheets[0].cells[1][0] = "42";
   const { bytes: out, warning } = wb.serializeModel(model);
   assert.equal(warning, undefined);
   assert.deepEqual(verifyZip(out), verifyZip(good));
   assert.equal(pythonCheck(out), verifyZip(good).length);
-  assert.equal(wb.parseModel(out, "xlsx").sheets[0].cells[1][0], "42");
+  assert.equal(readModel(out, "xlsx").sheets[0].cells[1][0], "42");
 });
 
 // Sheet names are keys of SheetJS's own Sheets object. Names like these are legal
@@ -377,30 +378,30 @@ for (const names of [["constructor", "toString"], ["hasOwnProperty", "__proto__"
       Buffer.from(entries[workbook]).toString().replace('name="Sheet1"', `name="${names[0]}"`).replace('name="Notes &amp; Data"', `name="${names[1]}"`),
     );
     const bytes = zipSync(entries, { level: 6 });
-    const opened = wb.parseModel(bytes, "xlsx");
+    const opened = readModel(bytes, "xlsx");
     assert.deepEqual(opened.sheets.map((s) => s.name), names);
     const cells = opened.sheets.map((s) => s.cells);
     const check = (out, type, edited) => {
-      const back = wb.parseModel(out, type);
+      const back = readModel(out, type);
       assert.deepEqual(back.sheets.map((s) => s.name), names, type);
       assert.equal(back.sheets[0].cells[1][0], edited, type);
       assert.deepEqual(back.sheets[1].cells, cells[1], `${type}: the second sheet`);
     };
     // Patch.
-    const patched = wb.parseModel(bytes, "xlsx");
+    const patched = readModel(bytes, "xlsx");
     patched.sheets[0].cells[1][0] = "42";
     const p = wb.serializeModel(patched);
     assert.equal(p.warning, undefined);
     check(p.bytes, "xlsx", "42");
     // Rebuild after a row insert, and Save As .ods.
     for (const type of ["xlsx", "ods"]) {
-      const model = wb.parseModel(bytes, "xlsx");
+      const model = readModel(bytes, "xlsx");
       model.sheets[0].cells.splice(1, 0, model.sheets[0].cells[0].map(() => ""));
       model.sheets[0].shifts = 1;
       model.fileType = type;
       const { bytes: out, warning } = wb.serializeModel(model);
       if (type === "xlsx") assert.match(warning, /inserted or deleted/, "the rebuild ran");
-      const back = wb.parseModel(out, type);
+      const back = readModel(out, type);
       assert.deepEqual(back.sheets.map((s) => s.name), names, type);
       assert.deepEqual(back.sheets[1].cells, cells[1], `${type}: the second sheet`);
     }

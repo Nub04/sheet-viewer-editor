@@ -4,6 +4,7 @@
 // fixtures come from test/xlsx-fixtures.js; the bytes are read back with
 // SheetJS and fflate to check what the saved file really contains.
 const test = require("node:test");
+const { readModel } = require("./helpers/read-model");
 const assert = require("node:assert/strict");
 const { unzipSync, strFromU8 } = require("fflate");
 const XLSX = require("xlsx");
@@ -28,7 +29,7 @@ function changedEntries(before, after) {
 const readBack = (bytes) => XLSX.read(bytes, { type: "array", cellFormula: true, cellStyles: true, cellNF: true });
 
 /** Parse the saved bytes the way the grid does. */
-const modelOf = (bytes, fileType = "xlsx") => wb.parseModel(bytes, fileType);
+const modelOf = (bytes, fileType = "xlsx") => readModel(bytes, fileType);
 
 /** The cell text the grid shows for a value, used to compare with what was written. */
 function expectedText(text) {
@@ -664,7 +665,7 @@ test("a backup that was cut short is refused rather than opened as another workb
 });
 
 test("a backup of a CSV model is the same bytes as a save", () => {
-  const model = wb.parseModel(new TextEncoder().encode("a,b\n1,2\n"), "csv");
+  const model = readModel(new TextEncoder().encode("a,b\n1,2\n"), "csv");
   assert.deepEqual(wb.backupBytes(model), wb.serializeModel(model).bytes);
 });
 
@@ -676,7 +677,7 @@ test("shared strings stay right when workbooks are opened one after another", ()
   };
   const a = book(["alpha", "beta"]);
   const b = book(["gamma", "delta", "alpha"]);
-  const cellsOf = (bytes) => wb.parseModel(bytes, "xlsx").sheets[0].cells;
+  const cellsOf = (bytes) => readModel(bytes, "xlsx").sheets[0].cells;
   assert.deepEqual(cellsOf(a), [["alpha", "beta", ""], ["1", "alpha", "beta"]]);
   assert.deepEqual(cellsOf(b), [["gamma", "delta", "alpha", ""], ["1", "gamma", "delta", "alpha"]]);
   assert.deepEqual(cellsOf(a), [["alpha", "beta", ""], ["1", "alpha", "beta"]]);

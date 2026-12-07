@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { DATA_WRANGLER, SheetEditorProvider } from "./sheet/provider";
+import { DATA_WRANGLER, SheetEditorProvider, stopWorkbookReads } from "./sheet/provider";
 import { PreviewProvider } from "./preview/provider";
 import { loadInMatlab } from "./matlab";
 
@@ -35,6 +35,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
 /** Deletes this session's slide and archive caches. VS Code waits for the returned promise. */
 export function deactivate(): Promise<void> | undefined {
+  stopWorkbookReads();
   const p = preview;
   preview = undefined;
   return p?.shutdown();

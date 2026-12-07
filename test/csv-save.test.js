@@ -7,6 +7,7 @@
 // "Net no edit" types K then k back: the document is dirty, so VS Code
 // really saves it, and the bytes must be identical to the input.
 const test = require("node:test");
+const { readModel } = require("./helpers/read-model");
 const assert = require("node:assert/strict");
 const h = require("./helpers/sheet-provider.js");
 
@@ -79,7 +80,7 @@ for (const [name, bytes, type] of FILES) {
 // ---- line endings
 
 test("the line ending is the most common one outside quoted fields", () => {
-  const eol = (s) => h.workbook.parseModel(utf8(s), "csv").delimited.format.eol;
+  const eol = (s) => readModel(utf8(s), "csv").delimited.format.eol;
   assert.equal(eol('k,"x\r\ny"\nq,r\n'), "\n");
   assert.equal(eol('k,"x\ny"\r\nq,r\r\n'), "\r\n");
   assert.equal(eol("a\rb\rc\r\nd"), "\r");
@@ -89,10 +90,10 @@ test("the line ending is the most common one outside quoted fields", () => {
 
 test("a CSV ending in a lone CR keeps its row count across a save", async () => {
   const bytes = utf8("k,b\rc,d\r");
-  const before = h.workbook.parseModel(bytes, "csv").sheets[0].cells;
+  const before = readModel(bytes, "csv").sheets[0].cells;
   const s = await h.open(bytes, "f.csv");
   await s.edit(0, 0, 0, "K");
-  const after = h.workbook.parseModel(await s.save(), "csv").sheets[0].cells;
+  const after = readModel(await s.save(), "csv").sheets[0].cells;
   assert.equal(after.length, before.length, `${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
 });
 
@@ -100,10 +101,10 @@ test("a CSV ending in a lone CR keeps its row count across a save", async () => 
 
 test('a CSV whose last line is "" (no newline) keeps that row across a save', async () => {
   const bytes = utf8('k,b\n""');
-  const before = h.workbook.parseModel(bytes, "csv").sheets[0].cells;
+  const before = readModel(bytes, "csv").sheets[0].cells;
   const s = await h.open(bytes, "f.csv");
   await s.edit(0, 0, 0, "K");
-  const after = h.workbook.parseModel(await s.save(), "csv").sheets[0].cells;
+  const after = readModel(await s.save(), "csv").sheets[0].cells;
   assert.equal(after.length, before.length, `${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
 });
 
@@ -112,7 +113,7 @@ test("a last row emptied by an edit is still there after a save", async () => {
     const s = await h.open(utf8(text), "f.csv");
     await s.edit(0, 1, 0, "");
     const out = await s.save();
-    assert.deepEqual(h.workbook.parseModel(out, "csv").sheets[0].cells, [["k"], [""]], JSON.stringify(text));
+    assert.deepEqual(readModel(out, "csv").sheets[0].cells, [["k"], [""]], JSON.stringify(text));
   }
 });
 
@@ -127,10 +128,10 @@ test("an empty file and a lone line break stay as they are", async () => {
 
 test("a CSV that ends inside a quote reads the same after a save", async () => {
   const bytes = utf8('k,"bc\n');
-  const before = h.workbook.parseModel(bytes, "csv").sheets[0].cells;
+  const before = readModel(bytes, "csv").sheets[0].cells;
   const s = await h.open(bytes, "f.csv");
   await s.edit(0, 0, 0, "k2");
-  const after = h.workbook.parseModel(await s.save(), "csv").sheets[0].cells;
+  const after = readModel(await s.save(), "csv").sheets[0].cells;
   assert.deepEqual(after.slice(1), before.slice(1), `${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
   assert.deepEqual(after[0].slice(1), before[0].slice(1));
 });
@@ -138,10 +139,10 @@ test("a CSV that ends inside a quote reads the same after a save", async () => {
 test("a row or column added after a field that never closes its quote is not swallowed by it", async () => {
   const s = await h.open(utf8('k,"bc\nd'), "f.csv");
   await s.edit(0, 1, 0, "x");
-  assert.deepEqual(h.workbook.parseModel(await s.save(), "csv").sheets[0].cells, [["k", "bc\nd"], ["x"]]);
+  assert.deepEqual(readModel(await s.save(), "csv").sheets[0].cells, [["k", "bc\nd"], ["x"]]);
   const t = await h.open(utf8('k,"bc\nd'), "f.csv");
   await t.edit(0, 0, 2, "y");
-  assert.deepEqual(h.workbook.parseModel(await t.save(), "csv").sheets[0].cells, [["k", "bc\nd", "y"]]);
+  assert.deepEqual(readModel(await t.save(), "csv").sheets[0].cells, [["k", "bc\nd", "y"]]);
 });
 
 // ---- rows that were not edited keep their bytes
@@ -183,7 +184,7 @@ test("an empty row moved after a lone CR is not merged into a CRLF", async () =>
   // Rows a (CR), x (LF), "" (LF). Deleting x puts the empty row right after the CR.
   const s = await h.open(utf8("a\rx\n\n"), "f.csv");
   await s.send({ type: "structural", sheet: 0, op: "delRow", index: 1 });
-  assert.deepEqual(h.workbook.parseModel(await s.save(), "csv").sheets[0].cells, [["a"], [""]]);
+  assert.deepEqual(readModel(await s.save(), "csv").sheets[0].cells, [["a"], [""]]);
 });
 
 test("Save As .tsv from a .csv writes tabs, not the CSV's own row text", async () => {
@@ -201,7 +202,7 @@ test("Save As the other delimiter ends with the file's own final line ending", a
     const s = await h.open(utf8(input), "f.csv");
     const out = await s.saveAs("out.tsv");
     assert.equal(Buffer.from(out).toString(), want, JSON.stringify(input));
-    assert.deepEqual(h.workbook.parseModel(out, "tsv").sheets[0].cells, h.workbook.parseModel(utf8(input), "csv").sheets[0].cells);
+    assert.deepEqual(readModel(out, "tsv").sheets[0].cells, readModel(utf8(input), "csv").sheets[0].cells);
   }
 });
 
@@ -218,7 +219,7 @@ test("random files save unchanged, and after random edits read back as the grid"
   for (let iter = 0; iter < 6000; iter++) {
     const type = rand(4) === 0 ? "tsv" : "csv";
     const bytes = utf8(str(rand(24)));
-    const model = h.workbook.parseModel(bytes, type);
+    const model = readModel(bytes, type);
     assert.deepEqual([...h.workbook.serializeModel(model).bytes], [...bytes], JSON.stringify(Buffer.from(bytes).toString()));
     const cells = model.sheets[0].cells;
     for (let k = rand(4); k > 0; k--) {
@@ -236,11 +237,11 @@ test("random files save unchanged, and after random edits read back as the grid"
     }
     const want = norm(cells.map((r) => r.slice()));
     const out = h.workbook.serializeModel(model).bytes;
-    assert.deepEqual(h.workbook.parseModel(out, type).sheets[0].cells, want, `${JSON.stringify(Buffer.from(bytes).toString())} -> ${JSON.stringify(Buffer.from(out).toString())}`);
+    assert.deepEqual(readModel(out, type).sheets[0].cells, want, `${JSON.stringify(Buffer.from(bytes).toString())} -> ${JSON.stringify(Buffer.from(out).toString())}`);
     // Save As the other delimiter reads back as the same grid too.
     const other = type === "csv" ? "tsv" : "csv";
     const conv = h.workbook.serializeModel(h.workbook.retarget(model, other)).bytes;
-    assert.deepEqual(h.workbook.parseModel(conv, other).sheets[0].cells, want, `${JSON.stringify(Buffer.from(bytes).toString())} as .${other} -> ${JSON.stringify(Buffer.from(conv).toString())}`);
+    assert.deepEqual(readModel(conv, other).sheets[0].cells, want, `${JSON.stringify(Buffer.from(bytes).toString())} as .${other} -> ${JSON.stringify(Buffer.from(conv).toString())}`);
   }
 });
 
@@ -257,7 +258,7 @@ test("Windows-1252 text survives a save of another cell (no U+FFFD written)", as
 test("a file that is not UTF-8 reads every byte as Windows-1252 does", () => {
   const bytes = new Uint8Array([0xff, ...Array.from({ length: 256 }, (_, i) => i).filter((b) => b !== 0x22 && b !== 0x2c && b !== 0x0a && b !== 0x0d)]);
   const text = new TextDecoder("windows-1252").decode(bytes);
-  assert.deepEqual(h.workbook.parseModel(bytes, "csv").sheets[0].cells, [[text]]);
+  assert.deepEqual(readModel(bytes, "csv").sheets[0].cells, [[text]]);
 });
 
 test("a Windows-1252 file takes edits written in Windows-1252", async () => {
@@ -319,7 +320,7 @@ for (const [name, bom, codec] of [
   const file = (s) => new Uint8Array(Buffer.concat([Buffer.from(bom), codec(s)]));
   test(`a ${name} CSV (BOM) reads as text and saves back as ${name}`, async () => {
     const bytes = file("k,b\r\nc,dé\u{1F600}\r\n");
-    assert.deepEqual(h.workbook.parseModel(bytes, "csv").sheets[0].cells, [["k", "b"], ["c", "dé\u{1F600}"]]);
+    assert.deepEqual(readModel(bytes, "csv").sheets[0].cells, [["k", "b"], ["c", "dé\u{1F600}"]]);
     assert.ok(Buffer.from(await netNoEdit(bytes, "csv")).equals(Buffer.from(bytes)));
     const s = await h.open(bytes, "f.csv");
     await s.edit(0, 0, 0, "日本");
@@ -330,7 +331,7 @@ for (const [name, bom, codec] of [
 test("a UTF-16 BOM followed by bytes that are not UTF-16 reads as Windows-1252, unchanged on save", async () => {
   // FF FE, then an unpaired surrogate D800 and an odd byte count.
   const bytes = new Uint8Array([0xff, 0xfe, 0x6b, 0x2c, 0x00, 0xd8, 0x0a]);
-  assert.deepEqual(h.workbook.parseModel(bytes, "csv").sheets[0].cells, [["\u00ff\u00fek", "\u0000\u00d8"]]);
+  assert.deepEqual(readModel(bytes, "csv").sheets[0].cells, [["\u00ff\u00fek", "\u0000\u00d8"]]);
   const s = await h.open(bytes, "f.csv");
   await s.edit(0, 0, 1, "x");
   await s.edit(0, 0, 1, "\u0000\u00d8");
@@ -342,7 +343,7 @@ test("an even-length UTF-16 file with an unpaired surrogate reads as Windows-125
     [0xff, 0xfe, 0x6b, 0x00, 0x00, 0xd8, 0x0a, 0x00], // LE: k, D800 alone, LF
     [0xfe, 0xff, 0x00, 0x6b, 0xdc, 0x00, 0x00, 0x0a], // BE: k, DC00 alone, LF
   ]) {
-    const model = h.workbook.parseModel(new Uint8Array(bytes), "csv");
+    const model = readModel(new Uint8Array(bytes), "csv");
     assert.equal(model.delimited.format.encoding, "windows-1252");
     assert.deepEqual([...h.workbook.serializeModel(model).bytes], bytes);
   }
@@ -353,7 +354,7 @@ test("a hot-exit backup keeps the encoding the file was read in", async () => {
   const s = await h.open(bytes, "f.csv");
   await s.edit(0, 0, 1, "日本");
   const backup = h.workbook.backupBytes(s.doc.model);
-  const restored = h.workbook.parseModel(backup, "csv");
+  const restored = readModel(backup, "csv");
   assert.deepEqual(restored.sheets[0].cells, [["k", "日本"]]);
   assert.equal(restored.delimited.format.encoding, "windows-1252");
   // The restored file still asks before it turns into UTF-8.
@@ -415,7 +416,7 @@ test("an edit to a UTF-8 file with a stray byte is written in UTF-8 and leaves t
 test("a file that is mostly Windows-1252 still reads as Windows-1252", () => {
   // café, naïve, and one pair (C3 A9) that happens to be valid UTF-8.
   const bytes = new Uint8Array(Buffer.from("caf\xe9,na\xefve,\xc3\xa9\n", "latin1"));
-  const model = h.workbook.parseModel(bytes, "csv");
+  const model = readModel(bytes, "csv");
   assert.equal(model.delimited.format.encoding, "windows-1252");
   assert.deepEqual(model.sheets[0].cells, [["café", "naïve", "Ã©"]]);
 });
@@ -436,11 +437,11 @@ test("random bytes save back unchanged, whichever way they are read", () => {
       else bytes.push(...pieces[p].slice(0, rand(3) === 0 ? rand(pieces[p].length) : pieces[p].length));
     }
     const input = new Uint8Array(bytes);
-    const model = h.workbook.parseModel(input, "csv");
+    const model = readModel(input, "csv");
     const show = Buffer.from(input).toString("hex");
     assert.equal(Buffer.from(h.workbook.serializeModel(model).bytes).toString("hex"), show);
     // A backup restores to the same cells, and saves the same bytes.
-    const restored = h.workbook.parseModel(h.workbook.backupBytes(model), "csv");
+    const restored = readModel(h.workbook.backupBytes(model), "csv");
     assert.deepEqual(restored.sheets[0].cells, model.sheets[0].cells, show);
     assert.equal(Buffer.from(h.workbook.serializeModel(restored).bytes).toString("hex"), show);
   }
@@ -449,7 +450,7 @@ test("random bytes save back unchanged, whichever way they are read", () => {
 test("a hot-exit backup of a UTF-8 file with a stray byte restores it as one, after edits", async () => {
   const s = await h.open(strayFile(), "f.csv");
   await s.edit(0, 0, 0, "名前");
-  const restored = h.workbook.parseModel(h.workbook.backupBytes(s.doc.model), "csv");
+  const restored = readModel(h.workbook.backupBytes(s.doc.model), "csv");
   assert.deepEqual(restored.sheets[0].cells, s.doc.model.sheets[0].cells);
   const want = Buffer.concat([Buffer.from("名前,city\nJosé,Köln\nx,"), Buffer.from([0x96]), Buffer.from("\n")]);
   assert.ok(Buffer.from(h.workbook.serializeModel(restored).bytes).equals(want));
@@ -484,7 +485,7 @@ for (const target of ["out.xlsx", "out.ods"]) {
     assert.match(asked[0].message, /U\+FFFD/);
     // Yes: the cell is written with U+FFFD, the rest as it was.
     const bytes = await s.saveAs(target);
-    assert.deepEqual(h.workbook.parseModel(bytes, target.split(".")[1]).sheets[0].cells, [["name", "city"], ["José", "Köln"], ["x", "�"]]);
+    assert.deepEqual(readModel(bytes, target.split(".")[1]).sheets[0].cells, [["name", "city"], ["José", "Köln"], ["x", "�"]]);
   });
 }
 
@@ -528,7 +529,7 @@ test("a backup of such a file, restored and saved, writes the same bytes as a di
   const s = await h.open(mixedFile(), "f.csv");
   await s.edit(0, 0, 0, "日本\u{1F600}");
   const direct = h.workbook.serializeModel(s.doc.model).bytes;
-  const restored = h.workbook.parseModel(h.workbook.backupBytes(s.doc.model), "csv");
+  const restored = readModel(h.workbook.backupBytes(s.doc.model), "csv");
   assert.deepEqual(restored.sheets[0].cells, s.doc.model.sheets[0].cells);
   assert.equal(Buffer.from(h.workbook.serializeModel(restored).bytes).toString("hex"), Buffer.from(direct).toString("hex"));
   const want = Buffer.concat([Buffer.from("日本\u{1F600},José,Köln\nx,"), latin("\x93q\x94,\x96\n")]);
@@ -586,18 +587,18 @@ test("a first field that starts with U+FEFF is quoted when its row is written af
   const s = await h.open(utf8('"﻿a",b\n'), "f.csv");
   assert.deepEqual(s.doc.model.sheets[0].cells, [["﻿a", "b"]]);
   const tsv = await s.saveAs("out.tsv");
-  const back = h.workbook.parseModel(tsv, "tsv");
+  const back = readModel(tsv, "tsv");
   assert.equal(back.delimited.format.bom, false);
   assert.deepEqual(back.sheets[0].cells, [["﻿a", "b"]]);
   await s.edit(0, 0, 1, "c");
   await s.edit(0, 0, 0, "﻿z");
-  const csv = h.workbook.parseModel(await s.save(), "csv");
+  const csv = readModel(await s.save(), "csv");
   assert.equal(csv.delimited.format.bom, false);
   assert.deepEqual(csv.sheets[0].cells, [["﻿z", "c"]]);
   // Windows-1252: the bytes EF BB BF at the start of a quoted first field.
   const w = await h.open(new Uint8Array(latin('"\xef\xbb\xbfx",\xe9\xe8\n')), "w.csv");
   assert.equal(w.doc.model.delimited.format.encoding, "windows-1252");
-  const wt = h.workbook.parseModel(await w.saveAs("w.tsv"), "tsv");
+  const wt = readModel(await w.saveAs("w.tsv"), "tsv");
   assert.equal(wt.delimited.format.bom, false);
   assert.deepEqual(wt.sheets[0].cells, w.doc.model.sheets[0].cells);
 });
@@ -637,7 +638,7 @@ test("Save As .tsv that joins stray bytes when it quotes a field afresh asks fir
 test("a row that starts with U+FEFF and becomes the first row is quoted, so it does not read as a BOM", async () => {
   const s = await h.open(utf8("a,b\n﻿x,y\n"), "f.csv");
   await s.send({ type: "structural", sheet: 0, op: "delRow", index: 0 });
-  const back = h.workbook.parseModel(await s.save(), "csv");
+  const back = readModel(await s.save(), "csv");
   assert.equal(back.delimited.format.bom, false);
   assert.deepEqual(back.sheets[0].cells, [["﻿x", "y"]]);
 });
@@ -688,7 +689,7 @@ test("a file whose first UTF-8 letter comes after many Windows-1252 bytes keeps 
   const want = Buffer.concat([latin("a," + "\x93".repeat(70) + "\n"), Buffer.from("b,José\n→\n")]);
   const direct = Buffer.from(h.workbook.serializeModel(s.doc.model).bytes);
   assert.equal(direct.toString("hex"), want.toString("hex"), "José stays C3 A9 and the arrow is UTF-8");
-  const restored = h.workbook.parseModel(h.workbook.backupBytes(s.doc.model), "csv");
+  const restored = readModel(h.workbook.backupBytes(s.doc.model), "csv");
   assert.equal(Buffer.from(h.workbook.serializeModel(restored).bytes).toString("hex"), want.toString("hex"), "a restored backup writes the same");
 });
 
@@ -714,7 +715,7 @@ test("the quick check of how a saved file reads back agrees with reading it back
       lines.push(Buffer.concat(fields.flatMap((f, i) => (i ? [latin(","), f] : [f]))));
     }
     const bytes = new Uint8Array(Buffer.concat(lines.flatMap((l) => [l, latin("\n")])));
-    const model = wb.parseModel(bytes, "csv");
+    const model = readModel(bytes, "csv");
     const cells = model.sheets[0].cells;
     for (let e = 0, k = 1 + rand(3); e < k; e++) {
       const op = rand(4);
@@ -739,7 +740,7 @@ test("the quick check of how a saved file reads back agrees with reading it back
     if (result.encoding) continue;
     const f = model.delimited.format;
     if (f.encoding !== "windows-1252" && !f.strayBytes) continue;
-    const back = wb.parseModel(result.bytes, "csv");
+    const back = readModel(result.bytes, "csv");
     const same = JSON.stringify(back.sheets[0].cells) === JSON.stringify(model.sheets[0].cells) && back.delimited.format.bom === f.bom;
     assert.equal(result.rereadWarning === undefined, same, `trial ${trial}: ${Buffer.from(bytes).toString("hex")} -> ${Buffer.from(result.bytes).toString("hex")}`);
     checked++;

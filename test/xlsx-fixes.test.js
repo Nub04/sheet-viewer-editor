@@ -5,6 +5,7 @@
 // move, an insert taken back by a delete, a package with a repeated entry
 // name, and the grid's cell diff while a cell is being typed into.
 const test = require("node:test");
+const { readModel } = require("./helpers/read-model");
 const assert = require("node:assert/strict");
 const { unzipSync, zipSync, strFromU8, strToU8 } = require("fflate");
 const XLSX = require("xlsx");
@@ -63,7 +64,7 @@ test("formulaProblem refuses the 13 formulas Excel would not open and still acce
 
 test("every formula the fixtures hold passes the check, so none is demoted to text", () => {
   for (const options of [{}, { table: true }, { table: true, totals: true }, { macro: true }]) {
-    const model = wb.parseModel(fx.buildWorkbook(options), options.macro ? "xlsm" : "xlsx");
+    const model = readModel(fx.buildWorkbook(options), options.macro ? "xlsm" : "xlsx");
     for (const sheet of model.sheets) {
       for (const [formula] of Object.values(sheet.fc ?? {})) assert.equal(wb.formulaProblem(formula.slice(1)), null, formula);
     }
@@ -71,13 +72,13 @@ test("every formula the fixtures hold passes the check, so none is demoted to te
 });
 
 test("the 13 refused formulas are saved as text with the formula warning, and the file reads back", () => {
-  const model = wb.parseModel(fx.buildWorkbook(), "xlsx");
+  const model = readModel(fx.buildWorkbook(), "xlsx");
   REFUSED_BY_EXCEL.forEach((f, i) => setCell(model, 0, 10 + i, 0, "=" + f));
   const result = wb.serializeModel(model);
   assert.equal(result.warning, undefined);
   assert.match(result.formulaWarning, /13 formula/);
   assert.doesNotMatch(sheetXml(result.bytes), /<c r="A1[1-9]"[^>]*><f>|<c r="A2[0-3]"[^>]*><f>/);
-  assert.equal(wb.parseModel(result.bytes, "xlsx").sheets[0].cells[10][0], "={1;;2}");
+  assert.equal(readModel(result.bytes, "xlsx").sheets[0].cells[10][0], "={1;;2}");
 });
 
 // ------------------------------------------------------------ spill references
@@ -96,7 +97,7 @@ test("a typed spill reference is stored as _xlfn.ANCHORARRAY, and ANCHORARRAY an
   // Excel refuses a file with ROWS(_xlfn.ANCHORARRAY(_xlfn.SEQUENCE(4))): "#" needs a reference, not an array.
   for (const bad of ["ROWS(SEQUENCE(4)#)", "(A1)#", "SUM(A1:A3)#"]) assert.notEqual(wb.formulaProblem(bad), null, bad);
 
-  const model = wb.parseModel(fx.buildWorkbook(), "xlsx");
+  const model = readModel(fx.buildWorkbook(), "xlsx");
   setCell(model, 0, 6, 0, "=SUM(B3#)");
   const result = wb.serializeModel(model);
   assert.equal(result.warning, undefined);
@@ -134,7 +135,7 @@ test("movedFormula adjusts references the way Excel does on insert and delete", 
 });
 
 test("a row insert moves formula references on every sheet and in defined names; undo puts back the exact text", () => {
-  const model = wb.parseModel(fx.buildWorkbook(), "xlsx");
+  const model = readModel(fx.buildWorkbook(), "xlsx");
   model.sheets.push({ name: "Other", cells: [["=Sheet1!A2+1", "=A2"]], editable: true });
   const before = JSON.stringify(model.sheets.map((s) => s.cells));
   const fcBefore = model.sheets[0].fc;
@@ -155,7 +156,7 @@ test("a row insert moves formula references on every sheet and in defined names;
 });
 
 test("the rewrite after an insert keeps shifted formulas, leaves blank cells out and carries the defined names", () => {
-  const model = wb.parseModel(fx.buildWorkbook(), "xlsx");
+  const model = readModel(fx.buildWorkbook(), "xlsx");
   structural(model, 0, "addRow", 0);
   const result = wb.serializeModel(model);
   assert.match(result.warning, /rows or columns were inserted or deleted/);
@@ -171,16 +172,16 @@ test("the rewrite after an insert keeps shifted formulas, leaves blank cells out
 });
 
 test("a hot-exit backup after an insert restores the adjusted defined names", () => {
-  const model = wb.parseModel(fx.buildWorkbook(), "xlsx");
+  const model = readModel(fx.buildWorkbook(), "xlsx");
   structural(model, 0, "addRow", 0);
-  const restored = wb.parseModel(wb.backupBytes(model), "xlsx");
+  const restored = readModel(wb.backupBytes(model), "xlsx");
   assert.equal(restored.names.find((n) => n.Name === "Total").Ref, "Sheet1!$C$6");
   assert.equal(restored.sheets[0].shifts, 1);
   assert.match(workbookXml(wb.serializeModel(restored).bytes), /Sheet1!\$C\$6/);
 });
 
 test("appending a row or column changes no formula; deleting the last row still turns references into #REF!", () => {
-  const model = wb.parseModel(fx.buildWorkbook(), "xlsx");
+  const model = readModel(fx.buildWorkbook(), "xlsx");
   const formulas = () => JSON.stringify(model.sheets[0].cells.flat().filter((t) => t.startsWith("=")));
   const before = formulas();
   const fc = model.sheets[0].fc;
@@ -191,7 +192,7 @@ test("appending a row or column changes no formula; deleting the last row still 
   assert.equal(model.names.find((n) => n.Name === "Total").Ref, "Sheet1!$C$5");
   assert.equal(model.sheets[0].shifts ?? 0, 0);
 
-  const fresh = wb.parseModel(fx.buildWorkbook(), "xlsx");
+  const fresh = readModel(fx.buildWorkbook(), "xlsx");
   const last = fresh.sheets[0].cells.length - 1;
   assert.equal(fresh.sheets[0].cells[last][2], "=SUM(A2:A4)");
   structural(fresh, 0, "delRow", last);
@@ -202,7 +203,7 @@ test("appending a row or column changes no formula; deleting the last row still 
 test("a rewrite writes sheets with no content in every workbook format", () => {
   for (const type of ["xlsx", "xlsm", "ods", "xls", "xlsb"]) {
     const model = { fileType: type, sheets: [{ name: "Empty", cells: [["", ""], ["", ""]], editable: true }, { name: "Data", cells: [["1", "=A1+1"]], editable: true }] };
-    const back = wb.parseModel(wb.serializeModel(model).bytes, type);
+    const back = readModel(wb.serializeModel(model).bytes, type);
     assert.deepEqual(back.sheets.map((s) => s.name), ["Empty", "Data"], type);
     // .xls and .xlsb are written with values only.
     assert.equal(back.sheets[1].cells[0][1], ["xls", "xlsb"].includes(type) ? "2" : "=A1+1", type);
@@ -213,7 +214,7 @@ test("a rewrite writes sheets with no content in every workbook format", () => {
 
 test("an insert then a delete of the same row cancels, so a later edit still patches", () => {
   const bytes = fx.buildWorkbook();
-  const model = wb.parseModel(bytes, "xlsx");
+  const model = readModel(bytes, "xlsx");
   structural(model, 0, "addRow", 1);
   assert.equal(model.sheets[0].shifts, 1);
   structural(model, 0, "delRow", 1);
@@ -232,12 +233,12 @@ test("an insert then a delete of the same row cancels, so a later edit still pat
 });
 
 test("undoing an insert on a reverted model counts as a move against the file on disk", () => {
-  const model = wb.parseModel(fx.buildWorkbook(), "xlsx");
+  const model = readModel(fx.buildWorkbook(), "xlsx");
   const step = wb.structuralStep(model.sheets[0].cells, "addRow", 0);
   step.redo(model.sheets[0].cells);
   wb.noteMove(model.sheets[0], step, true);
   // Saved (rewritten) and reverted: a new model whose file already has the inserted row.
-  const reverted = wb.parseModel(wb.serializeModel(model).bytes, "xlsx");
+  const reverted = readModel(wb.serializeModel(model).bytes, "xlsx");
   step.undo(reverted.sheets[0].cells);
   wb.noteMove(reverted.sheets[0], step, false);
   assert.equal(reverted.sheets[0].shifts, 1);
@@ -262,14 +263,14 @@ function packageWithDuplicateSheet() {
 
 test("a package with two entries of one name is rewritten with a warning, not patched through the last copy", () => {
   const bytes = packageWithDuplicateSheet();
-  const model = wb.parseModel(bytes, "xlsx");
+  const model = readModel(bytes, "xlsx");
   const shown = model.sheets[0].cells[1][0];
   setCell(model, 0, 1, 1, "7");
   const result = wb.serializeModel(model);
   assert.match(result.warning, /cannot keep the original formatting/);
   assert.doesNotMatch(sheetXml(result.bytes), /<v>999<\/v>/);
   // The saved file opens again with what the grid showed.
-  assert.equal(wb.parseModel(result.bytes, "xlsx").sheets[0].cells[1][0], shown);
+  assert.equal(readModel(result.bytes, "xlsx").sheets[0].cells[1][0], shown);
 });
 
 // ------------------------------------------------------------ grid cell diff during an edit
@@ -323,11 +324,11 @@ test("formulas read a text cell that says TRUE or 007 as text, in the host and i
   ]);
   const book = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(book, ws, "S");
-  const model = wb.parseModel(new Uint8Array(XLSX.write(book, { type: "array", bookType: "xlsx" })), "xlsx");
+  const model = readModel(new Uint8Array(XLSX.write(book, { type: "array", bookType: "xlsx" })), "xlsx");
   // Excel: ISTEXT("TRUE") is TRUE, "TRUE"=TRUE is FALSE (text never equals a boolean), ISTEXT("007") is TRUE;
   // arithmetic still reads the text "007" as 7.
   const want = ["TRUE", "FALSE", "TRUE", "TRUE", "8"];
-  assert.deepEqual(wb.parseModel(wb.serializeModel(wb.retarget(model, "csv")).bytes, "csv").sheets[0].cells[0].slice(3), want);
+  assert.deepEqual(readModel(wb.serializeModel(wb.retarget(model, "csv")).bytes, "csv").sheets[0].cells[0].slice(3), want);
   // The grid gets the kept cells through JSON.
   const { dom, text } = bootGrid();
   const sheets = JSON.parse(JSON.stringify(model.sheets.map((s) => ({ name: s.name, editable: true, fc: s.fc, cells: s.cells, kv: wb.keptValues(s)?.kv }))));

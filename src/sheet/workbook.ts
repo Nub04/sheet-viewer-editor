@@ -3,8 +3,6 @@
 // and loaded the first time a spreadsheet opens, so previews never load
 // SheetJS.
 import * as XLSX from "xlsx";
-import { zipSync, Zippable } from "fflate";
-import { checkZipDirectory, unzipSync } from "../zipGuard";
 import { parseDelimited, serializeDelimited, encodeText, decodeText, readsAsCp1252, rereadsSame, SourceChanges, cp1252HoldsUtf8, representable, countStrayBytes, DelimitedFormat, DelimitedSource, TextEncodingName } from "./csv";
 import { MatEdit, MatFile, MatVariable, matValueProblem, parseMat, writeMat } from "./mat";
 import { SheetMove, movedFormula } from "./formulaText";
@@ -12,20 +10,19 @@ import {
   CellContent,
   CellUpdate,
   FormulaResult,
-  SheetLayout,
   XlsxPatchError,
   formulaProblem,
   patchXlsx,
   carriageReturnTexts,
   escapeFormulaText,
-  readParts,
-  readSheetLayout,
-  sharedFormulaTexts,
   storedFormula,
 } from "./xlsxPatch";
 import { DATE_PART, ELAPSED, PLACES, SECONDS, TIME_PART, dateText } from "./dateText";
 import { MAX_SHEET_CELLS, countText } from "./limits";
-import { checkSharedFormulas } from "./sharedFormulas";
+import { ReadOptions, readInChild } from "./readProcess";
+
+export { stopAllReads, readLimits, readHeapMb, readState, setReadLimits, ReadCancelled } from "./readProcess";
+export type { ReadOptions } from "./readProcess";
 
 // The formula engine is plain JS shared with the webview; it sits next to
 // this file in dist/ and is not bundled.
@@ -302,7 +299,7 @@ function pollutionError(keys: string[]): Error {
 const dateFormats = new Map<string, number>();
 
 /** What a date number format shows, as dateText reads it (see dateText.ts); 0 for a format that is not a date. */
-function dateKind(format: string | undefined): number {
+export function dateKind(format: string | undefined): number {
   if (!format || format === "General") return 0;
   let kind = dateFormats.get(format);
   if (kind === undefined) {
@@ -328,7 +325,7 @@ function dateKind(format: string | undefined): number {
  * The date texts of one workbook read. A date column repeats its values, and
  * each distinct one is formatted once and its text shared by the cells.
  */
-class DateTexts {
+export class DateTexts {
   private readonly seen = new Map<string, Map<number, string>>();
   private count = 0;
   constructor(readonly date1904: boolean) {}
@@ -372,7 +369,7 @@ function conditionalSection(format: string, value: number): string | undefined {
 }
 
 /** A cell's grid text. Dates read as text in the same form in every time zone (see dateText). */
-function cellText(cell: XLSX.CellObject, dates: DateTexts): string {
+export function cellText(cell: XLSX.CellObject, dates: DateTexts): string {
   const v = cell.v;
   switch (cell.t) {
     case "s":
@@ -490,7 +487,7 @@ function refuseTruncated(sheets: readonly Sheet[]): void {
  * turns date-formatted numbers into local-time Dates). Also lists the cells a
  * rewrite must keep (see KeptCells), or none.
  */
-function gridOf(ws: XLSX.WorkSheet, data: (XLSX.CellObject | undefined)[][], dates: DateTexts): { cells: string[][]; kept?: KeptCells; truncated?: string } {
+export function gridOf(ws: XLSX.WorkSheet, data: (XLSX.CellObject | undefined)[][], dates: DateTexts): { cells: string[][]; kept?: KeptCells; truncated?: string } {
   const ref = ws["!ref"];
   if (!ref) return { cells: [] };
   const end = XLSX.utils.decode_range(ref).e;
@@ -690,11 +687,30 @@ const BACKUP_HEADER_BYTES = BACKUP_MAGIC.length + 4;
  */
 const CSV_BACKUP_MAGIC = new TextEncoder().encode("\0SVE-CSV-BACKUP\0");
 
-export function parseModel(bytes: Uint8Array, fileType: FileType): Model {
-  if ((fileType === "xlsx" || fileType === "xlsm") && startsWith(bytes, BACKUP_MAGIC)) {
-    return parseBackup(bytes, fileType);
-  }
-  if ((fileType === "csv" || fileType === "tsv") && startsWith(bytes, CSV_BACKUP_MAGIC)) {
+/** The file types SheetJS reads: in a child process, never in the extension host (see readProcess.ts). */
+export type LibraryFileType = "xlsx" | "xlsm" | "xlsb" | "xls" | "ods";
+
+/**
+ * The model of the file `bytes`. A .csv, .tsv or .mat file, or a .csv/.tsv backup, is read
+ * here. The others are read by SheetJS in a child process with a heap limit and a time limit,
+ * one read at a time (see readProcess.ts), and so is the package inside an .xlsx/.xlsm backup.
+ * Rejects with a message for the user when the file cannot be read, and when `options.signal`
+ * aborts first.
+ */
+export async function parseModel(bytes: Uint8Array, fileType: FileType, options: ReadOptions = {}): Promise<Model> {
+  const own = parseOwnFormat(bytes, fileType);
+  if (own) return own;
+  const backup = backupParts(bytes, fileType);
+  const source = backup ? backup.packageBytes : bytes;
+  const model = receivedModel(await readInChild(source, fileType as LibraryFileType, options), source);
+  return backup ? restoredBackup(model, backup.saved) : model;
+}
+
+/** The model of a .csv, .tsv or .mat file or a .csv/.tsv backup, which SheetJS does not read; undefined for the others. */
+export function parseOwnFormat(bytes: Uint8Array, fileType: FileType): Model | undefined {
+  if (fileType === "mat") return withPrototypeGuard(() => parseMatModel(bytes));
+  if (fileType !== "csv" && fileType !== "tsv") return undefined;
+  if (startsWith(bytes, CSV_BACKUP_MAGIC)) {
     const eol = bytes.indexOf(0x0a, CSV_BACKUP_MAGIC.length);
     const [name, ...flags] = new TextDecoder().decode(bytes.subarray(CSV_BACKUP_MAGIC.length, eol)).split(" ");
     const known = ["utf-16le", "stray-bytes", "mixed-utf8"];
@@ -707,30 +723,36 @@ export function parseModel(bytes: Uint8Array, fileType: FileType): Model {
     if (flags.includes("mixed-utf8")) model.delimited!.format.mixedUtf8 = true;
     return model;
   }
-  return withPrototypeGuard(() => parse(bytes, fileType));
+  return withPrototypeGuard(() => parseDelimitedModel(bytes, fileType));
+}
+
+/**
+ * What crosses from the reader's process to the extension host: the model without the bytes the
+ * host already holds and without the opened copy of the cells, which receivedModel makes again
+ * from the cells (a copy sent across would not share their strings, and would take as much
+ * memory again).
+ */
+export function sentModel(model: Model): Model {
+  if (model.xlsx) model.xlsx = { ...model.xlsx, bytes: new Uint8Array(0), snapshot: [] };
+  return model;
+}
+
+/** The model the reader sent (see sentModel), with what it left out put back; `bytes` are the ones it read. */
+export function receivedModel(model: Model, bytes: Uint8Array): Model {
+  if (model.xlsx) {
+    model.xlsx.bytes = bytes;
+    model.xlsx.snapshot = snapshotOf(model.sheets);
+  }
+  return model;
+}
+
+/** The cells of each sheet as opened, to compare with on save. A truncated sheet is never saved (see Sheet.truncated), so it needs no copy. */
+export function snapshotOf(sheets: readonly Sheet[]): string[][][] {
+  return sheets.map((s) => (s.truncated ? [] : s.cells.map((row) => row.slice())));
 }
 
 function startsWith(bytes: Uint8Array, prefix: Uint8Array): boolean {
   return bytes.length >= prefix.length && prefix.every((b, i) => bytes[i] === b);
-}
-
-/**
- * Excel writes newer functions with a prefix (`_xlfn.CONCAT`) and LET/LAMBDA
- * parameters with `_xlpm.`; the grid shows the plain names. storedFormula()
- * puts the prefixes back when a formula is saved.
- */
-function cleanFormula(f: unknown): string {
-  return String(f).replace(/_xlfn\.|_xlws\.|_xlpm\./g, "");
-}
-
-/** Read the sheet layout of an .xlsx/.xlsm, or say why it cannot be read. */
-function readLayout(bytes: Uint8Array, fileType: FileType): { layout?: SheetLayout; error?: string } {
-  if (fileType !== "xlsx" && fileType !== "xlsm") return {};
-  try {
-    return { layout: readSheetLayout(bytes) };
-  } catch (err) {
-    return { error: err instanceof Error ? err.message : String(err) };
-  }
 }
 
 function parseDelimitedModel(bytes: Uint8Array, fileType: "csv" | "tsv", backup?: "utf-8" | "utf-16le"): Model {
@@ -751,228 +773,6 @@ function parseDelimitedModel(bytes: Uint8Array, fileType: "csv" | "tsv", backup?
       source: parsed.source,
     },
     sheets: [{ name: fileType.toUpperCase(), cells: parsed.rows, editable: true }],
-  };
-}
-
-/**
- * An .ods with the paragraph text of its content.xml spelled so SheetJS's reader takes it as
- * it is. That reader decodes Excel's "_xHHHH_" escapes, which .ods does not
- * have ("_x0041_" would read as "A"), and trims each paragraph with trim(),
- * which also drops a no-break space or U+FEFF at either end. So a literal
- * "_x" is written as Excel's escape for "_", and those characters as
- * character references, which the reader decodes after it trims. The bytes
- * are given back unchanged when content.xml holds neither.
- */
-function odsForSheetJS(bytes: Uint8Array): Uint8Array {
-  let content: Uint8Array | undefined;
-  try {
-    content = unzipSync(bytes, { filter: (f) => f.name === "content.xml" })["content.xml"];
-  } catch {
-    return bytes;
-  }
-  if (!content) return bytes;
-  // Most files hold none of these: "_x", or the UTF-8 lead bytes of the characters trim() drops.
-  const view = Buffer.from(content.buffer, content.byteOffset, content.byteLength);
-  const leads = [[0x5f, 0x78], [0x5f, 0x58], [0x26, 0x23], [0xc2, 0xa0], [0xe1, 0x9a], [0xe2, 0x80], [0xe2, 0x81], [0xe3, 0x80], [0xef, 0xbb]];
-  if (!leads.some((l) => view.indexOf(Buffer.from(l)) >= 0)) return bytes;
-  // Read byte for byte (Latin-1), so offsets are byte offsets and the parts not changed are copied as bytes.
-  const xml = view.toString("latin1");
-  // Only the text of paragraphs (cell text and comments) and formulas, not names or formats.
-  const parts: Uint8Array[] = [];
-  let from = 0;
-  // An underscore (or a reference to one) that starts "_xHHHH_" in either case, each one even where they overlap or
-  // run together: written as Excel's escape for "_", which the reader decodes in one pass, left to right, back to "_".
-  // And the characters trim() drops (no-break spaces, U+FEFF and the like), here in their UTF-8 bytes.
-  const FIND =
-    /(?:_|&#95;|&#[xX]0*5[fF];)(?=[xX][0-9A-Fa-f]{4}_)|\xc2\xa0|\xe1\x9a\x80|\xe2\x80[\x80-\x8a\xa8\xa9\xaf]|\xe2\x81\x9f|\xe3\x80\x80|\xef\xbb\xbf/g;
-  for (let m = FIND.exec(xml); m; m = FIND.exec(xml)) {
-    const i = m.index;
-    // A byte order mark at the very start is the file's own.
-    if (i === 0) continue;
-    const underscore = m[0] === "_" || m[0][0] === "&";
-    const lt = xml.lastIndexOf("<", i);
-    const inTag = lt > xml.lastIndexOf(">", i);
-    let to: string | undefined;
-    if (!inTag) {
-      // Character data: of a paragraph when the tag before it is one of text: (p, span, s, a, ...).
-      if (xml.startsWith("<text:", lt) || xml.startsWith("</text:", lt)) {
-        to = underscore ? "_x005F_" : `&#x${Buffer.from(m[0], "latin1").toString("utf8").charCodeAt(0).toString(16)};`;
-      }
-    } else if (underscore) {
-      // In a formula attribute: decoded, but not trimmed.
-      const attr = xml.lastIndexOf(' table:formula="', i);
-      if (attr > lt && xml.indexOf('"', attr + 16) >= i) to = "_x005F_";
-    }
-    if (to === undefined) continue;
-    parts.push(content.subarray(from, i), Buffer.from(to, "latin1"));
-    from = i + m[0].length;
-  }
-  if (parts.length === 0) return bytes;
-  parts.push(content.subarray(from));
-  let files: Zippable;
-  try {
-    files = unzipSync(bytes);
-  } catch {
-    return bytes;
-  }
-  files["content.xml"] = Buffer.concat(parts);
-  // Stored, not deflated: the package is read once, right away.
-  return zipSync(files, { level: 0 });
-}
-
-function parse(bytes: Uint8Array, fileType: FileType): Model {
-  if (fileType === "mat") return parseMatModel(bytes);
-  if (fileType === "csv" || fileType === "tsv") return parseDelimitedModel(bytes, fileType);
-
-  // xlfn keeps the _xlfn. prefix on formulas, so they can be written back as Excel stores them.
-  // Dense sheets (rows of cell arrays) read faster and use less memory than one key per cell.
-  // Dates stay serial numbers (cellDates off) and keep their number format (cellNF), so they read the same in every time zone.
-  // A zip whose directory claims more entries than it holds is refused with a plain message
-  // before SheetJS or the readers below see it (see zipGuard.ts).
-  if (fileType === "xlsx" || fileType === "xlsm" || fileType === "xlsb" || fileType === "ods") checkZipDirectory(bytes);
-  // SheetJS would copy each shared formula into every cell it covers (see limits.ts).
-  if (fileType === "xlsx" || fileType === "xlsm") checkSharedFormulas(bytes);
-  const read = fileType === "ods" ? odsForSheetJS(bytes) : bytes;
-  const wb = XLSX.read(read, { type: "array", cellDates: false, cellNF: true, xlfn: true, dense: true } as XLSX.ParsingOptions);
-  const date1904 = !!wb.Workbook?.WBProps?.date1904;
-  const dates = new DateTexts(date1904);
-  const { layout, error: layoutError } = readLayout(bytes, fileType);
-  // SheetJS shifts shared-formula text wrongly when it contains string literals or
-  // sheet names that look like cell references, so dependents are read from the XML.
-  // The sheet parts (and shared strings) are inflated once, for both readers.
-  // The shared strings only when one of them has a line feed, the only place a lost CR can be.
-  const sst = (wb as { Strings?: { t?: unknown }[] }).Strings;
-  const sstBreaks = Array.isArray(sst) && sst.some((x) => typeof x?.t === "string" && x.t.includes("\n"));
-  const parts = layout ? readParts(bytes, [...layout.sheetParts, sstBreaks ? layout.sharedStringsPart : undefined]) : new Map<string, Uint8Array>();
-  const sharedTexts = layout ? sharedFormulaTexts(parts, layout.sheetParts) : [];
-  // SheetJS reads a CR LF in cell text as LF; the cells that had one get their text from the XML.
-  const sstTexts = Array.isArray(sst) ? sst.map((x) => (typeof x?.t === "string" ? x.t : "")) : undefined;
-  const lineBreaks = layout ? carriageReturnTexts(parts, layout, sstTexts) : null;
-  parts.clear();
-  const formulas: Map<string, string>[] = [];
-  const sheets: Sheet[] = wb.SheetNames.map((name, si) => {
-    const ws = wb.Sheets[name];
-    const data = denseRows(ws);
-    // Starts at A1 even if the used range doesn't, so references stay right.
-    const { cells, kept, truncated } = gridOf(ws, data, dates);
-    const fc: Record<string, [string, unknown]> = {};
-    const rawFormulas = new Map<string, string>();
-    const setFormula = (r: number, c: number, text: string, cell: XLSX.CellObject | undefined) => {
-      const formula = "=" + cleanFormula(text);
-      cells[r][c] = formula;
-      rawFormulas.set(`${r}:${c}`, text);
-      const stored =
-        cell?.t === "e" ? cell.w || "#VALUE!" : cell?.t === "n" && dateKind(cell.z as string | undefined) ? cellText(cell, dates) : cell?.v;
-      fc[`${r}:${c}`] = [formula, stored];
-    };
-    // Over the grid's rows and columns only: a row of the file can be longer than the grid
-    // (a cell past the used range), and a walk to its end could take far longer.
-    eachGridCell(data, cells, (cell, r, c) => {
-      if (cell.f == null || cell.f === "") return;
-      setFormula(r, c, String(cell.f), cell);
-    });
-    for (const [key, text] of sharedTexts[si] ?? []) {
-      const [r, c] = key.split(":").map(Number);
-      if (!cells[r] || c >= cells[r].length) continue;
-      setFormula(r, c, text, data[r]?.[c]);
-    }
-    formulas.push(rawFormulas);
-    // A plain string cell SheetJS read wrongly (see carriageReturnTexts): its text from the XML.
-    for (const [key, text] of lineBreaks?.texts[si] ?? []) {
-      const [r, c] = key.split(":").map(Number);
-      const cell = data[r]?.[c];
-      if (cell?.t === "s" && cell.f == null && cells[r]?.[c] === cell.v) cells[r][c] = text;
-    }
-    if (lineBreaks?.byText.size) {
-      const byText = lineBreaks.byText;
-      eachGridCell(data, cells, (cell, r, c) => {
-        if (cell.t === "s" && cell.f == null && typeof cell.v === "string" && cells[r][c] === cell.v && byText.has(cell.v)) cells[r][c] = byText.get(cell.v)!;
-      });
-    }
-    const sheet: Sheet = { name, cells, editable: true, fc };
-    if (kept) sheet.kept = kept;
-    if (truncated) sheet.truncated = truncated;
-    return sheet;
-  });
-  // SheetJS holds the last shared-string table in a module variable until the next read.
-  const strings = (wb as { Strings?: unknown }).Strings;
-  if (Array.isArray(strings)) strings.length = 0;
-  if (sheets.length === 0) sheets.push({ name: "Sheet1", cells: [[""]], editable: true });
-  const model: Model = { fileType, sheets };
-  if (date1904) model.date1904 = true;
-  const names = definedNames(wb);
-  if (names.length > 0) model.names = names;
-  if (lineBreaks?.unreadable) model.lineBreaksLost = true;
-  if (fileType === "xlsx" || fileType === "xlsm") {
-    model.xlsx = openedPackage(bytes, fileType, sheets, formulas, layout, layoutError);
-  }
-  return model;
-}
-
-/** Calls `fn` for each cell of `data` that is inside the grid `cells`. */
-function eachGridCell(
-  data: (XLSX.CellObject | undefined)[][],
-  cells: string[][],
-  fn: (cell: XLSX.CellObject, r: number, c: number) => void,
-): void {
-  const rows = Math.min(data.length, cells.length);
-  for (let r = 0; r < rows; r++) {
-    const row = data[r];
-    if (!row) continue;
-    const cols = Math.min(row.length, cells[r].length);
-    for (let c = 0; c < cols; c++) {
-      const cell = row[c];
-      if (cell) fn(cell, r, c);
-    }
-  }
-}
-
-/** The defined names of a workbook, without Excel's hidden filter ranges. */
-function definedNames(wb: XLSX.WorkBook): DefinedName[] {
-  const out: DefinedName[] = [];
-  for (const n of wb.Workbook?.Names ?? []) {
-    if (!n || typeof n.Name !== "string" || typeof n.Ref !== "string" || n.Name.startsWith("_xlnm._FilterDatabase")) continue;
-    const name: DefinedName = { Name: n.Name, Ref: n.Ref };
-    if (typeof n.Sheet === "number") name.Sheet = n.Sheet;
-    if (typeof n.Comment === "string") name.Comment = n.Comment;
-    out.push(name);
-  }
-  return out;
-}
-
-/** The rows of a sheet read with `dense: true`; older sheets keyed by address are converted. */
-function denseRows(ws: XLSX.WorkSheet): (XLSX.CellObject | undefined)[][] {
-  const data = (ws as { "!data"?: (XLSX.CellObject | undefined)[][] })["!data"];
-  if (Array.isArray(data)) return data;
-  const rows: (XLSX.CellObject | undefined)[][] = [];
-  for (const addr of Object.keys(ws)) {
-    if (addr[0] === "!") continue;
-    const { r, c } = XLSX.utils.decode_cell(addr);
-    (rows[r] ??= [])[c] = ws[addr] as XLSX.CellObject;
-  }
-  return rows;
-}
-
-/** Record what the package looked like when it was opened, for patching on save. */
-function openedPackage(
-  bytes: Uint8Array,
-  fileType: "xlsx" | "xlsm",
-  sheets: Sheet[],
-  formulas: Map<string, string>[],
-  layout: SheetLayout | undefined,
-  layoutError: string | undefined,
-): XlsxSource {
-  return {
-    fileType,
-    bytes,
-    // Without a readable layout the names SheetJS read still guard against a renamed sheet.
-    sheetNames: layout?.sheetNames ?? sheets.map((s) => s.name),
-    sheetParts: layout?.sheetParts ?? [],
-    workbookPart: layout?.workbookPart ?? "",
-    layoutError,
-    // A truncated sheet is never saved (see Sheet.truncated), so it needs no copy to compare with.
-    snapshot: sheets.map((s) => (s.truncated ? [] : s.cells.map((row) => row.slice()))),
-    formulas,
   };
 }
 
@@ -1012,7 +812,9 @@ export function backupBytes(model: Model): Uint8Array {
   return out;
 }
 
-function parseBackup(bytes: Uint8Array, fileType: "xlsx" | "xlsm"): Model {
+/** The saved grid and the package of an .xlsx/.xlsm backup; undefined for bytes that are not one. */
+export function backupParts(bytes: Uint8Array, fileType: FileType): { saved: unknown; packageBytes: Uint8Array } | undefined {
+  if ((fileType !== "xlsx" && fileType !== "xlsm") || !startsWith(bytes, BACKUP_MAGIC)) return undefined;
   const damaged = () => new Error("This Sheet Editor backup is damaged and cannot be restored.");
   if (bytes.length < BACKUP_HEADER_BYTES) throw damaged();
   const jsonLength = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(BACKUP_MAGIC.length, true);
@@ -1022,9 +824,13 @@ function parseBackup(bytes: Uint8Array, fileType: "xlsx" | "xlsm"): Model {
   try {
     saved = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(BACKUP_HEADER_BYTES, jsonEnd)));
   } catch {
-    throw new Error("This Sheet Editor backup is damaged and cannot be restored.");
+    throw damaged();
   }
-  const model = parseModel(bytes.subarray(jsonEnd), fileType);
+  return { saved, packageBytes: bytes.subarray(jsonEnd) };
+}
+
+/** The model of a backup's package (see backupParts) with the backup's grid on it. */
+export function restoredBackup(model: Model, saved: unknown): Model {
   const savedSheets = (saved as { sheets?: unknown })?.sheets;
   if (!Array.isArray(savedSheets) || savedSheets.length !== model.sheets.length) {
     throw new Error("This Sheet Editor backup does not match its file and cannot be restored.");

@@ -4,7 +4,7 @@
 // cell diff instead of the whole model, a row insert that moves cells asks
 // before it runs, and a save that would lose formatting asks before writing.
 // The provider is bundled here with esbuild into a temporary folder, next to
-// copies of dist/workbook.js and dist/formula.js.
+// copies of dist/workbook.js, the reader (dist/workbookReader.js, dist/workbookReadThread.js) and dist/formula.js.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
@@ -115,6 +115,7 @@ esbuild.buildSync({
 });
 fs.copyFileSync(path.join(root, "dist/workbook.js"), path.join(tmp, "workbook.js"));
 fs.copyFileSync(path.join(root, "dist/formula.js"), path.join(tmp, "formula.js"));
+for (const f of ["workbookReader.js", "workbookReadThread.js"]) fs.copyFileSync(path.join(root, "dist", f), path.join(tmp, f));
 
 const resolve = Module._resolveFilename;
 Module._resolveFilename = function (request, ...rest) {
@@ -300,7 +301,7 @@ test("undo after File: Revert changes the reverted model, so the webview and the
   assert.deepEqual(posted, [{ type: "cells", sheet: 0, updates: [[1, 0, "2"]] }]);
   assert.equal(doc.model.sheets[0].cells[1][0], "2");
   await doc.save();
-  const saved = require(path.join(tmp, "workbook.js")).parseModel(new Uint8Array(fs.readFileSync(file)), "xlsx");
+  const saved = await require(path.join(tmp, "workbook.js")).parseModel(new Uint8Array(fs.readFileSync(file)), "xlsx");
   assert.equal(saved.sheets[0].cells[1][0], "2");
 });
 

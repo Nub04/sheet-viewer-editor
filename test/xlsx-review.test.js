@@ -4,6 +4,7 @@
 // limits, Text and date formatted cells, the raw zip writer, row-targeted
 // patching and the memory-light undo steps. Fixtures are built in memory.
 const test = require("node:test");
+const { readModel } = require("./helpers/read-model");
 const assert = require("node:assert/strict");
 const { unzipSync, zipSync, strToU8, strFromU8, Zip, ZipDeflate } = require("fflate");
 const XLSX = require("xlsx");
@@ -13,7 +14,7 @@ const fx = require("./xlsx-fixtures.js");
 const entries = (bytes) => unzipSync(bytes);
 const sheetOf = (bytes, name = "xl/worksheets/sheet1.xml") => strFromU8(entries(bytes)[name]);
 const readBack = (bytes) => XLSX.read(bytes, { type: "array", cellFormula: true, cellNF: true });
-const modelOf = (bytes, fileType = "xlsx") => wb.parseModel(bytes, fileType);
+const modelOf = (bytes, fileType = "xlsx") => readModel(bytes, fileType);
 
 function saveWithEdits(bytes, edits, fileType = "xlsx") {
   const model = modelOf(bytes, fileType);
@@ -333,7 +334,7 @@ test("sheets read in dense mode match a sparse read for xlsx, xlsb, xls and ods"
     const book = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(book, sheet, "Data");
     const bytes = new Uint8Array(XLSX.write(book, { type: "array", bookType: type, cellDates: true }));
-    const model = wb.parseModel(bytes, type);
+    const model = readModel(bytes, type);
     // Reference: SheetJS's sparse read, as the grid used to read it.
     const ref = XLSX.read(bytes, { type: "array", cellDates: true, xlfn: true }).Sheets.Data;
     const rows = XLSX.utils.sheet_to_json(ref, { header: 1, raw: true, defval: "", blankrows: true, range: 0 });

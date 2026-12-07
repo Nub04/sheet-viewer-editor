@@ -15,25 +15,44 @@ export const MAX_SHEET_CELLS = 20_000_000;
 export const MAX_MAT_ELEMENT_BYTES = 512 * 1024 * 1024;
 
 /**
- * Most characters of formula text a workbook's shared formulas may expand to. SheetJS
- * copies a shared formula's master text, shifted, into every cell the formula covers while
- * it reads the workbook, so one long master shared to many cells costs its length each time:
- * a 226 KB file reached a 644 MB peak. Each dependent counts the length of its master plus 9
- * characters for each cell reference in it, the most a shift can add (A1 to AVLG2097152).
- * The text of a master counts as stored, entities included. Measured just under the limit,
- * each in a new process: a master of 8,000 characters of text shared to 7,978 cells opened in
- * 0.35 s with a peak 189 MB above the start, and one more cell is refused; a master of 2,667
- * references shared to 1,999 cells in the last rows (the costliest kind per character
- * counted) opened in 2.9 s with a peak 415 MB above the start. A sheet of 1,000,000 rows with
- * one shared formula of 30 characters counts about 48,000,000 and is not refused: it opened
- * in 15.5 s with a peak of 1,181 MB, nearly all of it the million cells, and counting took
- * 0.4 s of that. For 1,000,000 cells with no shared formulas, counting took 0.12 s of a 1.4 s
- * open.
+ * The heap limit, in MB, of the child process that reads a workbook with SheetJS (.xlsx,
+ * .xlsm, .xlsb, .xls, .ods, and the package of an .xlsx/.xlsm backup): half of the memory
+ * free when the read starts (os.freemem()), but at least READ_HEAP_MIN_MB and at most
+ * READ_HEAP_MAX_MB. So a file that needs more than half of what is free is refused, with a
+ * message that says so, before it pushes the machine into swap.
+ *
+ * SheetJS can build far more than a file holds: it copies a shared formula's text, shifted,
+ * into every cell the formula covers, so a 1.57 MB .xls reached 635 MB. The read runs in its
+ * own process with this limit, and the file is refused when the limit is reached; the
+ * extension host keeps running and does not grow. Measured on Node 26, on a machine with
+ * 16 GB, with the reader in a worker thread of the same limit: a sheet of 1,000,000 rows of
+ * one shared formula opened with 768 MB and not with 512 MB; one of 1,000,000 rows of four
+ * columns (two numbers, a shared formula, text) with 1,280 MB and not with 1,024 MB; and one
+ * of 880,000 rows of twenty columns of numbers, 17,600,000 cells, the largest whose sheet
+ * fits in MAX_WORKBOOK_PART_BYTES, with 2,048 MB and not with 1,536 MB. With 3 GB free the
+ * limit is 1,536 MB, so that last sheet is refused there, as needing more memory than is free.
  */
-export const MAX_SHARED_FORMULA_CHARS = 64_000_000;
+export const READ_HEAP_MAX_MB = 3072;
+export const READ_HEAP_MIN_MB = 1024;
 
-/** Most bytes one part of a workbook's zip may unpack to before Sheet Editor reads it. */
+/**
+ * The most milliseconds that child may take, from its start to the model it sends back. The
+ * three sheets above took 14 s, 22 s and 29 s on the same machine. A file that keeps SheetJS
+ * busy with little memory (8 KB of shared formulas at cell references far outside the grid
+ * held it for 172 s) is refused at this limit instead.
+ */
+export const READ_TIME_MS = 120_000;
+
+/**
+ * Most bytes one part of a workbook's zip may unpack to, by what its zip entry declares,
+ * before SheetJS reads it. SheetJS unpacks every part into memory outside the heap, which
+ * READ_HEAP_MAX_MB does not cover. A sheet of 880,000 rows of twenty columns of numbers is a
+ * 525 MB part.
+ */
 export const MAX_WORKBOOK_PART_BYTES = 512 * 1024 * 1024;
+
+/** Most bytes all the parts of a workbook's zip together may unpack to, by the same count. */
+export const MAX_WORKBOOK_UNPACKED_BYTES = 1024 * 1024 * 1024;
 
 /** "20,000,000": a count as the messages show it. */
 export function countText(n: number): string {

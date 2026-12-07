@@ -141,6 +141,8 @@ esbuild.buildSync({
 });
 fs.copyFileSync(path.join(root, "dist/workbook.js"), path.join(tmp, "workbook.js"));
 fs.copyFileSync(path.join(root, "dist/formula.js"), path.join(tmp, "formula.js"));
+// The reader that reads workbooks in a child process, when the build has one (it resolves next to workbook.js).
+for (const f of ["workbookReader.js", "workbookReadThread.js"]) if (fs.existsSync(path.join(root, "dist", f))) fs.copyFileSync(path.join(root, "dist", f), path.join(tmp, f));
 
 const resolve = Module._resolveFilename;
 Module._resolveFilename = function (request, ...rest) {

@@ -78,7 +78,8 @@ const builds = [
   },
   {
     ...shared,
-    entryPoints: { workbook: "src/sheet/workbook.ts", docxedit: "src/docx/edit.ts", pptx: "src/preview/pptx.ts" },
+    // workbookReader reads workbooks with SheetJS in a child process (see src/sheet/readProcess.ts).
+    entryPoints: { workbook: "src/sheet/workbook.ts", workbookReader: "src/sheet/workbookReader.ts", workbookReadThread: "src/sheet/workbookReadThread.ts", docxedit: "src/docx/edit.ts", pptx: "src/preview/pptx.ts" },
     outdir: dist,
     format: "cjs",
     platform: "node",

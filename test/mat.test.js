@@ -4,6 +4,7 @@
 // never produces, so a variable that was re-encoded is told apart from one whose
 // original bytes were kept.
 const test = require("node:test");
+const { readModel } = require("./helpers/read-model");
 const assert = require("node:assert/strict");
 const wb = require("../dist/workbook.js");
 
@@ -77,7 +78,7 @@ const A = matrix("A", 6, miDOUBLE, 8, 2, 3, [1, 4, 2.5, 5, 3, -6]);
 const B = matrix("B", 10, miINT16, 2, 2, 2, [7, -8, 9, 10]);
 const FILE = concat([header(), A, B]);
 
-const open = () => wb.parseModel(FILE, "mat");
+const open = () => readModel(FILE, "mat");
 
 test("a .mat reads into one sheet per variable", () => {
   const model = open();
@@ -100,7 +101,7 @@ test("an edited .mat variable is re-encoded and the others keep their bytes", ()
   const out = wb.serializeModel(model).bytes;
   assert.notDeepEqual(out.subarray(128, out.length - B.length), A);
   assert.deepEqual(out.subarray(out.length - B.length), B);
-  const back = wb.parseModel(out, "mat");
+  const back = readModel(out, "mat");
   assert.deepEqual(back.sheets[0].cells, [["1", "7.25", "3"], ["4", "5", "-6"]]);
   assert.deepEqual(back.sheets[1].cells, [["7", "9"], ["-8", "10"]]);
 });
@@ -113,5 +114,5 @@ test("a .mat variable whose shape changed is re-encoded even with the same text"
   // One row fewer: the other rows are unchanged, but the variable must be written again.
   model.sheets[1].cells.pop();
   const out = wb.serializeModel(model).bytes;
-  assert.deepEqual(wb.parseModel(out, "mat").sheets[1].cells, [["7", "9"]]);
+  assert.deepEqual(readModel(out, "mat").sheets[1].cells, [["7", "9"]]);
 });

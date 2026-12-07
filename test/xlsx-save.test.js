@@ -4,6 +4,7 @@
 // files are read back with SheetJS directly (cell types and number formats,
 // not grid text).
 const test = require("node:test");
+const { readModel } = require("./helpers/read-model");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const path = require("path");
@@ -116,7 +117,7 @@ test("xlsx: a second workbook opened in the same process does not disturb the fi
 test("xlsx: the never-edited cells of a reopened (hot-exit backup) workbook save unchanged", async () => {
   const s = await h.open(book(), "a.xlsx");
   await s.edit(0, 3, 0, "5");
-  const restored = h.workbook.parseModel(h.workbook.backupBytes(s.doc.model), "xlsx");
+  const restored = readModel(h.workbook.backupBytes(s.doc.model), "xlsx");
   const out = h.workbook.serializeModel(restored).bytes;
   assert.ok(Buffer.from(part(out, "xl/sharedStrings.xml")).equals(Buffer.from(part(book(), "xl/sharedStrings.xml"))));
   assert.equal(sheetOf(out).A4.v, 5);
@@ -134,8 +135,9 @@ function underZone(tz, bytes, type, pick) {
   fs.writeFileSync(file, bytes);
   const script = `
     const wb = require(${JSON.stringify(path.join(__dirname, "..", "dist", "workbook.js"))});
-    const m = wb.parseModel(new Uint8Array(require("fs").readFileSync(${JSON.stringify(file)})), ${JSON.stringify(type)});
-    process.stdout.write(JSON.stringify((${pick})(m)));
+    wb.parseModel(new Uint8Array(require("fs").readFileSync(${JSON.stringify(file)})), ${JSON.stringify(type)}).then((m) => {
+      process.stdout.write(JSON.stringify((${pick})(m)));
+    });
   `;
   return JSON.parse(execFileSync(process.execPath, ["-e", script], { env: { ...process.env, TZ: tz }, encoding: "utf8" }));
 }
@@ -187,7 +189,7 @@ test("times whose format shows tenths or hundredths of a second keep them in the
   const src = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(src, XLSX.utils.aoa_to_sheet([cells.map(([v, z]) => ({ t: "n", v, z }))]), "S");
   const bytes = new Uint8Array(XLSX.write(src, { type: "array", bookType: "xlsx" }));
-  assert.deepEqual(h.workbook.parseModel(bytes, "xlsx").sheets[0].cells[0], cells.map((c) => c[2]));
+  assert.deepEqual(readModel(bytes, "xlsx").sheets[0].cells[0], cells.map((c) => c[2]));
   const s = await h.open(bytes, "a.xlsx");
   assert.equal(Buffer.from(await s.saveAs("a.csv")).toString("utf8").split("\n")[0], cells.map((c) => c[2]).join(","));
 });
@@ -214,12 +216,12 @@ test(".ods, .xls and .xlsb date cells read as the same day in every time zone", 
 
 test("a date-formatted number no date can show reads as its number, not as a blank cell", () => {
   const bytes = book({ sheet: SHEET.replace("<v>45000</v>", "<v>-5</v>") });
-  assert.equal(h.workbook.parseModel(bytes, "xlsx").sheets[0].cells[3][2], "-5");
+  assert.equal(readModel(bytes, "xlsx").sheets[0].cells[3][2], "-5");
 });
 
 test("text in a date-formatted cell reads as its text", () => {
   const bytes = book({ sheet: SHEET.replace('<c r="C4" s="3"><v>45000</v></c>', '<c r="C4" s="3" t="s"><v>0</v></c>') });
-  assert.equal(h.workbook.parseModel(bytes, "xlsx").sheets[0].cells[3][2], "Name");
+  assert.equal(readModel(bytes, "xlsx").sheets[0].cells[3][2], "Name");
 });
 
 test("xlsx Save As .csv keeps the time of a date-time", async () => {
@@ -336,7 +338,7 @@ test("xlsx rewrite: an insert and its undo, then another insert, keep every cell
 test("xlsx rewrite of a hot-exit backup taken after a row insert keeps every cell's type", async () => {
   const s = await h.open(book(), "a.xlsx");
   await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
-  const restored = h.workbook.parseModel(h.workbook.backupBytes(s.doc.model), "xlsx");
+  const restored = readModel(h.workbook.backupBytes(s.doc.model), "xlsx");
   const ws = sheetOf(h.workbook.serializeModel(restored).bytes);
   assert.deepEqual([ws.A3.t, ws.A3.v], ["s", "007"]);
   assert.deepEqual([ws.C4.t, ws.C4.v], ["n", 45000.75]);
@@ -387,7 +389,7 @@ test("Save As .ods keeps every date and time a date or time, whatever its number
   const s = await h.open(new Uint8Array(XLSX.write(src, { type: "array", bookType: "xlsx" })), "a.xlsx");
   const out = await s.saveAs("b.ods");
   const grid = s.doc.model.sheets[0].cells;
-  const back = h.workbook.parseModel(out, "ods").sheets[0].cells;
+  const back = readModel(out, "ods").sheets[0].cells;
   const ws = sheetOf(out);
   formats.forEach((z, r) =>
     values.forEach((v, c) => {
@@ -401,7 +403,7 @@ test("Save As .ods keeps every date and time a date or time, whatever its number
   const again = await h.open(out, "b.ods");
   await again.edit(0, formats.length, 0, "1");
   const out2 = await again.save();
-  const back2 = h.workbook.parseModel(out2, "ods").sheets[0].cells;
+  const back2 = readModel(out2, "ods").sheets[0].cells;
   const ws2 = sheetOf(out2);
   formats.forEach((z, r) =>
     values.forEach((v, c) => {
@@ -474,12 +476,12 @@ test("a backup that does not say where rows moved is restored, and its rewrite s
   new DataView(old.buffer).setUint32(8, text.length, true);
   old.set(text, 12);
   old.set(backup.subarray(12 + length), 12 + text.length);
-  const restored = h.workbook.parseModel(old, "xlsx");
+  const restored = readModel(old, "xlsx");
   const result = h.workbook.serializeModel(restored);
   assert.match(result.warning, /restored/);
   assert.equal(sheetOf(result.bytes).A1, undefined, "the inserted row is still there");
   // A second hot exit of the restored window still knows.
-  const again = h.workbook.parseModel(h.workbook.backupBytes(restored), "xlsx");
+  const again = readModel(h.workbook.backupBytes(restored), "xlsx");
   assert.match(h.workbook.serializeModel(again).warning, /restored/);
 });
 
@@ -660,7 +662,7 @@ test("a rebuilt workbook reads back as the grid it was saved from", async () => 
     const bytes = type === "xlsx" ? await s.save() : await s.saveAs(name);
     const grid = s.doc.model.sheets[0].cells.map((row) => row.slice());
     // In .ods the error value D4 is saved as its text, which is what the grid shows.
-    const back = h.workbook.parseModel(bytes, type).sheets[0].cells;
+    const back = readModel(bytes, type).sheets[0].cells;
     // .xlsb and .xls hold formulas as their values.
     const want = type === "xlsb" || type === "xls" ? grid.map((row, r) => row.map((v, c) => (v.startsWith("=") && s.doc.model.sheets[0].fc?.[`${r}:${c}`] ? back[r][c] : v))) : grid;
     assert.deepEqual(back, want, name);
@@ -780,7 +782,7 @@ test("Save As .ods keeps a formula whose result is an error, with the error as i
   assert.equal(ws.G1.w ?? ws.G1.v, "#N/A");
   assert.equal(ws.H1.w ?? ws.H1.v, "#DIV/0!");
   // Reopened, the grid shows the errors again.
-  const back = h.workbook.parseModel(out, "ods").sheets[0].cells;
+  const back = readModel(out, "ods").sheets[0].cells;
   assert.equal(back[0][6], "=D5");
   assert.equal(back[0][7], "=1/0");
   // The note names the formula cells apart from the error values, and says error tests read text when reopened.
@@ -875,7 +877,7 @@ test("Save As .ods keeps the fractions of a second an elapsed-seconds format sho
   const s = await h.open(new Uint8Array(XLSX.write(src, { type: "array", bookType: "xlsx" })), "a.xlsx");
   const grid = s.doc.model.sheets[0].cells[0];
   const out = await s.saveAs("b.ods");
-  assert.deepEqual(h.workbook.parseModel(out, "ods").sheets[0].cells[0], grid);
+  assert.deepEqual(readModel(out, "ods").sheets[0].cells[0], grid);
   const ws = sheetOf(out);
   assert.ok(Math.abs(ws.A1.v - value) < 1e-9);
 });
@@ -932,7 +934,7 @@ test("a date format with conditions shows the same text in the grid, in a .csv a
   const s = await h.open(new Uint8Array(XLSX.write(src, { type: "array", bookType: "xlsx" })), "a.xlsx");
   const grid = s.doc.model.sheets[0].cells;
   const csv = Buffer.from(await s.saveAs("a.csv")).toString().trimEnd().split("\n").map((l) => l.split(","));
-  const ods = h.workbook.parseModel(await s.saveAs("a.ods"), "ods").sheets[0].cells;
+  const ods = readModel(await s.saveAs("a.ods"), "ods").sheets[0].cells;
   cases.forEach(([z, values], r) =>
     values.forEach((v, c) => {
       assert.equal(csv[r][c], grid[r][c], `${z} ${v}: .csv`);
@@ -1006,7 +1008,7 @@ test("an .ods cell with _x0041_, U+FEFF or a no-break space at its ends reads an
   assert.deepEqual(s.doc.model.sheets[0].cells[0], values);
   await s.edit(0, 1, 0, "z");
   const out = await s.save();
-  assert.deepEqual(h.workbook.parseModel(out, "ods").sheets[0].cells[0], values);
+  assert.deepEqual(readModel(out, "ods").sheets[0].cells[0], values);
   const xml = xmlOf(out, /content\.xml/);
   for (const v of values) assert.ok(xml.includes(v), `${JSON.stringify(v)} in content.xml`);
 });
@@ -1037,7 +1039,7 @@ test("the .ods text fix-up leaves sheet names and formats alone, and keeps _xHHH
   const ws = XLSX.utils.aoa_to_sheet([[{ t: "n", v: 1234.5, z: '#,##0.00 "kr"' }, { t: "s", v: "", f: 'CONCATENATE("a b","_x0041_")' }]]);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, "My Sheet_x0041_");
-  const model = h.workbook.parseModel(new Uint8Array(XLSX.write(wb, { type: "array", bookType: "ods" })), "ods");
+  const model = readModel(new Uint8Array(XLSX.write(wb, { type: "array", bookType: "ods" })), "ods");
   assert.equal(model.sheets[0].name, "My Sheet_x0041_");
   assert.equal(model.sheets[0].cells[0][1], '=CONCATENATE("a b","_x0041_")');
 });
@@ -1084,14 +1086,14 @@ function escapeFuzz(targets, then, seed) {
   const rows = [];
   for (let i = 0; i < values.length; i += 6) rows.push(values.slice(i, i + 6));
   const csv = rows.map((r) => r.map((v) => `"${v}"`).join(",")).join("\n") + "\n";
-  const model = wb.parseModel(new TextEncoder().encode(csv), "csv");
+  const model = readModel(new TextEncoder().encode(csv), "csv");
   assert.deepEqual(model.sheets[0].cells, rows);
   for (const target of targets) {
-    const back = wb.parseModel(wb.serializeModel(wb.retarget(model, target)).bytes, target);
+    const back = readModel(wb.serializeModel(wb.retarget(model, target)).bytes, target);
     back.sheets[0].cells.forEach((row, r) => row.forEach((v, c) => assert.equal(v, rows[r][c], `${target} ${JSON.stringify(rows[r][c])}`)));
     // And on from there.
     for (const next of then) {
-      const again = wb.parseModel(wb.serializeModel(wb.retarget(back, next)).bytes, next);
+      const again = readModel(wb.serializeModel(wb.retarget(back, next)).bytes, next);
       again.sheets[0].cells.forEach((row, r) => row.forEach((v, c) => assert.equal(v, rows[r][c], `${target} -> ${next} ${JSON.stringify(rows[r][c])}`)));
     }
   }
@@ -1105,9 +1107,9 @@ test("text like _x0041_, in any case and run together, reads back as written fro
   escapeFuzz(["xlsx", "xlsb", "xls", "ods"], ["xlsx"], 778);
   // An .ods an earlier version wrote a CR into holds the text _x000d_, which stays that text in an .xlsx.
   const wb = h.workbook;
-  const ods = wb.parseModel(wb.serializeModel(wb.retarget(wb.parseModel(new TextEncoder().encode('"a\rb"\n'), "csv"), "ods")).bytes, "ods");
+  const ods = readModel(wb.serializeModel(wb.retarget(readModel(new TextEncoder().encode('"a\rb"\n'), "csv"), "ods")).bytes, "ods");
   assert.equal(ods.sheets[0].cells[0][0], "a_x000d_b");
-  assert.equal(wb.parseModel(wb.serializeModel(wb.retarget(ods, "xlsx")).bytes, "xlsx").sheets[0].cells[0][0], "a_x000d_b");
+  assert.equal(readModel(wb.serializeModel(wb.retarget(ods, "xlsx")).bytes, "xlsx").sheets[0].cells[0][0], "a_x000d_b");
 });
 
 test("text like _x0041_ typed into an .xlsx and saved in place reads back as typed", async () => {
@@ -1116,7 +1118,7 @@ test("text like _x0041_ typed into an .xlsx and saved in place reads back as typ
   XLSX.utils.book_append_sheet(src, XLSX.utils.aoa_to_sheet([[1]]), "S");
   const s = await h.open(new Uint8Array(XLSX.write(src, { type: "array", bookType: "xlsx" })), "a.xlsx");
   for (let i = 0; i < values.length; i++) await s.edit(0, i, 0, values[i]);
-  const back = h.workbook.parseModel(await s.save(), "xlsx");
+  const back = readModel(await s.save(), "xlsx");
   values.forEach((v, i) => assert.equal(back.sheets[0].cells[i][0], v, JSON.stringify(v)));
 });
 
@@ -1129,7 +1131,7 @@ test("a CR in an .xlsx string inside CDATA or in a cell without a reference read
     assert.deepEqual(s.doc.model.sheets[0].cells.slice(0, 2), [["g\r\nh", "i\r\nj"], ['<c r="Z9">', "g\r\nh"]]);
     await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
     h.fake.warnings.length = 0;
-    const back = h.workbook.parseModel(await s.save(), "xlsx");
+    const back = readModel(await s.save(), "xlsx");
     assert.deepEqual(back.sheets[0].cells.slice(1, 3), [["g\r\nh", "i\r\nj"], ['<c r="Z9">', "g\r\nh"]]);
   } finally {
     SST.length = n;
@@ -1166,9 +1168,9 @@ test("a CR written as _X000D_, in capitals, reads as a CR in shared and inline s
 test("text like X&amp;x or 0000&#95; reads back as written from a rebuilt .xlsx, save after save", () => {
   const wb = h.workbook;
   const values = ["X&amp;x", "0000&#95;", "a&lt;b&gt;", "&#x41;", "_x0041_&amp;", "&amp;amp;", "&quot;q&apos;"];
-  let model = wb.parseModel(new TextEncoder().encode(values.map((v) => `"${v}"`).join(",") + "\n"), "csv");
+  let model = readModel(new TextEncoder().encode(values.map((v) => `"${v}"`).join(",") + "\n"), "csv");
   for (const via of ["xlsx", "xls", "xlsx", "xlsb", "xlsx", "xlsx"]) {
-    model = wb.parseModel(wb.serializeModel(wb.retarget(model, via)).bytes, via);
+    model = readModel(wb.serializeModel(wb.retarget(model, via)).bytes, via);
     assert.deepEqual(model.sheets[0].cells[0], values, `via ${via}`);
   }
 });
@@ -1179,10 +1181,10 @@ test("a formula's text like _x0041_ reads back as written from an .xlsx, patched
   XLSX.utils.book_append_sheet(src, XLSX.utils.aoa_to_sheet([[1], [2], [3]]), "S");
   const s = await h.open(new Uint8Array(XLSX.write(src, { type: "array", bookType: "xlsx" })), "a.xlsx");
   for (let i = 0; i < formulas.length; i++) await s.edit(0, i, 1, formulas[i]);
-  const patched = h.workbook.parseModel(await s.save(), "xlsx");
+  const patched = readModel(await s.save(), "xlsx");
   assert.deepEqual(patched.sheets[0].cells.map((r) => r[1]), formulas, "patched");
   await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
-  const rebuilt = h.workbook.parseModel(await s.save(), "xlsx");
+  const rebuilt = readModel(await s.save(), "xlsx");
   assert.deepEqual(rebuilt.sheets[0].cells.slice(1).map((r) => r[1]), formulas, "rebuilt");
 });
 
@@ -1192,9 +1194,9 @@ test("a formula whose text decodes to a lone surrogate opens, and saves again pa
   const s = await h.open(book({ sheet }), "a.xlsx");
   const f = s.doc.model.sheets[0].cells[0][1];
   await s.edit(0, 1, 0, "3");
-  const patched = h.workbook.parseModel(await s.save(), "xlsx");
+  const patched = readModel(await s.save(), "xlsx");
   assert.equal(patched.sheets[0].cells[0][1], f, "patched");
   await s.send({ type: "structural", sheet: 0, op: "addRow", index: 0 });
-  const rebuilt = h.workbook.parseModel(await s.save(), "xlsx");
+  const rebuilt = readModel(await s.save(), "xlsx");
   assert.equal(rebuilt.sheets[0].cells[1][1], f, "rebuilt");
 });

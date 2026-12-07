@@ -15,6 +15,11 @@ function workbook(): typeof WorkbookModule {
   return (workbookModule ??= require(path.join(__dirname, "workbook.js")));
 }
 
+/** Ends every workbook read still running or waiting, and kills its child process (see readProcess.ts): the extension is stopping. */
+export function stopWorkbookReads(): void {
+  workbookModule?.stopAllReads();
+}
+
 /** Cells one undo or redo step changed, so the webview can patch its copy instead of reloading. */
 export interface CellsDiff {
   sheet: number;
@@ -92,7 +97,11 @@ export class SheetDocument implements vscode.CustomDocument {
     public model: Model,
   ) {}
 
-  static async create(uri: vscode.Uri, backupId: string | undefined): Promise<SheetDocument> {
+  /** Aborts the reads of this document (see readProcess.ts) when it is closed. */
+  private readonly reads = new AbortController();
+  private closed = false;
+
+  static async create(uri: vscode.Uri, backupId: string | undefined, token?: vscode.CancellationToken): Promise<SheetDocument> {
     const source = backupId ? vscode.Uri.parse(backupId) : uri;
     let bytes: Uint8Array;
     // Restored from a backup: VS Code shows it as unsaved, so it is.
@@ -104,7 +113,16 @@ export class SheetDocument implements vscode.CustomDocument {
       bytes = await vscode.workspace.fs.readFile(uri);
       restored = false;
     }
-    const doc = new SheetDocument(uri, workbook().parseModel(bytes, workbook().fileTypeOf(uri.path)));
+    // Read in a child process; ended if VS Code cancels the open (the editor closed while it was read).
+    const opening = new AbortController();
+    const cancelled = token?.onCancellationRequested(() => opening.abort());
+    let model: Model;
+    try {
+      model = await workbook().parseModel(bytes, workbook().fileTypeOf(uri.path), { signal: opening.signal, name: path.basename(uri.path) });
+    } finally {
+      cancelled?.dispose();
+    }
+    const doc = new SheetDocument(uri, model);
     if (restored) {
       doc.savedEditId = -1;
       // The version on disk the backup was based on, so a change made while VS Code was closed
@@ -134,20 +152,29 @@ export class SheetDocument implements vscode.CustomDocument {
     return this.currentEditId() !== this.savedEditId;
   }
 
+  /** True once the document is closed. */
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
   /**
    * Replace the model with `bytes` read from disk, as of edit `at`. Returns false and changes
-   * nothing when an edit arrived after `at` (while the file was read): that edit would be wiped.
-   * Throws, changing nothing, when the bytes do not parse.
+   * nothing when an edit arrived after `at` (while the file was read or parsed): that edit
+   * would be wiped. With `force` the model is replaced anyway, as of the edit it is at then
+   * (File: Revert and Load from Disk drop the edits). Rejects, changing nothing, when the
+   * bytes do not parse or the document is closed first.
    */
-  loadFromDisk(bytes: Uint8Array, at: number): boolean {
-    if (this.currentEditId() !== at) return false;
-    const model = workbook().parseModel(bytes, workbook().fileTypeOf(this.uri.path));
+  async loadFromDisk(bytes: Uint8Array, at: number, force = false): Promise<boolean> {
+    if (!force && this.currentEditId() !== at) return false;
+    const model = await workbook().parseModel(bytes, workbook().fileTypeOf(this.uri.path), { signal: this.reads.signal, name: path.basename(this.uri.path) });
+    const now = this.currentEditId();
+    if (!force && now !== at) return false;
     const hash = hashOf(bytes);
     if (hash !== this.diskHash) this.generation++;
     this.model = model;
     this.diskHash = hash;
     this.keptHash = undefined;
-    this.savedEditId = at;
+    this.savedEditId = now;
     this._onModelChanged.fire(undefined);
     return true;
   }
@@ -328,11 +355,10 @@ export class SheetDocument implements vscode.CustomDocument {
   async revert(): Promise<void> {
     const before = this.currentEditId();
     const bytes = await vscode.workspace.fs.readFile(this.uri);
-    const now = this.currentEditId();
-    this.loadFromDisk(bytes, now);
+    await this.loadFromDisk(bytes, before, true);
     // An edit typed while the file was read is gone from the model but still on VS Code's
     // stack: keep the sheet unsaved rather than call it clean.
-    if (now !== before) this.savedEditId = -1;
+    if (this.currentEditId() !== before) this.savedEditId = -1;
   }
 
   async backup(destination: vscode.Uri): Promise<vscode.CustomDocumentBackup> {
@@ -357,6 +383,8 @@ export class SheetDocument implements vscode.CustomDocument {
   }
 
   dispose(): void {
+    this.closed = true;
+    this.reads.abort();
     this._onDidChange.dispose();
     this._onModelChanged.dispose();
   }
@@ -379,8 +407,8 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
 
   constructor(private readonly context: vscode.ExtensionContext) {}
 
-  async openCustomDocument(uri: vscode.Uri, ctx: vscode.CustomDocumentOpenContext): Promise<SheetDocument> {
-    const doc = await SheetDocument.create(uri, ctx.backupId);
+  async openCustomDocument(uri: vscode.Uri, ctx: vscode.CustomDocumentOpenContext, token?: vscode.CancellationToken): Promise<SheetDocument> {
+    const doc = await SheetDocument.create(uri, ctx.backupId, token);
     doc.onDidChangeCustomDocument((e) => this._onDidChangeCustomDocument.fire(e));
     // A sheet larger than the grid holds: said once here, and above the grid while it is on screen.
     for (const s of doc.model.sheets) {
@@ -645,15 +673,17 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     if (hash === doc.diskHash || hash === doc.keptHash || hash === doc.askedHash) return;
     if (!doc.isDirty) {
       try {
-        if (doc.loadFromDisk(bytes, at)) {
+        if (await doc.loadFromDisk(bytes, at)) {
           vscode.window.setStatusBarMessage(`Reloaded "${name}": it changed on disk.`, 4000);
           return;
         }
         // An edit arrived while the file was read: keep it and ask.
       } catch {
+        if (doc.isClosed) return;
         this.unreadable(doc, panel, name, retry);
         return;
       }
+      if (doc.isClosed) return;
     }
     doc.askedHash = hash;
     const choice = await vscode.window.showWarningMessage(
@@ -672,8 +702,9 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   /** Load from Disk: the sheet reloads itself, then File: Revert clears VS Code's unsaved mark. */
   private async loadFromDisk(doc: SheetDocument, panel: vscode.WebviewPanel, name: string): Promise<void> {
     try {
-      doc.loadFromDisk(await vscode.workspace.fs.readFile(doc.uri), doc.currentEditId());
+      await doc.loadFromDisk(await vscode.workspace.fs.readFile(doc.uri), doc.currentEditId(), true);
     } catch (err) {
+      if (doc.isClosed) return;
       void vscode.window.showWarningMessage(
         `"${name}" could not be read, so your edits were kept: ${err instanceof Error ? err.message : String(err)}`,
       );

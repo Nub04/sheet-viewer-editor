@@ -4,6 +4,7 @@
 // by a small independent reader, so -0, NaN payloads and flag bits are seen
 // exactly rather than through the grid's text.
 const test = require("node:test");
+const { readModel } = require("./helpers/read-model");
 const assert = require("node:assert/strict");
 const zlib = require("zlib");
 const h = require("./helpers/sheet-provider.js");
@@ -467,7 +468,7 @@ test(".mat: integer and logical classes refuse a decimal that is whole only once
     const { s, warnings } = await typeInto(file(matrix("A", cls, [[1]])), text);
     assert.equal(warnings.length, 1, `${cls} "${text}": no message`);
     assert.equal(s.doc.model.sheets[0].cells[0][0], "1", `${cls} "${text}" was taken`);
-    const model = h.workbook.parseModel(file(matrix("A", cls, [[1]])), "mat");
+    const model = readModel(file(matrix("A", cls, [[1]])), "mat");
     model.sheets[0].cells[0][0] = text;
     assert.throws(() => h.workbook.serializeModel(model), new RegExp(cls), `the writer took ${cls} "${text}"`);
   }
@@ -498,13 +499,13 @@ test(".mat: the writer stores each integer class's ends, -0 and leading zeros ex
       const bytes = file(matrix("A", cls, [[0, 1, 0, 1, 0]], { dataFmt }));
       const big = cls.endsWith("64");
       const want = (x) => (big ? x : Number(x));
-      const model = h.workbook.parseModel(bytes, "mat");
+      const model = readModel(bytes, "mat");
       const lead = cls === "logical" ? "001" : "007";
       model.sheets[0].cells[0] = [String(min), String(max), "-0", lead, ""];
       const v = readMat(h.workbook.serializeModel(model).bytes)[0];
       assert.deepEqual(v.values, [want(min), want(max), want(0n), want(BigInt(Number(lead))), want(0n)], `${cls} stored as miTYPE ${dataFmt.mi}`);
       for (const past of [min - 1n, max + 1n]) {
-        const m = h.workbook.parseModel(bytes, "mat");
+        const m = readModel(bytes, "mat");
         m.sheets[0].cells[0][2] = String(past);
         assert.throws(() => h.workbook.serializeModel(m), new RegExp(cls), `${cls} took ${past}`);
       }
@@ -699,7 +700,7 @@ test(".mat: an unedited value stored in another integer type is kept as it is, e
 
 test(".mat: a stored value the class's own type cannot hold is refused on save, naming the variable and the cell", () => {
   for (const [cls, dataFmt, values] of [["logical", CLASSES.int8, [[1, -1]]], ["uint8", CLASSES.int16, [[1, 300]]], ["int8", CLASSES.uint8, [[1, 200]]]]) {
-    const model = h.workbook.parseModel(file(matrix("V", cls, values, { dataFmt })), "mat");
+    const model = readModel(file(matrix("V", cls, values, { dataFmt })), "mat");
     model.sheets[0].cells[0][0] = "0";
     assert.throws(() => h.workbook.serializeModel(model), /V\(1,2\)/, `${cls}: saved without a word`);
   }
@@ -816,7 +817,7 @@ test(".mat: a number typed past the last column of a lower row widens the variab
 test(".mat: the writer itself refuses text a class cannot hold, so a model it was never checked on is not saved with a guess", () => {
   const bytes = file(matrix("S", "single", [[1, 2]]), matrix("D", "double", [[1]]));
   for (const [si, text] of [[0, "1e-50"], [0, "1e39"], [0, "1,5"], [1, "1e-400"], [1, "abc"]]) {
-    const model = h.workbook.parseModel(bytes, "mat");
+    const model = readModel(bytes, "mat");
     model.sheets[si].cells[0][0] = text;
     assert.throws(() => h.workbook.serializeModel(model), /single|double|number/, `"${text}" was written`);
   }
