@@ -497,6 +497,22 @@ test("the host refuses an answer with more sheets than a workbook has, and lists
   assert.equal(limitsTs.MAX_WORKBOOK_SHEETS, cap);
 });
 
+test("a workbook of more than 65,535 sheets is refused with a plain message, not as an unreadable answer", async () => {
+  // An .ods of 65,536 one-cell sheets: about 200 KB, read by the library in under a second.
+  const XLSX = require("xlsx");
+  const { zipSync, unzipSync, strToU8, strFromU8 } = require("fflate");
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["a"]]), "S");
+  const files = unzipSync(new Uint8Array(XLSX.write(book, { type: "array", bookType: "ods" })));
+  const content = strFromU8(files["content.xml"]);
+  const table = content.match(/<table:table [\s\S]*?<\/table:table>/)[0];
+  const tables = Array.from({ length: 65_536 }, (_, i) => table.replace(/table:name="[^"]*"/, `table:name="S${i}"`));
+  files["content.xml"] = strToU8(content.replace(table, tables.join("")));
+  await assert.rejects(wb.parseModel(zipSync(files), "ods"), {
+    message: "Sheet Editor cannot open this workbook: it has 65,536 sheets, more than the 65,535 it opens. The file is unchanged.",
+  });
+});
+
 test("every list in the reader's answer counts against the answer's size, named or not, and fields the reader never sends are dropped", () => {
   const { serialize } = require("v8");
   const sparse = (fill) => {

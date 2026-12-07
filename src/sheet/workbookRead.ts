@@ -20,7 +20,7 @@ import {
   withPrototypeGuard,
 } from "./workbook";
 import { checkWorkbookZip, readsAsZip } from "./workbookZip";
-import { MAX_WORKBOOK_CELLS } from "./limits";
+import { MAX_WORKBOOK_CELLS, MAX_WORKBOOK_SHEETS, countText } from "./limits";
 
 /** The model of a workbook SheetJS reads. Throws with a message for the user when it cannot. */
 export function readWorkbook(bytes: Uint8Array, fileType: LibraryFileType): Model {
@@ -123,6 +123,12 @@ function read(bytes: Uint8Array, fileType: LibraryFileType): Model {
   // A view of its own: SheetJS sets a read position ("l") on the array it is given.
   const read = (fileType === "ods" ? odsForSheetJS(bytes) : bytes).subarray();
   const wb = XLSX.read(read, { type: "array", cellDates: false, cellNF: true, xlfn: true, dense: true } as XLSX.ParsingOptions);
+  // The host refuses more (see checkSent); said plainly here, for a file that has them.
+  if (wb.SheetNames.length > MAX_WORKBOOK_SHEETS) {
+    throw new Error(
+      `Sheet Editor cannot open this workbook: it has ${countText(wb.SheetNames.length)} sheets, more than the ${countText(MAX_WORKBOOK_SHEETS)} it opens. The file is unchanged.`,
+    );
+  }
   const date1904 = !!wb.Workbook?.WBProps?.date1904;
   const dates = new DateTexts(date1904);
   const { layout, error: layoutError } = readLayout(bytes, fileType);
