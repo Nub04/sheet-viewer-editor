@@ -13,3 +13,4 @@ scripts/**
 media/**
 .superpowers/**
 package-lock.json
+SECURITY.md

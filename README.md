@@ -1,5 +1,7 @@
 # Sheet Viewer & Editor
 
+Source code, releases and issues: [github.com/Nub04/sheet-viewer-editor](https://github.com/Nub04/sheet-viewer-editor)
+
 A VS Code extension that lets you open **Excel**, **ODS**, **CSV/TSV**, and **MATLAB `.mat`**
 files in a simple spreadsheet grid and edit them right inside the editor, with no need
 to leave VS Code or open Excel/MATLAB. It also previews Word, PowerPoint, EPUB, image,
