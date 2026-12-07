@@ -97,11 +97,17 @@ async function sameModels(files) {
         continue;
       }
       const source = backup ? backup.packageBytes : bytes;
-      const message = await new Promise((resolve, reject) => {
-        child.once("message", resolve);
+      const answer = await new Promise((resolve, reject) => {
+        const take = wb.replyParts(replyMb);
+        const listener = (message) => {
+          const whole = take(message);
+          if (whole === undefined) return;
+          child.off("message", listener);
+          resolve(whole);
+        };
+        child.on("message", listener);
         child.send({ bytes: source, fileType, replyMb }, (err) => err && reject(err));
       });
-      const answer = wb.readerAnswer(message, replyMb);
       const there = outcome(() => {
         if (answer.error !== undefined) throw new Error(answer.error);
         if (answer.limit) throw new Error(`the ${answer.limit} limit`);

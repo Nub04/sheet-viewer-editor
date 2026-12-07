@@ -232,7 +232,10 @@ async function gone(pid, ms = 2000) {
 /** A stand-in reader at `name` in the test's folder: `body` runs on the job, with `answer(model)` to send it. */
 function fakeReader(name, body) {
   const file = path.join(childTmp, name);
-  fs.writeFileSync(file, `const { serialize } = require("v8");\nconst answer = (model) => process.send({ reply: serialize({ model, strings: [] }) });\nprocess.once("message", (job) => { ${body} });`);
+  fs.writeFileSync(
+    file,
+    `const { serialize } = require("v8");\nconst answer = (model) => { const reply = serialize({ model, strings: [] }); process.send({ replyBytes: reply.length }); process.send({ part: reply }); };\nprocess.once("message", (job) => { ${body} });`,
+  );
   return file;
 }
 
@@ -616,10 +619,9 @@ test("the reader answers, then stays until the host closes the channel, and then
   const reader = path.join(repo, "dist", "workbookReader.js");
   const child = fork(reader, ["--sheet-editor-reader"], { serialization: "advanced", stdio: ["ignore", "ignore", "ignore", "ipc"], env: { ELECTRON_RUN_AS_NODE: "1" } });
   const exited = new Promise((r) => child.once("exit", r));
-  const answer = new Promise((r) => child.once("message", r));
+  const answer = wholeAnswer(child);
   child.send({ bytes: small(), fileType: "xlsx", heapMb: 512, replyMb: 8, deadlineMs: 60000 });
-  const message = await answer;
-  assert.ok(message.reply, "it answered");
+  assert.ok((await answer).reply, "it answered");
   await new Promise((r) => setTimeout(r, 500));
   assert.equal(child.exitCode, null, "it has not exited");
   assert.equal(child.signalCode, null, "it has not exited");
@@ -627,6 +629,91 @@ test("the reader answers, then stays until the host closes the channel, and then
   child.disconnect();
   await exited;
   assert.ok(Date.now() - t < 5000, `ended ${Date.now() - t} ms after the channel closed`);
+});
+
+/**
+ * The messages `child` (a reader) sends until its answer is whole: its size, then its parts
+ * (see readProcess.ts's replyParts), with the answer put together. Ends early on a message in
+ * another form, which it gives as `other`.
+ */
+function wholeAnswer(child, ms = 30000) {
+  return new Promise((resolve, reject) => {
+    const messages = [];
+    let reply;
+    let got = 0;
+    const timer = setTimeout(() => reject(new Error(`no whole answer after ${ms} ms: ${JSON.stringify(messages.map((m) => Object.keys(m)))}`)), ms);
+    child.on("message", (m) => {
+      messages.push(m);
+      if (Number.isInteger(m.replyBytes) && !reply) reply = new Uint8Array(m.replyBytes);
+      else if (m.part instanceof Uint8Array && reply) reply.set(m.part, (got += m.part.byteLength) - m.part.byteLength);
+      else {
+        clearTimeout(timer);
+        resolve({ messages, other: m });
+        return;
+      }
+      if (reply && got === reply.length) {
+        clearTimeout(timer);
+        resolve({ messages, reply });
+      }
+    });
+  });
+}
+
+test("the reader sends its answer in parts of 256 KB at most, so no read of the channel needs room for the whole answer", async () => {
+  // Node 26.14 reads a channel into a buffer it keeps until a later read does not fit in it, and
+  // on Windows makes that buffer as large as the message being read. An answer sent as one
+  // message stayed in the host's memory, as large as the answer, after the file was open (CI,
+  // Windows: 16 MB and 48 MB in the two tests above).
+  const reader = path.join(repo, "dist", "workbookReader.js");
+  const child = fork(reader, ["--sheet-editor-reader"], { serialization: "advanced", stdio: ["ignore", "ignore", "ignore", "ipc"], env: { ELECTRON_RUN_AS_NODE: "1" } });
+  const exited = new Promise((r) => child.once("exit", r));
+  const answer = wholeAnswer(child);
+  child.send({ bytes: books.sharedForm("upperSI", 400), fileType: "xlsx", heapMb: 1024, replyMb: 16, deadlineMs: 60000 });
+  const { messages, reply, other } = await answer;
+  child.disconnect();
+  await exited;
+  // Not assert.equal: its error for an answer of a few MB takes gigabytes to make.
+  assert.ok(other === undefined, `it sent ${JSON.stringify(Object.keys(other ?? {}))} where a part of its answer belongs`);
+  assert.ok(reply.length > 3 * MB, `an answer of ${reply.length} bytes`);
+  const largest = Math.max(...messages.map((m) => require("v8").serialize(m).length));
+  assert.ok(largest <= 256 * 1024 + 64, `its largest message is ${largest} bytes`);
+  assert.equal(messages.length, 1 + Math.ceil(reply.length / (256 * 1024)));
+  const sent = wb.readerAnswer({ reply }, 16).sent;
+  assert.ok(sent, "the parts make its answer");
+  // The row of the formula and the 400 that share it.
+  assert.equal(wb.receivedModel(sent, new Uint8Array(4)).sheets[0].cells.length, 401);
+});
+
+test("the host takes the answer's size, then its parts up to that size, and refuses parts in any other order", () => {
+  const { serialize } = require("v8");
+  const whole = serialize({ model: { fileType: "xls", sheets: [{ name: "S", cells: [["a"]], editable: true }] }, strings: [] });
+  /** What the host makes of `messages`: the first answer, or undefined while it waits for more. */
+  const take = (messages, replyMb = 1) => {
+    const parts = wb.replyParts(replyMb);
+    for (const m of messages) {
+      const answer = parts(m);
+      if (answer !== undefined) return answer;
+    }
+    return undefined;
+  };
+  const fine = take([{ replyBytes: whole.length }, { part: whole.subarray(0, 10) }, { part: whole.subarray(10) }]);
+  assert.deepEqual(wb.receivedModel(fine.sent, new Uint8Array(4)).sheets[0].cells, [["a"]]);
+  assert.equal(take([{ replyBytes: whole.length }, { part: whole.subarray(0, 10) }]), undefined, "not whole yet");
+  assert.deepEqual(take([{ limit: "heap" }]), { limit: "heap" });
+  const cases = {
+    "not an object": [5],
+    "the whole answer in one message": [{ reply: whole }],
+    "a part before the size": [{ part: whole }],
+    "a second size": [{ replyBytes: whole.length }, { replyBytes: whole.length }],
+    "a size that is not a count": [{ replyBytes: 1.5 }],
+    "a size of 0": [{ replyBytes: 0 }],
+    "a part that is not bytes": [{ replyBytes: 4 }, { part: "abcd" }],
+    "an empty part": [{ replyBytes: 4 }, { part: new Uint8Array(0) }],
+    "parts past the size": [{ replyBytes: 4 }, { part: whole }],
+  };
+  for (const [what, messages] of Object.entries(cases)) assert.match(take(messages)?.error ?? "(taken)", UNREADABLE, what);
+  // A size over the reply limit is refused when it is given, before the host makes room for it.
+  assert.match(take([{ replyBytes: 3 * MB }]).error, /more than the reply limit/);
 });
 
 test("300 small reads in a row all read", async () => {

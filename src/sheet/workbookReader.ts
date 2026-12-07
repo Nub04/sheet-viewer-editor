@@ -7,6 +7,9 @@
 // read reaches that limit, the thread is ended, or this whole process if V8 ends it, and the
 // host says the file is too large either way. The thread is ended before its answer is sent on.
 //
+// The answer goes in parts of REPLY_PART_BYTES, each sent once the one before is written, after
+// its size (see replyParts in readProcess.ts).
+//
 // After its answer the process waits for the host to close the channel, so the host has the
 // answer before it sees the exit. When the channel closes, before, during or after the read,
 // the process ends at once: with SIGKILL to itself, not process.exit, which first waits for
@@ -16,7 +19,7 @@
 import * as path from "path";
 import { isMainThread, Worker } from "worker_threads";
 import { serialize } from "v8";
-import { READER_ARG } from "./readProcess";
+import { READER_ARG, REPLY_PART_BYTES } from "./readProcess";
 
 /** Ends this process now, its threads too. */
 function end(): void {
@@ -29,6 +32,15 @@ function end(): void {
 
 if (isMainThread && process.argv.includes(READER_ARG) && process.send) {
   const send = process.send.bind(process);
+  const sendReply = (reply: Uint8Array) => {
+    let at = 0;
+    const next = (err: Error | null) => {
+      if (err || at >= reply.byteLength) return;
+      const part = reply.subarray(at, (at += REPLY_PART_BYTES));
+      send({ part }, undefined, undefined, next);
+    };
+    send({ replyBytes: reply.byteLength }, undefined, undefined, next);
+  };
   // The host went away, or closed the channel: nothing is left to read or answer for.
   process.on("disconnect", end);
   process.once("message", (job: { bytes: Uint8Array; fileType: string; heapMb: number; replyMb: number; deadlineMs?: number }) => {
@@ -39,21 +51,19 @@ if (isMainThread && process.argv.includes(READER_ARG) && process.send) {
     });
     // The thread's first word is the answer: its message, its error, or its exit.
     let answered = false;
-    const answer = (message: object) => {
-      if (answered) return;
-      answered = true;
-      send(message);
-    };
+    const first = () => !answered && (answered = true);
     reader.once("message", (reply: Uint8Array) => {
-      if (answered) return;
-      answered = true;
+      if (!first()) return;
       // The answer is all this process holds now: end the thread and its heap first.
-      void reader.terminate().then(() => send({ reply }));
+      void reader.terminate().then(() => sendReply(reply));
     });
     reader.once("error", (err: Error & { code?: string }) => {
-      if (err.code === "ERR_WORKER_OUT_OF_MEMORY") answer({ limit: "heap" });
-      else answer({ reply: serialize({ error: `Sheet Editor could not read this file: ${err.message}` }) });
+      if (!first()) return;
+      if (err.code === "ERR_WORKER_OUT_OF_MEMORY") send({ limit: "heap" });
+      else sendReply(serialize({ error: `Sheet Editor could not read this file: ${err.message}` }));
     });
-    reader.once("exit", (code) => answer({ reply: serialize({ error: `Sheet Editor could not read this file: its reader stopped (exit code ${code}).` }) }));
+    reader.once("exit", (code) => {
+      if (first()) sendReply(serialize({ error: `Sheet Editor could not read this file: its reader stopped (exit code ${code}).` }));
+    });
   });
 }

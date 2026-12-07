@@ -57,14 +57,24 @@ const MB = 1024 * 1024;
 const REPLY_HEADROOM = 1024 * 1024;
 
 /**
- * What a message from the reader says: the model it sent, that its read reached the heap limit
- * or the model the reply limit, or the error it gives. The reader sends `{ limit: "heap" }`, or
- * `{ reply }` with a v8-serialized `{ model, strings }`, `{ error }` or `{ replyOver: true }`.
+ * The most bytes of its answer the reader sends in one message. Node 26.14 reads a channel into
+ * a buffer it keeps until a later read does not fit in it, and on Windows makes that buffer as
+ * large as the message being read: an answer sent as one message stayed in the host's memory,
+ * as large as the answer, for as long as the host ran.
+ */
+export const REPLY_PART_BYTES = 256 * 1024;
+
+const unreadable = (why: string) => ({ error: `Sheet Editor could not read this file: its reader's answer could not be read (${why}).` });
+
+/**
+ * What the reader's answer says: the model it sent, that its read reached the heap limit or the
+ * model the reply limit, or the error it gives. The answer is `{ limit: "heap" }`, or, put
+ * together by replyParts, `{ reply }` with a v8-serialized `{ model, strings }`, `{ error }` or
+ * `{ replyOver: true }`.
  * The form is checked here and the model's in receivedModel (workbook.ts): only a reader that
  * does not run the extension's own code could send another, so this is cheap, not complete.
  */
-export function readerAnswer(message: unknown, replyMb: number): { sent: SentModel } | { limit: "heap" | "reply" } | { error: string } {
-  const unreadable = (why: string) => ({ error: `Sheet Editor could not read this file: its reader's answer could not be read (${why}).` });
+export function readerAnswer(message: unknown, replyMb: number): ReaderAnswer {
   if (typeof message !== "object" || message === null) return unreadable("it is not an object");
   if ((message as { limit?: unknown }).limit === "heap") return { limit: "heap" };
   const bytes = (message as { reply?: unknown }).reply;
@@ -81,6 +91,43 @@ export function readerAnswer(message: unknown, replyMb: number): { sent: SentMod
   if ("replyOver" in reply) return { limit: "reply" };
   if ("error" in reply && typeof reply.error === "string") return { error: reply.error };
   return unreadable("it holds no model and no error");
+}
+
+type ReaderAnswer = { sent: SentModel } | { limit: "heap" | "reply" } | { error: string };
+
+/**
+ * Puts the reader's answer together. The reader sends `{ limit: "heap" }` alone, or
+ * `{ replyBytes }`, the size of its serialized answer, then the answer in order in `{ part }`s
+ * of at most REPLY_PART_BYTES. The function this gives takes each message and gives what
+ * readerAnswer makes of the whole answer once its last part is in, undefined before. A size
+ * over the reply limit is refused when it is given, before room is made for it.
+ */
+export function replyParts(replyMb: number): (message: unknown) => ReaderAnswer | undefined {
+  let reply: Uint8Array | undefined;
+  let got = 0;
+  return (message) => {
+    if (typeof message !== "object" || message === null) return unreadable("it is not an object");
+    if ((message as { limit?: unknown }).limit === "heap") return { limit: "heap" };
+    const size = (message as { replyBytes?: unknown }).replyBytes;
+    if (size !== undefined) {
+      if (reply) return unreadable("it gave its size twice");
+      if (typeof size !== "number" || !Number.isInteger(size) || size < 1) return unreadable("its size is not a count of bytes");
+      if (size > replyMb * MB + REPLY_HEADROOM) return unreadable(`it is ${countText(size)} bytes, more than the reply limit`);
+      // Not filled with zeros: it is read only once each of its bytes is written.
+      reply = Buffer.allocUnsafeSlow(size);
+      return undefined;
+    }
+    const part = (message as { part?: unknown }).part;
+    if (!(part instanceof Uint8Array)) return unreadable("it holds no part of an answer");
+    if (!reply) return unreadable("a part came before its size");
+    if (part.byteLength === 0 || got + part.byteLength > reply.byteLength) return unreadable("its parts do not come to its size");
+    reply.set(part, got);
+    got += part.byteLength;
+    if (got < reply.byteLength) return undefined;
+    const whole = reply;
+    reply = undefined;
+    return readerAnswer({ reply: whole }, replyMb);
+  };
 }
 
 interface Read {
@@ -340,8 +387,10 @@ function start(read: Read): void {
   // The end of its error output, to tell a heap limit from another failure.
   let stderr = "";
   child.stderr?.on("data", (chunk: Buffer) => (stderr = (stderr + chunk.toString("utf8")).slice(-8192)));
+  const take = replyParts(replyMb);
   child.on("message", (message: unknown) => {
-    const answer = readerAnswer(message, replyMb);
+    const answer = take(message);
+    if (answer === undefined) return;
     if ("sent" in answer) settle(read, answer.sent, true);
     else if ("error" in answer) settle(read, new Error(answer.error), true);
     else if (answer.limit === "reply") settle(read, tooLarge(`its cells and formulas come to more than ${countText(replyMb)} MB`, "reply"), true);

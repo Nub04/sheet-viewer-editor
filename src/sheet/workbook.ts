@@ -32,6 +32,7 @@ export {
   setReadLimits,
   setReadHooks,
   readerAnswer,
+  replyParts,
   ReadCancelled,
   ReadRefused,
   RELEASE_AFTER_KILL_MS,
