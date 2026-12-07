@@ -254,9 +254,9 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     64,000,000 characters of formula text is refused with a message before it is
     read. Each cell that shares a formula counts the formula's length plus 9 for
     each cell reference in it, so a sheet of 1,000,000 rows that all share one
-    formula reaches the limit when that count is more than 64. A part of the
-    workbook that unpacks to more than 512 MB is refused too. `.xls` and `.xlsb`
-    are not checked this way.
+    formula reaches the limit when that count is more than 64. A workbook is also
+    refused when a part unpacks to more than 512 MB, and when its zip could be
+    read in more than one way.
   - A `.tar.gz` that unpacks past 512 MB is not previewed.
   - A zip-based file (workbooks, Word, PowerPoint, EPUB, XMind, `.zip`) whose
     directory claims more entries than the file can hold is refused as damaged.
