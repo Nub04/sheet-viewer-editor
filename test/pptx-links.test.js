@@ -245,6 +245,20 @@ test("a linked OLE object (p:link) in a slide, layout or master is shown as text
   assert.equal(code(pack(oleDeck(null, { shapes: alternate }))), "external-links");
 });
 
+test("a slide in UTF-16, with or without a byte order mark, is read for p:link too", () => {
+  const text = oleDeck('<p:link updateAutomatic="1"/>')["ppt/slides/slide1.xml"];
+  const le = Buffer.from(text, "utf16le");
+  for (const [what, slide] of [
+    ["UTF-16LE with a byte order mark", Buffer.concat([Buffer.from([0xff, 0xfe]), le])],
+    ["UTF-16BE with a byte order mark", Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(le).swap16()])],
+    ["UTF-16LE without one", le],
+  ]) {
+    const parts = oleDeck('<p:link updateAutomatic="1"/>');
+    parts["ppt/slides/slide1.xml"] = new Uint8Array(slide);
+    assert.equal(code(pack(parts)), "external-links", what);
+  }
+});
+
 test("a slide stored under another name, or a notes page, is read for p:link too", () => {
   // The presentation's relationship, not the folder, says which part is a slide.
   const parts = oleDeck('<p:link updateAutomatic="1"/>');

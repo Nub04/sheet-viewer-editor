@@ -244,6 +244,18 @@ test("a directory record with two zip64 extra fields is refused (readers take th
   assert.equal(code(writeZip(deckParts(false), { zip64: "sentinel", directoryExtra: Buffer.from([0x99, 0x99, 0x10, 0x00]) })), "invalid-package");
 });
 
+test("refused, though it may be ordinary: a stored embedded zip whose end record falls in the bytes readers search for the deck's own", () => {
+  // An embedded workbook stored, not deflated, as the last entry: its end record is the second
+  // one in the last 65,557 bytes, which readers that take the first one found would use.
+  const embedded = zipSync({ "xl/workbook.xml": strToU8("<workbook/>") });
+  const withWorkbook = (opts, after = []) => writeZip([...deckParts(false), ["ppt/embeddings/Microsoft_Excel_Worksheet.xlsx", Buffer.from(embedded)], ...after], opts);
+  assert.equal(code(withWorkbook({ stored: true })), "invalid-package");
+  // Deflated (as the zip writers here write every entry by default), its end record is not in the deck's bytes.
+  assert.equal(code(withWorkbook({})), undefined);
+  // Stored, with more than 65,557 bytes after it, it is out of the bytes searched.
+  assert.equal(code(withWorkbook({ stored: true }, [["ppt/media/image1.png", Buffer.alloc(70_000)]])), undefined);
+});
+
 test("a zip with no entries is refused", () => {
   assert.equal(code(endRecord(0, 0, 0)), "invalid-package");
 });
