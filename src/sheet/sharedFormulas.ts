@@ -1,7 +1,7 @@
 // How much formula text SheetJS would make of a workbook's shared formulas, counted before
 // it reads the workbook (fix round 1 of the security review of 2026-12-06, finding 2).
 import { inflateSync } from "fflate";
-import { zipDirectory, type ZipDirectoryEntry } from "../zipGuard";
+import { sheetJsReadsAlike, zipDirectory, type ZipDirectoryEntry } from "../zipGuard";
 import { MAX_SHARED_FORMULA_CHARS, MAX_WORKBOOK_PART_BYTES, countText } from "./limits";
 
 /** An <f> start tag, self-closing or not, under any prefix. */
@@ -93,25 +93,47 @@ function entryData(bytes: Uint8Array, entry: ZipDirectoryEntry): Uint8Array | un
 }
 
 /**
+ * The text of a part as SheetJS may read it: its bytes one character each, and, when it starts
+ * with a UTF-16 byte order mark, decoded from UTF-16 and written as UTF-8, as SheetJS does.
+ * SheetJS reads a Buffer as UTF-16BE when its second and third bytes are FE FF.
+ */
+function sheetJsTexts(part: Buffer): Buffer[] {
+  const texts = [part];
+  if (part[0] === 0xff && part[1] === 0xfe) texts.push(Buffer.from(part.toString("utf16le", 2), "utf8"));
+  if ((part[0] === 0xfe && part[1] === 0xff) || (part[1] === 0xfe && part[2] === 0xff)) {
+    const be = Buffer.from(part.subarray(2, 2 + ((part.length - 2) & ~1)));
+    texts.push(Buffer.from(be.swap16().toString("utf16le"), "utf8"));
+  }
+  return texts;
+}
+
+/**
  * Throws, before SheetJS reads the .xlsx or .xlsm `bytes`, when its shared formulas would
  * expand to more than MAX_SHARED_FORMULA_CHARS characters. Every zip entry is read, one at a
  * time and duplicates included, since SheetJS finds a sheet through the workbook's
  * relationships under any name. Also throws for an entry that unpacks to more than
  * MAX_WORKBOOK_PART_BYTES, or that does not hold the size its record declares (SheetJS
- * reads the whole entry, fflate cuts it at that size).
+ * reads the whole entry, fflate cuts it at that size), and for a zip that SheetJS's own zip
+ * reader would read differently from fflate (see sheetJsReadsAlike), since this reads the
+ * entries fflate finds.
  */
 export function checkSharedFormulas(bytes: Uint8Array): void {
   let total = 0;
-  for (const entry of zipDirectory(bytes)) {
+  const entries = zipDirectory(bytes);
+  if (!sheetJsReadsAlike(bytes, entries)) throw new Error("This file is damaged: zip readers would find different parts in it.");
+  for (const entry of entries) {
     if (entry.originalSize > MAX_WORKBOOK_PART_BYTES) {
       throw new Error(`Sheet Editor cannot open this workbook: one of its parts unpacks to more than ${MAX_WORKBOOK_PART_BYTES / 1024 / 1024} MB.`);
     }
     const data = entryData(bytes, entry);
     if (!data) throw new Error("This file is damaged: one of its parts does not hold the size its zip entry declares.");
-    const buffer = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-    // Most parts have no master: SheetJS needs t="shared" in its element.
-    if (buffer.indexOf('t="shared"', 0, "latin1") === -1) continue;
-    total += sharedFormulaChars(buffer.toString("latin1"));
+    let most = 0;
+    for (const text of sheetJsTexts(Buffer.from(data.buffer, data.byteOffset, data.byteLength))) {
+      // Most parts have no master: SheetJS needs t="shared" in its element.
+      if (text.indexOf('t="shared"', 0, "latin1") === -1) continue;
+      most = Math.max(most, sharedFormulaChars(text.toString("latin1")));
+    }
+    total += most;
     if (total > MAX_SHARED_FORMULA_CHARS) {
       throw new Error(
         `Sheet Editor cannot open this workbook: its shared formulas would expand to more than ${countText(MAX_SHARED_FORMULA_CHARS)} characters of formula text, and reading that takes too much memory.`,

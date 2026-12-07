@@ -130,4 +130,78 @@ function writeZip(parts, opts = {}) {
   return Buffer.concat([...local, cd, ...tail, end, comment]);
 }
 
-module.exports = { writeZip, extraField, u64s };
+/**
+ * Zip entries whose local headers and directory records are given field by field, so a test
+ * can make them disagree. Each entry: { name, data (the bytes after the local header), method,
+ * cdMethod (default method), flags, local: [compressed, original], cd: [compressed, original],
+ * localExtra, cdExtra, after (bytes after the data, such as a data descriptor) }.
+ * Returns the entries and their directory, and where the directory is, without an end record.
+ */
+function rawEntries(entries) {
+  const local = [];
+  const records = [];
+  let at = 0;
+  for (const e of entries) {
+    const name = Buffer.from(e.name, "latin1");
+    const lextra = e.localExtra ?? Buffer.alloc(0);
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(e.flags ?? 0, 6);
+    lh.writeUInt16LE(e.method, 8);
+    lh.writeUInt32LE(e.local[0], 18);
+    lh.writeUInt32LE(e.local[1], 22);
+    lh.writeUInt16LE(name.length, 26);
+    lh.writeUInt16LE(lextra.length, 28);
+    const entry = Buffer.concat([lh, name, lextra, e.data, e.after ?? Buffer.alloc(0)]);
+    const cextra = e.cdExtra ?? Buffer.alloc(0);
+    const cr = Buffer.alloc(46);
+    cr.writeUInt32LE(0x02014b50, 0);
+    cr.writeUInt16LE(20, 4);
+    cr.writeUInt16LE(20, 6);
+    cr.writeUInt16LE(e.flags ?? 0, 8);
+    cr.writeUInt16LE(e.cdMethod ?? e.method, 10);
+    cr.writeUInt32LE(e.cd[0], 20);
+    cr.writeUInt32LE(e.cd[1], 24);
+    cr.writeUInt16LE(name.length, 28);
+    cr.writeUInt16LE(cextra.length, 30);
+    cr.writeUInt32LE(at, 42);
+    records.push(Buffer.concat([cr, name, cextra]));
+    local.push(entry);
+    at += entry.length;
+  }
+  const cd = Buffer.concat(records);
+  return { body: Buffer.concat([...local, cd]), cdOff: at, cdSize: cd.length, count: entries.length };
+}
+
+/** An end record for a directory of `count` records, `cdSize` bytes at `cdOff`, then its comment. */
+function endRecord({ count, cdSize, cdOff }, comment = Buffer.alloc(0)) {
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(count, 8);
+  end.writeUInt16LE(count, 10);
+  end.writeUInt32LE(cdSize, 12);
+  end.writeUInt32LE(cdOff, 16);
+  end.writeUInt16LE(comment.length, 20);
+  return Buffer.concat([end, comment]);
+}
+
+/** A zip64 end record for that directory at `at`, and the locator that points to it. */
+function zip64Tail({ count, cdSize, cdOff }, at) {
+  const rec = Buffer.alloc(56);
+  rec.writeUInt32LE(0x06064b50, 0);
+  rec.writeBigUInt64LE(44n, 4);
+  rec.writeUInt16LE(45, 12);
+  rec.writeUInt16LE(45, 14);
+  rec.writeBigUInt64LE(BigInt(count), 24);
+  rec.writeBigUInt64LE(BigInt(count), 32);
+  rec.writeBigUInt64LE(BigInt(cdSize), 40);
+  rec.writeBigUInt64LE(BigInt(cdOff), 48);
+  const loc = Buffer.alloc(20);
+  loc.writeUInt32LE(0x07064b50, 0);
+  loc.writeBigUInt64LE(BigInt(at), 8);
+  loc.writeUInt32LE(1, 16);
+  return Buffer.concat([rec, loc]);
+}
+
+module.exports = { writeZip, extraField, u64s, rawEntries, endRecord, zip64Tail };

@@ -124,6 +124,66 @@ export function zipDirectory(bytes: Uint8Array): ZipDirectoryEntry[] {
   return out;
 }
 
+/**
+ * The sizes in the last zip64 field among the extra fields of `length` bytes at `start`, as
+ * SheetJS reads them: uncompressed size first, then compressed, whatever the record holds, and
+ * a byte past the extra fields read as 0.
+ */
+function sheetJsZip64Sizes(d: Uint8Array, start: number, length: number): { original: number; compressed: number } | undefined {
+  const end = Math.min(start + length, d.length);
+  const byte = (at: number): number => (at < end ? d[at] : 0);
+  const u32 = (at: number): number => (byte(at) | (byte(at + 1) << 8) | (byte(at + 2) << 16) | (byte(at + 3) << 24)) >>> 0;
+  let sizes: { original: number; compressed: number } | undefined;
+  for (let at = start; at <= end - 4; at += 4 + b2(d, at + 2)) {
+    if (b2(d, at) !== 1) continue;
+    const q = at + 4;
+    sizes = { original: u32(q + 4) * 4294967296 + u32(q), compressed: u32(q + 12) * 4294967296 + u32(q + 8) };
+  }
+  return sizes;
+}
+
+/**
+ * Whether the zip reader inside SheetJS (parse_zip in xlsx 0.20.3) reads the same data as
+ * zipDirectory's `entries`: as many entries, in the same order, each starting at the same place
+ * with the same method, a stored one for the same length, and a deflated one inflated whole.
+ * The two readers differ: SheetJS takes the last end record signature from 4 bytes before the
+ * end of the file, ignores zip64 records, takes a zip64 field's sizes whenever there is one, and
+ * reads the method, and a stored entry's size, from the local header. A deflated entry it
+ * inflates to the end of its stream, cut at the local header's size when that is not 0.
+ */
+export function sheetJsReadsAlike(bytes: Uint8Array, entries: readonly ZipDirectoryEntry[]): boolean {
+  const len = bytes.length;
+  let e = len - 4;
+  while (e >= 0 && b4(bytes, e) !== SIG_END) --e;
+  if (e < 0 || e + 20 > len || b2(bytes, e + 8) !== entries.length) return false;
+  let p = b4(bytes, e + 16);
+  for (const entry of entries) {
+    if (p + 46 > len) return false;
+    const nameLength = b2(bytes, p + 28);
+    const extraLength = b2(bytes, p + 30);
+    const offset = b4(bytes, p + 42);
+    const wide = sheetJsZip64Sizes(bytes, p + 46 + nameLength, extraLength);
+    p += 46 + nameLength + extraLength + b2(bytes, p + 32);
+    if (offset + 30 > len) return false;
+    const method = b2(bytes, offset + 8);
+    let compressed = b4(bytes, offset + 18);
+    let original = b4(bytes, offset + 22);
+    const localName = b2(bytes, offset + 26);
+    const localExtra = b2(bytes, offset + 28);
+    if (localExtra) {
+      // The local zip64 field, then the directory's, as SheetJS overrides them.
+      for (const sizes of [sheetJsZip64Sizes(bytes, offset + 30 + localName, localExtra), wide]) {
+        if (sizes?.original) original = sizes.original;
+        if (sizes?.compressed) compressed = sizes.compressed;
+      }
+    }
+    if (method !== entry.compression || offset + 30 + localName + localExtra !== entry.dataStart) return false;
+    if (method === 0 && compressed !== entry.compressedSize) return false;
+    if (method === 8 && original !== 0 && original !== entry.originalSize) return false;
+  }
+  return true;
+}
+
 /** fflate's unzipSync, after checkZipDirectory. */
 export function unzipSync(bytes: Uint8Array, opts?: UnzipOptions): Unzipped {
   checkZipDirectory(bytes);

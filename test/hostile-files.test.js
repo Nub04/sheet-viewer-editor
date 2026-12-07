@@ -621,6 +621,7 @@ test("2a, fix round 1 item 5: a workbook with no truncated sheet still takes edi
 
 const shared = loadTs("src/sheet/sharedFormulas.ts");
 const SHARED_REFUSED = /^Sheet Editor cannot open this workbook: its shared formulas would expand to more than 64,000,000 characters of formula text/;
+const ZIP_TWO_WAYS = /^This file is damaged: zip readers would find different parts in it\.$/;
 const sharedDep = (r) => `<c r="A${r}" t="str"><f t="shared" si="0"/><v>v</v></c>`;
 /** Sheet XML: `master` in A1, shared to rows first .. first + count - 1, each cell given by `dependent(r)`. */
 function sharedSheet(count, master, dependent = sharedDep, first = 2) {
@@ -725,12 +726,22 @@ test("item 4: a part whose declared size is not its real size, or over 512 MB, i
     throw new Error("no record");
   };
   const at = record();
+  const local = view.getUint32(at + 42, true);
   const real = view.getUint32(at + 24, true);
+  // The size in the directory record, and in the local header unless `directoryOnly`.
+  const declare = (size, directoryOnly = false) => {
+    view.setUint32(at + 24, size, true);
+    if (!directoryOnly) view.setUint32(local + 22, size, true);
+  };
   // Declared smaller than its data: fflate would cut it there and miss the dependents after.
-  view.setUint32(at + 24, real - 40, true);
+  declare(real - 40);
   assert.throws(() => wb.parseModel(bytes, "xlsx"), { message: /^This file is damaged: one of its parts does not hold the size its zip entry declares\.$/ });
-  view.setUint32(at + 24, 600 * 1024 * 1024, true);
+  declare(600 * 1024 * 1024);
   assert.throws(() => wb.parseModel(bytes, "xlsx"), { message: /^Sheet Editor cannot open this workbook: one of its parts unpacks to more than 512 MB\.$/ });
+  // In the directory record only: SheetJS would cut the part at the local header's size instead.
+  declare(real);
+  declare(real - 40, true);
+  assert.throws(() => wb.parseModel(bytes, "xlsx"), { message: ZIP_TWO_WAYS });
 });
 
 test("item 4: ordinary workbooks with shared formulas open as before", () => {
@@ -749,6 +760,160 @@ test("item 4: ordinary workbooks with shared formulas open as before", () => {
   // Measured: see the comment on MAX_SHARED_FORMULA_CHARS.
   assert.ok(ms < 10000, `took ${ms} ms`);
   assert.ok(grewMb < 700, `peak memory grew by ${Math.round(grewMb)} MB`);
+});
+
+// ---------------------------------------------------------------------------
+// Fix round 1, item 4, the zip. The scan reads the zip as fflate does, but SheetJS has its own
+// zip reader: it takes the last end record signature down to the file's last 4 bytes, ignores
+// zip64 records, and reads each entry's method, and a stored entry's size, from its local
+// header. A workbook those two read differently is refused, so the scan sees what SheetJS reads.
+
+const { rawEntries, endRecord, zip64Tail, extraField, u64s, writeZip } = require("./helpers/zip-writer.js");
+const REFUSED_ANY = new RegExp(`${SHARED_REFUSED.source}|${ZIP_TWO_WAYS.source}`);
+const SHEET_PART = "xl/worksheets/sheet1.xml";
+const hostileParts = () => unzipSync(xlsxWith(sharedSheet(49999, textMaster(9006))));
+const cleanParts = () => unzipSync(xlsxWith(wholeSheet([[1, inline("A1", "a")]])));
+/** Deflated entries for `parts`; `change[name](raw, data)` gives the fields to replace. */
+function entriesOf(parts, change = {}) {
+  return Object.entries(parts).map(([name, raw]) => {
+    const data = Z.deflateRawSync(raw);
+    return { name, data, method: 8, local: [data.length, raw.length], cd: [data.length, raw.length], ...(change[name]?.(Buffer.from(raw), data) ?? {}) };
+  });
+}
+const zipOf = (entries, comment) => {
+  const z = rawEntries(entries);
+  return Buffer.concat([z.body, endRecord(z, comment)]);
+};
+/** `zip` (from rawEntries) placed `delta` bytes into a file: each local header offset moved. */
+function moved(zip, delta) {
+  const body = Buffer.from(zip.body);
+  for (let o = zip.cdOff, i = 0; i < zip.count; i++) {
+    body.writeUInt32LE(body.readUInt32LE(o + 42) + delta, o + 42);
+    o += 46 + body.readUInt16LE(o + 28) + body.readUInt16LE(o + 30) + body.readUInt16LE(o + 32);
+  }
+  return { ...zip, body, cdOff: zip.cdOff + delta };
+}
+/** A signed data descriptor. */
+function descriptor(compressed, original) {
+  const d = Buffer.alloc(16);
+  d.writeUInt32LE(0x08074b50, 0);
+  d.writeUInt32LE(compressed, 8);
+  d.writeUInt32LE(original, 12);
+  return d;
+}
+function refusedFresh(bytes, what) {
+  const { error, ms, grewMb } = inFreshProcess(bytes, WORKBOOK, 'wb.parseModel(bytes, "xlsx");');
+  assert.match(error ?? "(opened)", REFUSED_ANY, what);
+  assert.ok(ms < 1000, `${what}: took ${ms} ms`);
+  assert.ok(grewMb < 100, `${what}: peak memory grew by ${Math.round(grewMb)} MB`);
+}
+
+test("item 4, zip: two directories, the hostile sheet behind the 32-bit end record and a clean one behind a zip64 locator, is refused in either order", () => {
+  const twoDirectories = (first, second) => {
+    const a = rawEntries(entriesOf(first));
+    const b = moved(rawEntries(entriesOf(second)), a.body.length);
+    return Buffer.concat([a.body, b.body, zip64Tail(b, a.body.length + b.body.length), endRecord(a)]);
+  };
+  // fflate follows the locator and reads the clean one; SheetJS ignores it and reads the other.
+  refusedFresh(twoDirectories(hostileParts(), cleanParts()), "hostile behind the end record");
+  refusedFresh(twoDirectories(cleanParts(), hostileParts()), "hostile behind the zip64 locator");
+});
+
+test("item 4, zip: an end record signature in the last bytes of the comment, which only SheetJS finds, is refused", () => {
+  const a = rawEntries(entriesOf(hostileParts()));
+  const b = moved(rawEntries(entriesOf(cleanParts())), a.body.length);
+  // The 20 bytes of an end record that SheetJS reads (never the comment length), as the comment.
+  refusedFresh(Buffer.concat([a.body, b.body, endRecord(b, endRecord(a).subarray(0, 20))]), "end record in the comment");
+});
+
+test("item 4, zip: a sheet the directory calls stored but its local header deflated is refused", () => {
+  // fflate reads the compressed bytes as they are; SheetJS inflates them. The signed data
+  // descriptor repeats the directory's sizes, so SheetJS finds nothing to complain about.
+  const bytes = zipOf(
+    entriesOf(hostileParts(), {
+      [SHEET_PART]: (raw, data) => ({ flags: 8, cdMethod: 0, local: [0, 0], cd: [data.length, data.length], after: descriptor(data.length, data.length) }),
+    }),
+  );
+  refusedFresh(bytes, "stored in the directory, deflated in the local header");
+});
+
+test("item 4, zip: a stored sheet whose local header, or a zip64 field fflate skips, gives SheetJS more bytes than the directory gives fflate, is refused", () => {
+  const n = 20; // the first 20 bytes of the sheet hold no formula
+  const longerLocal = zipOf(
+    entriesOf(hostileParts(), {
+      [SHEET_PART]: (raw) => ({ data: raw, method: 0, flags: 8, local: [raw.length, raw.length], cd: [n, n], after: descriptor(n, n) }),
+    }),
+  );
+  refusedFresh(longerLocal, "larger size in the local header");
+  // Without a zip64 record fflate never reads zip64 fields; SheetJS reads them whenever they are there.
+  const zip64Field = zipOf(
+    entriesOf(hostileParts(), {
+      [SHEET_PART]: (raw) => ({
+        data: raw,
+        method: 0,
+        local: [n, n],
+        cd: [n, n],
+        cdExtra: extraField(1, u64s([raw.length, raw.length])),
+        localExtra: extraField(0x5455, Buffer.from([1, 0, 0, 0, 0])),
+      }),
+    }),
+  );
+  refusedFresh(zip64Field, "zip64 field in a zip without zip64");
+});
+
+test("item 4, zip: a sheet in UTF-16, which SheetJS decodes by its byte order mark, is counted too", () => {
+  const text = strFromU8(hostileParts()[SHEET_PART]);
+  const le = Buffer.from(text, "utf16le");
+  const be = Buffer.from(le).swap16();
+  for (const [what, sheet] of [
+    ["UTF-16LE", Buffer.concat([Buffer.from([0xff, 0xfe]), le])],
+    ["UTF-16BE", Buffer.concat([Buffer.from([0xfe, 0xff]), be])],
+    // SheetJS reads a Buffer as UTF-16BE when its second and third bytes are FE FF; a part it
+    // holds as another array type, when its first two are. In Node the first form opened at
+    // 0.6 GB; the second, read the other way, showed no rows. Both are counted.
+    ["UTF-16BE from the second byte", Buffer.concat([Buffer.from([0x20, 0xfe, 0xff, 0xfe]), be])],
+  ]) {
+    const parts = hostileParts();
+    parts[SHEET_PART] = sheet;
+    refusedFresh(zipSync(parts), what);
+  }
+});
+
+test("item 4, zip: workbooks that ordinary zip writers produce still open", async () => {
+  const sheet = sharedSheet(9, "B1*2", (r) => `<c r="A${r}"><f t="shared" si="0"/><v>1</v></c>`);
+  const parts = Object.entries(unzipSync(xlsxWith(sheet)));
+  const opens = (bytes, what) => {
+    let cells;
+    assert.doesNotThrow(() => (cells = wb.parseModel(new Uint8Array(bytes), "xlsx").sheets[0].cells), what);
+    assert.equal(cells[9][0], "=B10*2", what);
+  };
+  opens(xlsxWith(sheet), "fflate, deflated");
+  opens(zipSync(Object.fromEntries(parts), { level: 0 }), "fflate, stored");
+  for (const descriptor of ["signed", "bare"]) opens(writeZip(parts, { descriptor }), `deflated with ${descriptor} data descriptors`);
+  opens(writeZip(parts, { zip64: "equal" }), "zip64 record and locator that repeat the 32-bit values");
+  opens(writeZip(parts, { extras: true, comment: "a comment" }), "timestamp fields and an archive comment");
+  opens(writeZip(parts, { order: parts.map((_, i) => parts.length - 1 - i) }), "directory order unlike the entry order");
+  opens(writeZip(parts, { stored: true }), "stored, written field by field");
+  const JSZip = require("jszip");
+  for (const streamFiles of [false, true]) {
+    const zip = new JSZip();
+    for (const [name, data] of parts) zip.file(name, data);
+    opens(await zip.generateAsync({ type: "uint8array", compression: "DEFLATE", streamFiles }), `jszip, streamFiles ${streamFiles}`);
+  }
+});
+
+test("item 4, zip: the layouts refused that SheetJS could not read before either", () => {
+  const XLSX = require("xlsx");
+  const parts = Object.entries(unzipSync(xlsxWith(wholeSheet([[1, inline("A1", "a")]]))));
+  for (const [what, bytes] of [
+    // SheetJS takes the 0xFFFFFFFF directory offset as it is.
+    ["zip64 with 0xFFFF / 0xFFFFFFFF in the end record", writeZip(parts, { zip64: "sentinel" })],
+    // SheetJS reads a stored entry's size from its local header, which is 0 here.
+    ["stored entries with data descriptors", writeZip(parts, { stored: true, descriptor: "signed" })],
+  ]) {
+    assert.throws(() => XLSX.read(new Uint8Array(bytes), { type: "array" }), undefined, `SheetJS reads ${what}`);
+    assert.throws(() => wb.parseModel(new Uint8Array(bytes), "xlsx"), { message: ZIP_TWO_WAYS }, what);
+  }
 });
 
 module.exports = { zip64CountBomb, timed };
