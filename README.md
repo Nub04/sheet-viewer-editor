@@ -231,9 +231,10 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   online video, decks with ActiveX controls or an Office add-in, and decks with
   an object linked (not embedded) on a slide, layout or master; a deck with an
   embedded object still opens. A deck whose zip could be read in more than one
-  way, for example with two central directories or with data before or after the
-  zip, counts as unreadable, and so does a part name with `.`, `..` or empty path
-  segments. Hyperlinks are allowed, since PowerPoint follows them only on a
+  way, for example with two central directories, with data before or between its
+  entries, or with more than 16 bytes after it, counts as unreadable, and so do
+  an encrypted part, a part whose data does not match its checksum, and a part
+  name with `.`, `..` or empty path segments. Hyperlinks are allowed, since PowerPoint follows them only on a
   click. A deck is opened in PowerPoint only after PowerPoint reports that macros
   are off; otherwise its slide text is shown.
 - **Size limits:** these stop a small file from making the extension hold
@@ -250,13 +251,33 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     Both are kept unchanged when you save.
   - A shared formula longer than Excel's 8,192 characters is not expanded for
     the cells that share it; they show the formula text the `xlsx` library reads.
-  - An `.xlsx` or `.xlsm` whose shared formulas would expand to more than
-    64,000,000 characters of formula text is refused with a message before it is
-    read. Each cell that shares a formula counts the formula's length plus 9 for
-    each cell reference in it, so a sheet of 1,000,000 rows that all share one
-    formula reaches the limit when that count is more than 64. A workbook is also
-    refused when a part unpacks to more than 512 MB, and when its zip could be
-    read in more than one way.
+  - The `xlsx` library reads `.xlsx`, `.xlsm`, `.xlsb`, `.xls` and `.ods` files
+    in a separate process, one file at a time, never in the extension host.
+    That process may take 120 seconds. Its memory limit is a quarter of the
+    machine's memory, between 1,024 MB and 3,072 MB. On Windows and Linux it is
+    also at most half of the memory available when the read starts (on Windows
+    the available physical memory, on Linux `MemAvailable`). On macOS available
+    memory is not read, so the limit is the quarter: 3,072 MB on a Mac with
+    16 GB. What the process sends back may come to at most 256 MB. A file that
+    needs more is refused with a message, and the file is unchanged. A sheet of
+    880,000 rows of 20 columns of numbers opened with a memory limit of 2,048 MB
+    and not with 1,536 MB. So it opens on a machine with 8 GB or more while at
+    least 4 GB are available, and on Windows or Linux it is refused while only
+    3 GB are available, with a message that says it needs more memory than is
+    free right now.
+  - The `xlsx` library can make far more of a file than the file holds: it
+    copies a shared formula into every cell that shares it. Such a file is not
+    refused as such. If it fits in the limits above it opens, and if not it is
+    refused. The extension host keeps running while the file is read. Measured
+    on one machine: a file built to come just under the 256 MB limit made the
+    extension host's memory peak about 820 MB higher while it took in the
+    result, about 0.4 seconds, and the open file kept about 260 MB of heap.
+    With that limit, this is about the most such a file can add. A sheet of
+    1,000,000 rows of four columns adds more: a peak about 1,090 MB higher.
+  - Before the library reads a workbook, the workbook is refused when a part
+    unpacks to more than 512 MB, when its parts together unpack to more than
+    1,024 MB, when a part does not hold the size its zip entry declares, and
+    when its zip could be read in more than one way.
   - A `.tar.gz` that unpacks past 512 MB is not previewed.
   - A zip-based file (workbooks, Word, PowerPoint, EPUB, XMind, `.zip`) whose
     directory claims more entries than the file can hold is refused as damaged.
@@ -282,7 +303,20 @@ Bitwise operators alone do not speed up much in JavaScript. The gains come from 
 
 Search matches are stored as one number per cell, `row * width + col`. It is plain arithmetic, not a bit shift, because an Excel address needs 34 bits and JavaScript bit operators work on 32. A test checks a key above 2^32.
 
-A 50,000-row `.xlsx` still peaks near 290 MB of process memory while SheetJS reads it; only about 36 MB of that stays in the JS heap afterwards. These changes were tried and reverted because they made no measurable difference: numeric keys for the formula cache, one shared key string, the SheetJS `cellText` and `cellHTML` options, pre-sized `.mat` rows, and reading the workbook layout before the cells.
+A 50,000-row `.xlsx` still peaks near 290 MB of process memory while SheetJS reads it. Since 0.5.6 that is the reader's own process: the extension host peaks near 134 MB, and about 25 MB stays in its heap while the file is open. These changes were tried and reverted because they made no measurable difference: numeric keys for the formula cache, one shared key string, the SheetJS `cellText` and `cellHTML` options, pre-sized `.mat` rows, and reading the workbook layout before the cells.
+
+### Reading workbooks in a separate process (0.5.6)
+
+From 0.5.6 the `xlsx` library reads workbooks in a process of its own (see Size limits). Median of 5 opens through the editor on the same machine. The peaks are of each process; "together" is the largest sum of the two measured at the same moment.
+
+| File | Open, in the host | Open, own process | Peak, in the host | Peak now: host / reader / together | Host after close, before / now |
+|------|------:|------:|------:|------:|------:|
+| Small `.xlsx` | 17 ms | 132 ms | 79 MB | 76 / 75 / 150 MB | 79 / 76 MB |
+| 50,000 rows | 967 ms | 1,077 ms | 295 MB | 134 / 288 / 387 MB | 266 / 117 MB |
+| 1,000,000 rows, one formula column | 12.5 s | 18.5 s | 1,471 MB | 880 / 1,923 / 2,015 MB | 1,040 / 576 MB |
+| 1,000,000 rows, four columns | 19.7 s | 28.1 s | 2,322 MB | 1,194 / 2,733 / 2,915 MB | 1,640 / 779 MB |
+
+Most of the extra time on the large sheets is the copy of the opened sheet from the reader to the extension host, 79 MB and 109 MB here, which the host takes in at once: it stops for 3 to 4 seconds. Before, it stopped for the whole read.
 
 ## Building from source
 
