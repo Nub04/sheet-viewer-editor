@@ -35,18 +35,20 @@ function isCancelled(err: unknown): boolean {
  * waits, and Cancel, which ends this read (or takes it out of the queue) and no other. Rejects
  * with ReadCancelled when cancelled there or when `signal` aborts.
  */
-async function readWithProgress(uri: vscode.Uri, bytes: Uint8Array, signal: AbortSignal): Promise<Model> {
+async function readWithProgress(uri: vscode.Uri, bytes: Uint8Array, signal: AbortSignal, reload?: ReloadRead): Promise<Model> {
   const name = path.basename(uri.path);
   const own = new AbortController();
   const abort = () => own.abort();
-  if (signal.aborted) own.abort();
-  else signal.addEventListener("abort", abort, { once: true });
+  if (signal.aborted || reload?.replaced.signal.aborted) own.abort();
+  signal.addEventListener("abort", abort, { once: true });
+  reload?.replaced.signal.addEventListener("abort", abort, { once: true });
   let state = "Reading the file.";
   let report: ((message: string) => void) | undefined;
   const reading = workbook().parseModel(bytes, workbook().fileTypeOf(uri.path), {
     signal: own.signal,
     name,
     onState: (s) => {
+      if (s === "reading" && reload) reload.started = true;
       state = s === "reading" ? "Reading the file." : `Waiting for ${s.behind === undefined ? "another file" : `"${s.behind}"`} to be read first.`;
       report?.(state);
     },
@@ -71,7 +73,14 @@ async function readWithProgress(uri: vscode.Uri, bytes: Uint8Array, signal: Abor
     ended = true;
     clearTimeout(timer);
     signal.removeEventListener("abort", abort);
+    reload?.replaced.signal.removeEventListener("abort", abort);
   }
+}
+
+/** A reload's read: aborted through `replaced` when a newer change comes before it starts. */
+interface ReloadRead {
+  replaced: AbortController;
+  started: boolean;
 }
 
 /** Cells one undo or redo step changed, so the webview can patch its copy instead of reloading. */
@@ -148,8 +157,8 @@ export class SheetDocument implements vscode.CustomDocument {
   keptHash: string | undefined;
   /** The version on disk already asked about, so one change asks once. */
   askedHash: string | undefined;
-  /** The version on disk a reload is reading now, so another event for it does not read it again. */
-  readingHash: string | undefined;
+  /** The reload of this document (see diskChanged): whether it runs, and whether it must look at the disk again. */
+  readonly reload: { running: boolean; again: boolean; read?: ReloadRead; failed?: string } = { running: false, again: false };
   /** A version on disk the user declined to save over: later saves of it stop without asking again (auto-save). */
   private declinedHash: string | undefined;
 
@@ -236,10 +245,10 @@ export class SheetDocument implements vscode.CustomDocument {
    * from Disk drop the edits). Rejects, changing nothing, when the bytes do not parse or the
    * document is closed first.
    */
-  async loadFromDisk(bytes: Uint8Array, stamp: number, force = false): Promise<boolean> {
+  async loadFromDisk(bytes: Uint8Array, stamp: number, force = false, reload?: ReloadRead): Promise<boolean> {
     if (!force && this.changes !== stamp) return false;
     const base = this.diskHash;
-    const model = await readWithProgress(this.uri, bytes, this.reads.signal);
+    const model = await readWithProgress(this.uri, bytes, this.reads.signal, reload);
     const now = this.currentEditId();
     if (!force && (this.changes !== stamp || this.diskHash !== base)) return false;
     const hash = hashOf(bytes);
@@ -591,7 +600,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
 
     // Another program (Data Wrangler, Excel, a script) may rewrite the file while it is open here.
     this.open.set(doc.uri.toString(), { doc, panel });
-    const diskSub = watchFile(doc.uri, () => void this.diskChanged(doc, panel));
+    const diskSub = watchFile(doc.uri, () => this.diskChanged(doc, panel));
 
     panel.onDidDispose(() => {
       // Only this panel's entry: another panel may have opened the same file since.
@@ -742,21 +751,47 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
 
   /**
    * The file changed on disk. With no unsaved edits the sheet reloads; with unsaved edits (or an
-   * edit that arrives while the file is read) the user chooses, once per version on disk. A file
-   * that is mid-write or locked is read again once a second later, then the user is told.
+   * edit that arrives while the file is read) the user chooses, once per version on disk. A
+   * version that cannot be read (mid-write or locked) is read again once a second later, then
+   * the user is told; each new version gets its own second try.
    *
-   * A reload that does not load what it read (another reload loaded, the sheet saved, or an
-   * edit came while it read) looks at the disk again, so it ends with the sheet showing what is
-   * on disk, the user asked about it, or told why it was not loaded. The look reads the file and
-   * stops at once when the disk holds what the sheet shows, was asked about or kept over, or
-   * what another reload is reading; only otherwise does it parse. The bound: reads wait for each
-   * other, so a program that keeps writing makes the sheet parse one version after another, one
-   * at a time. Once it stops, a look parses only the last version, and a parse of it fails only
-   * when a load queued before it lands; so after the last write the sheet parses at most once
-   * per reload then waiting, plus once, and then stops.
+   * Each document has one reload at a time. An event while it runs only asks it to look at the
+   * disk again when it ends, and replaces its read if that read still waits behind another
+   * file's (the read is dropped with the file it holds; the look reads the disk afresh). A read
+   * that has started is left to finish: a program that writes the file more often than it can be
+   * read would otherwise keep the sheet from showing any version. Every way a look ends (the
+   * version loaded, not loaded, refused or unreadable) is followed by another look while one
+   * was asked for, and a look that loads always asks for one, so the reload ends with the sheet
+   * showing what is on disk, the user asked about it, or told why it was not loaded.
+   *
+   * The bound: per document, at most one read runs or waits for a reload, and it holds one
+   * version of the file. A look reads the file and stops at once when the disk holds what the
+   * sheet shows, was asked about or kept over; so the version just loaded is not parsed again,
+   * and after the last write the sheet parses at most once more than the read that was running
+   * (none when that read was the last version).
    */
-  async diskChanged(doc: SheetDocument, panel: vscode.WebviewPanel, retry = true): Promise<void> {
+  diskChanged(doc: SheetDocument, panel: vscode.WebviewPanel): void {
+    const reload = doc.reload;
+    reload.again = true;
+    if (reload.read && !reload.read.started) reload.read.replaced.abort();
+    if (reload.running) return;
+    reload.running = true;
+    void (async () => {
+      try {
+        while (reload.again && !doc.isClosed) {
+          reload.again = false;
+          await this.look(doc, panel);
+        }
+      } finally {
+        reload.running = false;
+      }
+    })();
+  }
+
+  /** One look at the disk for diskChanged. */
+  private async look(doc: SheetDocument, panel: vscode.WebviewPanel): Promise<void> {
     const name = path.basename(doc.uri.path);
+    const reload = doc.reload;
     const at = doc.changeStamp();
     let bytes: Uint8Array;
     try {
@@ -764,66 +799,72 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     } catch (err) {
       const code = (err as { code?: string })?.code;
       if (code === "FileNotFound" || code === "ENOENT") return; // moved or deleted
-      this.unreadable(doc, panel, name, retry);
+      if (!reload.again) this.unreadable(doc, panel, name, "");
       return;
     }
+    // A newer change came while the file was read: look again rather than read what may be older.
+    if (reload.again) return;
     const hash = hashOf(bytes);
-    // This document's own save, a version already kept over, one already asked about (or
-    // cancelled or refused), or one being read now.
-    if (hash === doc.diskHash || hash === doc.keptHash || hash === doc.askedHash || hash === doc.readingHash) return;
-    if (!doc.isDirty) {
-      doc.readingHash = hash;
-      try {
-        if (await doc.loadFromDisk(bytes, at)) {
-          vscode.window.setStatusBarMessage(`Reloaded "${name}": it changed on disk.`, 4000);
-          return;
-        }
-        if (doc.isClosed) return;
-        // Not loaded: another reload loaded a version, the sheet saved one, or an edit arrived
-        // while the file was read. Look at the disk again, as of now: it may hold a version
-        // newer than the one loaded or saved (a reload of it may have stopped for this one), and
-        // an edit is asked about against what is on disk, not what was read. Called here, before
-        // `finally` lets go of readingHash, so the look reads the file first and then sees it
-        // free.
-        return void this.diskChanged(doc, panel, retry);
-      } catch (err) {
-        if (doc.isClosed) return;
-        if (isCancelled(err)) {
-          // Cancelled in its notification: that version is not read again for another event,
-          // and a save asks before it replaces it.
-          doc.askedHash = hash;
-          vscode.window.setStatusBarMessage(`"${name}" changed on disk; reading it was cancelled, so the sheet shows the earlier version.`, 6000);
-          return;
-        }
-        if (err instanceof workbook().ReadRefused) {
-          // Too large or complex to read here: reading it again would end the same way. Short of
-          // free memory it may not, but it is still not read again for another event, which
-          // would refuse it again while memory stays short: the message says how to retry.
-          doc.askedHash = hash;
-          const retryHow = err.temporary ? " To read it once more memory is free, use File: Revert, or close the file and open it again." : "";
-          void vscode.window.showWarningMessage(
-            `"${name}" changed on disk, and the new version was not loaded. ${err.message} The sheet shows the earlier version; saving asks before it replaces the file.${retryHow}`,
-          );
-          return;
-        }
-        this.unreadable(doc, panel, name, retry);
+    // This document's own save, a version already kept over, or one already asked about (or
+    // cancelled or refused).
+    if (hash === doc.diskHash || hash === doc.keptHash || hash === doc.askedHash) return;
+    if (doc.isDirty) {
+      this.ask(doc, panel, name, hash);
+      return;
+    }
+    const read: ReloadRead = { replaced: new AbortController(), started: false };
+    reload.read = read;
+    try {
+      // Loaded or not, look at the disk again, as of now: it may hold a version newer than the
+      // one loaded (written while it was read, its event merged or lost), or, when not loaded
+      // because an edit came, the user is asked against what is on disk, not what was read.
+      // When the sheet saved meanwhile, the look finds its own save and stops.
+      const loaded = await doc.loadFromDisk(bytes, at, false, read);
+      reload.again = true;
+      if (loaded) vscode.window.setStatusBarMessage(`Reloaded "${name}": it changed on disk.`, 4000);
+    } catch (err) {
+      // Replaced: the newer change asked for another look.
+      if (doc.isClosed || read.replaced.signal.aborted) return;
+      if (isCancelled(err)) {
+        // Cancelled in its notification: that version is not read again for another event,
+        // and a save asks before it replaces it.
+        doc.askedHash = hash;
+        vscode.window.setStatusBarMessage(`"${name}" changed on disk; reading it was cancelled, so the sheet shows the earlier version.`, 6000);
         return;
-      } finally {
-        if (doc.readingHash === hash) doc.readingHash = undefined;
       }
+      if (err instanceof workbook().ReadRefused) {
+        // Too large or complex to read here: reading it again would end the same way. Short of
+        // free memory it may not, but it is still not read again for another event, which
+        // would refuse it again while memory stays short: the message says how to retry.
+        doc.askedHash = hash;
+        const retryHow = err.temporary ? " To read it once more memory is free, close the file and open it again." : "";
+        void vscode.window.showWarningMessage(
+          `"${name}" changed on disk, and the new version was not loaded. ${err.message} The sheet shows the earlier version; saving asks before it replaces the file.${retryHow}`,
+        );
+        return;
+      }
+      this.unreadable(doc, panel, name, hash);
+    } finally {
+      if (reload.read === read) reload.read = undefined;
     }
+  }
+
+  /** Asks once about version `hash` on disk, while the sheet has unsaved edits. Not awaited by the reload, which an open question would stop. */
+  private ask(doc: SheetDocument, panel: vscode.WebviewPanel, name: string, hash: string): void {
     doc.askedHash = hash;
-    const choice = await vscode.window.showWarningMessage(
-      `"${name}" was changed on disk by another program, and you have unsaved edits here. ` +
-        "Load the version on disk (your edits are dropped), or keep your edits (saving writes them over that version)?",
-      "Load from Disk",
-      "Keep My Edits",
-    );
-    if (choice === "Keep My Edits") {
-      doc.keptHash = hash;
-    } else if (choice === "Load from Disk") {
-      await this.loadFromDisk(doc, panel, name);
-    }
+    void (async () => {
+      const choice = await vscode.window.showWarningMessage(
+        `"${name}" was changed on disk by another program, and you have unsaved edits here. ` +
+          "Load the version on disk (your edits are dropped), or keep your edits (saving writes them over that version)?",
+        "Load from Disk",
+        "Keep My Edits",
+      );
+      if (choice === "Keep My Edits") {
+        doc.keptHash = hash;
+      } else if (choice === "Load from Disk") {
+        await this.loadFromDisk(doc, panel, name);
+      }
+    })();
   }
 
   /** Load from Disk: the sheet reloads itself, then File: Revert clears VS Code's unsaved mark. */
@@ -848,12 +889,18 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     }
   }
 
-  /** The changed file could not be read or parsed: once more a second later, then say so. */
-  private unreadable(doc: SheetDocument, panel: vscode.WebviewPanel, name: string, retry: boolean): void {
-    if (retry) {
-      setTimeout(() => void this.diskChanged(doc, panel, false), 1000);
+  /**
+   * The changed file could not be read (`hash` "") or version `hash` of it could not be parsed:
+   * looked at again a second later, then the user is told. Each version gets its own second
+   * try, so a look that finds another half-written version tries again too.
+   */
+  private unreadable(doc: SheetDocument, panel: vscode.WebviewPanel, name: string, hash: string): void {
+    if (doc.reload.failed !== hash) {
+      doc.reload.failed = hash;
+      setTimeout(() => this.diskChanged(doc, panel), 1000);
       return;
     }
+    doc.reload.failed = undefined;
     void vscode.window.showWarningMessage(
       `"${name}" changed on disk but could not be read (another program may still have it open). ` +
         "The sheet shows the earlier version; saving asks before it replaces the file.",

@@ -114,6 +114,8 @@ const vscodeStub = {
       readFile: async (u) => {
         // A test can make reads slow, to land an edit while one is in flight.
         const bytes = new Uint8Array(fs.readFileSync(u.fsPath));
+        // A test can follow what becomes of each file read.
+        fake.onRead?.(bytes);
         if (fake.readDelay) await new Promise((r) => setTimeout(r, fake.readDelay));
         return bytes;
       },

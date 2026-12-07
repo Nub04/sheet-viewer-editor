@@ -1205,7 +1205,8 @@ test("a new version on disk refused for want of free memory says how to read it 
   }
   const told = sp.fake.warnings.map((w) => w.message);
   assert.equal(told.length, 1, JSON.stringify(told));
-  assert.match(told[0], /needs more memory than is free right now\..* The sheet shows the earlier version; saving asks before it replaces the file\. To read it once more memory is free, use File: Revert, or close the file and open it again\.$/);
+  assert.match(told[0], /needs more memory than is free right now\..* The sheet shows the earlier version; saving asks before it replaces the file\. To read it once more memory is free, close the file and open it again\.$/);
+  assert.doesNotMatch(told[0], /Revert/, "File: Revert of a clean sheet does not read the file again");
   assert.equal(s.doc.model.sheets[0].cells[0][0], "1");
   await settled(5000, sp.workbook);
   s.close();
