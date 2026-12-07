@@ -141,7 +141,8 @@ default editor for spreadsheets and hands a file over when you want Data Wrangle
 - When another program changes an open file on disk (Data Wrangler, Excel, a
   script), the sheet reloads. If you have unsaved edits, it asks whether to load the
   version on disk or keep your edits. Saving also asks before it replaces a version
-  on disk that the sheet never saw.
+  on disk that the sheet never saw. A new version too large or too complex to read
+  here is reported once and not read again.
 - To open `.csv` files in Data Wrangler by default instead, right-click one →
   **Open With…** → **Configure default editor for '*.csv'…** → Data Wrangler.
 
@@ -246,6 +247,10 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     read-only: no cell can be changed, and it is never saved, so the rows not
     shown stay in the file. A stray value far down a wide sheet can do this: one
     in the last row of a sheet 20 columns wide does.
+  - All the sheets of a workbook together show at most 20,000,000 cells, counted
+    the same way. The sheets are filled in order, and a sheet past that shows its
+    first rows or nothing, says so above the grid, and makes the workbook
+    read-only, as above.
   - A `.mat` variable of more than 20,000,000 cells is shown read-only, and a
     compressed `.mat` element that unpacks past 512 MB is listed as unreadable.
     Both are kept unchanged when you save.
@@ -253,8 +258,12 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     the cells that share it; they show the formula text the `xlsx` library reads.
   - The `xlsx` library reads `.xlsx`, `.xlsm`, `.xlsb`, `.xls` and `.ods` files
     in a separate process, one file at a time, never in the extension host.
+    A read that has run or waited for 2 seconds shows a notification with the
+    file's name, the file it waits for if it waits, and **Cancel**, which stops
+    that read or takes it out of the queue.
     That process may take 120 seconds. Its memory limit is a quarter of the
-    machine's memory, between 1,024 MB and 3,072 MB. On Windows and Linux it is
+    machine's memory (or of a container's lower memory limit), between 1,024 MB
+    and 3,072 MB. On Windows and Linux it is
     also at most half of the memory available when the read starts (on Windows
     the available physical memory, on Linux `MemAvailable`). On macOS available
     memory is not read, so the limit is the quarter: 3,072 MB on a Mac with
@@ -272,17 +281,23 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     well-compressed file can hold millions of cells. Such a file is not refused
     as such. If it fits in the limits above it opens, and if not it is refused.
     The extension host keeps running while the file is read, and stops only
-    while it takes in the result. What it then holds is bounded by the 256 MB
-    limit on text and, for the number of cells, by the reader's memory limit.
-    Measured on one machine with the 3,072 MB limit: a 33 MB file of
-    27,000,000 short cells in two sheets raised the extension host's peak by
-    1,722 MB, the open file kept 1,168 MB of its heap, and the host stopped for
-    2.3 seconds to take it in; one of 30,000,000 cells was refused. A file of
-    long texts just under the 256 MB limit raised the peak by about 820 MB and
-    kept about 260 MB. From these, a file can raise the extension host's peak
-    by at most about 1,900 MB and keep at most about 1,300 MB while it is open.
-    A sheet of 880,000 rows of 20 columns of numbers raises the peak by about
-    1,240 MB.
+    while it takes in the result. Measured on one machine with 16 GB and the
+    3,072 MB limit:
+    - A 23 MB file of 20,000,000 short cells, the most a workbook shows, raised
+      the extension host's peak by 1,196 MB, the open file kept 888 MB (its own
+      23 MB included), and the host stopped for 1.6 seconds to take it in.
+      With long texts that bring it just under the 256 MB limit: 1,466 MB,
+      1,012 MB and 1.7 seconds.
+    - Formula cells cost more, and the reader's memory limit, not the number
+      of cells, bounds them. An 18 MB file of 4,000,000 rows of a short shared
+      formula raised the peak by 2,590 MB, kept 1,366 MB and stopped the host
+      for 18 seconds. One of 4,500,000 rows was refused at the memory limit.
+    - A file of 243,000,000 characters of long text (27,000 cells of a
+      9,006-character formula) raised the peak by 633 MB and kept 241 MB.
+    - Sheets of 1,000,000 rows of one formula, of 1,000,000 rows of four
+      columns and of 880,000 rows of 20 columns of numbers raised the peak by
+      865 MB, 1,044 MB and 1,190 MB, and stopped the host for 3.3, 3.4 and 1.4
+      seconds.
   - Before the library reads a workbook, the workbook is refused when a part
     unpacks to more than 512 MB, when its parts together unpack to more than
     1,024 MB, when a part does not hold the size its zip entry declares, and

@@ -487,8 +487,8 @@ test("what a file can make the host take: just under the reply limit it opens wi
   // Long text, as the readme measured it at 256 MB: the host's peak grows by about 3.3 times
   // the limit, and the open document holds about the limit in heap. Here at 16 MB, with 1,800
   // and 1,900 cells of a 9,006-character shared formula: 16,200,000 and 17,100,000 characters.
-  // (Many short cells cost the host more per MB sent; the reader's heap limit bounds them, as
-  // measured at full size in the readme.)
+  // (Many short cells and formula cells cost the host more per MB sent; the cell cap and the
+  // reader's heap limit bound them, as measured at full size in the readme.)
   const limits = { heapMb: 512, timeoutMs: 20000, replyMb: 16 };
   const under = await openFresh(books.sharedForm("upperSI", 1800), "under.xlsx", 60000, limits);
   assert.equal(under.error, undefined);

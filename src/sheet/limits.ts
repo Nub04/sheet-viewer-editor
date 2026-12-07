@@ -15,9 +15,10 @@ export const MAX_SHEET_CELLS = 20_000_000;
  * Most cells all the sheets of one workbook show in the grid together, counted the same way.
  * The sheets are filled in order: a sheet that would take more than the cells left shows its
  * first rows, or nothing when none are left, says so, and makes the workbook read-only, as
- * a sheet over MAX_SHEET_CELLS does. It bounds what one file can make the extension host
- * hold (see READ_REPLY_MB), which before was bounded by the reader's heap alone: a workbook
- * of two sheets of short cells opened with 27,000,000 of them.
+ * a sheet over MAX_SHEET_CELLS does. With READ_REPLY_MB it bounds what a file of short cells
+ * and text can make the extension host hold, which before only the reader's heap limit
+ * bounded: a workbook of two sheets of short cells opened with 27,000,000 of them. Formula
+ * cells cost the host more, and the heap limit, not this, bounds them (see READ_REPLY_MB).
  */
 export const MAX_WORKBOOK_CELLS = 20_000_000;
 
@@ -39,7 +40,8 @@ export const MAX_MAT_ELEMENT_BYTES = 512 * 1024 * 1024;
  * SheetJS can build far more than a file holds: it copies a shared formula's text, shifted,
  * into every cell the formula covers, so a 1.57 MB .xls reached 635 MB. The read runs in its
  * own process with this limit, and the file is refused when the limit is reached; the
- * extension host keeps running and does not grow. Measured on Node 26, on a machine with
+ * extension host keeps running, and holds only what it is sent of a file that opens (see
+ * READ_REPLY_MB). Measured on Node 26, on a machine with
  * 16 GB, with the reader in a worker thread of the same limit: a sheet of 1,000,000 rows of
  * one shared formula opened with 768 MB and not with 512 MB; one of 1,000,000 rows of four
  * columns (two numbers, a shared formula, text) with 1,280 MB and not with 1,024 MB; and one
@@ -75,13 +77,14 @@ export const READ_TIME_MS = 120_000;
  * (261,000,000 characters) raised the host's peak by 816 to 823 MB while it was taken in,
  * which stopped the host for 430 ms, and the open file held 259 MB of the host's heap.
  *
- * This limit bounds text, not the number of cells, and the host's cost is mostly per cell:
- * short cells cost it about 64 MB of peak and 43 MB of heap per million. The cells are
- * bounded by the child's heap limit: at 3,072 MB, a 33 MB file of 27,000,000 short cells in
- * two sheets opened (the host's peak 1,722 MB higher, 1,168 MB of heap held) and one of
- * 30,000,000 was refused. So a file can raise the host's peak by at most about 1,900 MB and
- * keep at most about 1,300 MB of its heap. Text in short cells counts here too: 20,000,000
- * short cells with 200,000,000 characters of long text was refused at this limit.
+ * This limit bounds text, not the number of cells, and the host's cost is mostly per cell.
+ * MAX_WORKBOOK_CELLS bounds the cells. Measured with the heap limit at 3,072 MB, as the
+ * host's peak growth, what the open file kept (heap and external, its own bytes included)
+ * and the longest the host stopped: 20,000,000 short cells (a 23 MB file) 1,196 MB, 888 MB
+ * and 1.6 s; 19,900,000 short cells and 100,000 texts of 1,190 characters, just under this
+ * limit, 1,466 MB, 1,012 MB and 1.7 s (with 1,230 characters, refused here). Formula cells cost
+ * more, and only the heap limit bounds them: 4,000,000 rows of a short shared formula (an
+ * 18 MB file) 2,590 MB, 1,366 MB and 18 s; 4,500,000 rows were refused at the heap limit.
  */
 export const READ_REPLY_MB = 256;
 
