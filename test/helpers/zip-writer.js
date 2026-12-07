@@ -133,8 +133,9 @@ function writeZip(parts, opts = {}) {
 /**
  * Zip entries whose local headers and directory records are given field by field, so a test
  * can make them disagree. Each entry: { name, data (the bytes after the local header), method,
- * cdMethod (default method), flags, local: [compressed, original], cd: [compressed, original],
- * localExtra, cdExtra, after (bytes after the data, such as a data descriptor) }.
+ * cdMethod (default method), flags, localFlags (default flags), crc, localCrc (default crc),
+ * local: [compressed, original], cd: [compressed, original], localExtra, cdExtra, after (bytes
+ * after the data, such as a data descriptor) }.
  * Returns the entries and their directory, and where the directory is, without an end record.
  */
 function rawEntries(entries) {
@@ -147,8 +148,9 @@ function rawEntries(entries) {
     const lh = Buffer.alloc(30);
     lh.writeUInt32LE(0x04034b50, 0);
     lh.writeUInt16LE(20, 4);
-    lh.writeUInt16LE(e.flags ?? 0, 6);
+    lh.writeUInt16LE(e.localFlags ?? e.flags ?? 0, 6);
     lh.writeUInt16LE(e.method, 8);
+    lh.writeUInt32LE((e.localCrc ?? e.crc ?? 0) >>> 0, 14);
     lh.writeUInt32LE(e.local[0], 18);
     lh.writeUInt32LE(e.local[1], 22);
     lh.writeUInt16LE(name.length, 26);
@@ -161,6 +163,7 @@ function rawEntries(entries) {
     cr.writeUInt16LE(20, 6);
     cr.writeUInt16LE(e.flags ?? 0, 8);
     cr.writeUInt16LE(e.cdMethod ?? e.method, 10);
+    cr.writeUInt32LE((e.crc ?? 0) >>> 0, 16);
     cr.writeUInt32LE(e.cd[0], 20);
     cr.writeUInt32LE(e.cd[1], 24);
     cr.writeUInt16LE(name.length, 28);

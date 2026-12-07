@@ -8,7 +8,8 @@ const assert = require("node:assert/strict");
 const path = require("path");
 const { zipSync, strToU8, unzipSync, Zip, ZipDeflate, ZipPassThrough } = require("fflate");
 const lib = require(path.join(__dirname, "..", "dist", "powerpoint.js"));
-const { writeZip, extraField, u64s } = require("./helpers/zip-writer");
+const zlib = require("zlib");
+const { writeZip, extraField, u64s, rawEntries, endRecord: rawEnd } = require("./helpers/zip-writer");
 
 const PKG = "http://schemas.openxmlformats.org/package/2006/relationships";
 const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -244,16 +245,117 @@ test("a directory record with two zip64 extra fields is refused (readers take th
   assert.equal(code(writeZip(deckParts(false), { zip64: "sentinel", directoryExtra: Buffer.from([0x99, 0x99, 0x10, 0x00]) })), "invalid-package");
 });
 
-test("refused, though it may be ordinary: a stored embedded zip whose end record falls in the bytes readers search for the deck's own", () => {
-  // An embedded workbook stored, not deflated, as the last entry: its end record is the second
-  // one in the last 65,557 bytes, which readers that take the first one found would use.
+// ---------------------------------------------------------------------------- fix round 2, B and C
+// Every byte before the directory must be a local header, its data, or its data descriptor, in
+// the order of the local header offsets, and each local header must say what its directory
+// record says. Then an end record signature inside an entry's data or inside the directory is
+// not a rival end record.
+
+const HOSTILE_RELS = rels([`<Relationship Id="rId9" Type="${REL}/image" Target="\\\\files.example\\share\\logo.png" TargetMode="External"/>`]);
+/** The deck's parts as raw entries, deflated with their CRCs; `change[name](raw, data, crc)` gives fields to replace. */
+function rawDeck(linked, change = {}, comment) {
+  const entries = deckParts(linked).map(([name, text]) => {
+    const raw = Buffer.from(text, "utf8");
+    const data = zlib.deflateRawSync(raw);
+    const crc = zlib.crc32(raw);
+    return { name, data, method: 8, crc, local: [data.length, raw.length], cd: [data.length, raw.length], ...(change[name]?.(raw, data, crc) ?? {}) };
+  });
+  const z = rawEntries(entries);
+  return Buffer.concat([z.body, rawEnd(z, comment)]);
+}
+/** A stored local entry for the slide's relationships with an outside picture, as bytes alone. */
+function hiddenEntry() {
+  const raw = Buffer.from(HOSTILE_RELS, "utf8");
+  const z = rawEntries([{ name: SLIDE_RELS, data: raw, method: 0, crc: zlib.crc32(raw), local: [raw.length, raw.length], cd: [raw.length, raw.length] }]);
+  return z.body.subarray(0, z.cdOff);
+}
+const signedDescriptor = (crc, compressed, original) => {
+  const d = Buffer.alloc(16);
+  d.writeUInt32LE(0x08074b50, 0);
+  d.writeUInt32LE(crc >>> 0, 4);
+  d.writeUInt32LE(compressed, 8);
+  d.writeUInt32LE(original, 12);
+  return d;
+};
+
+test("fix round 2, B: the raw deck builder gives a deck that passes, so each change below is what is refused", () => {
+  assert.equal(code(rawDeck(false)), undefined);
+  assert.equal(code(rawDeck(true)), "external-links");
+});
+
+test("fix round 2, B: a local header hidden in a gap, before the directory or between entries, is refused", () => {
+  // A reader that walks the local headers (Java's ZipInputStream) reads the hidden linked copy.
+  const last = deckParts(false)[deckParts(false).length - 1][0];
+  assert.equal(code(rawDeck(false, { [last]: () => ({ after: hiddenEntry() }) })), "invalid-package");
+  assert.equal(code(rawDeck(false, { "ppt/presentation.xml": () => ({ after: hiddenEntry() }) })), "invalid-package");
+  // Any bytes between entries, not only a local header.
+  assert.equal(code(rawDeck(false, { "ppt/presentation.xml": () => ({ after: Buffer.alloc(8) }) })), "invalid-package");
+});
+
+test("fix round 2, B: a local header that differs from its directory record in method, flags, CRC or sizes is refused", () => {
+  const cases = {
+    "stored in the directory, deflated in the local header": (raw, data) => ({ cdMethod: 0, cd: [data.length, data.length] }),
+    "the UTF-8 flag in the directory only": () => ({ flags: 0x800, localFlags: 0 }),
+    "another CRC in the local header": (raw, data, crc) => ({ localCrc: crc ^ 1 }),
+    "other sizes in the local header": (raw, data) => ({ local: [data.length, raw.length + 1] }),
+    "a stored entry with other sizes in the local header": (raw) => ({ data: raw, method: 0, local: [3, 3], cd: [raw.length, raw.length] }),
+  };
+  for (const [what, change] of Object.entries(cases)) assert.equal(code(rawDeck(false, { [SLIDE_RELS]: change })), "invalid-package", what);
+});
+
+test("fix round 2, B: an encrypted entry is refused, flagged in both headers or in one", () => {
+  for (const flags of [0x1, 0x41, 0x2001]) assert.equal(code(rawDeck(false, { [SLIDE_RELS]: () => ({ flags }) })), "invalid-package", `flags ${flags}`);
+  assert.equal(code(rawDeck(false, { [SLIDE_RELS]: () => ({ flags: 0, localFlags: 1 }) })), "invalid-package", "local header only");
+});
+
+test("fix round 2, B: a data descriptor whose CRC or sizes differ from the directory, or that is missing, is refused", () => {
+  const descriptorDeck = (descriptor) =>
+    rawDeck(false, { [SLIDE_RELS]: (raw, data, crc) => ({ flags: 8, local: [0, 0], localCrc: 0, after: descriptor(raw, data, crc) }) });
+  assert.equal(code(descriptorDeck((raw, data, crc) => signedDescriptor(crc, data.length, raw.length))), undefined, "a matching descriptor passes");
+  assert.equal(code(descriptorDeck((raw, data, crc) => signedDescriptor(crc, 5, 7))), "invalid-package", "other sizes");
+  assert.equal(code(descriptorDeck((raw, data, crc) => signedDescriptor(crc ^ 1, data.length, raw.length))), "invalid-package", "another CRC");
+  assert.equal(code(descriptorDeck(() => Buffer.alloc(0))), "invalid-package", "no descriptor");
+});
+
+test("fix round 2, B: a part whose data does not match its CRC is refused when it is read", () => {
+  // Both headers give the same wrong CRC: only reading the data finds it.
+  assert.equal(code(rawDeck(false, { [SLIDE_RELS]: () => ({ crc: 0x12345678 }) })), "invalid-package");
+  assert.equal(code(rawDeck(false, { "ppt/slides/slide1.xml": (raw) => ({ data: raw, method: 0, crc: 0x12345678, local: [raw.length, raw.length], cd: [raw.length, raw.length] }) })), "invalid-package");
+});
+
+test("fix round 2, C: an end record signature inside an entry's data or inside the directory is accepted", () => {
+  // As in PowerPoint's chart decks: the embedded workbook is stored, so its own end record is in
+  // the deck's bytes, here within the last 64 KB.
   const embedded = zipSync({ "xl/workbook.xml": strToU8("<workbook/>") });
-  const withWorkbook = (opts, after = []) => writeZip([...deckParts(false), ["ppt/embeddings/Microsoft_Excel_Worksheet.xlsx", Buffer.from(embedded)], ...after], opts);
-  assert.equal(code(withWorkbook({ stored: true })), "invalid-package");
-  // Deflated (as the zip writers here write every entry by default), its end record is not in the deck's bytes.
-  assert.equal(code(withWorkbook({})), undefined);
-  // Stored, with more than 65,557 bytes after it, it is out of the bytes searched.
-  assert.equal(code(withWorkbook({ stored: true }, [["ppt/media/image1.png", Buffer.alloc(70_000)]])), undefined);
+  const withWorkbook = (linked, opts, after = []) => writeZip([...deckParts(linked), ["ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx", Buffer.from(embedded)], ...after], opts);
+  assert.equal(code(withWorkbook(false, { stored: true })), undefined);
+  assert.equal(code(withWorkbook(true, { stored: true })), "external-links");
+  // Stored in the middle of a deck under 64 KB.
+  const middle = writeZip([["ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx", Buffer.from(embedded)], ...deckParts(false)], { stored: true });
+  assert.ok(middle.length < 65536);
+  assert.equal(code(middle), undefined);
+  // Deflated, as before.
+  assert.equal(code(withWorkbook(false, {})), undefined);
+  // In the directory: an extra field of each record that holds the signature.
+  const inDirectory = writeZip(deckParts(false), { directoryExtra: extraField(0x9999, Buffer.from([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0])) });
+  assert.equal(code(inDirectory), undefined);
+});
+
+test("fix round 2, C: an end record signature anywhere else, in the comment, after the end record or in a local header, is refused", () => {
+  const sig = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
+  assert.equal(code(rawDeck(false, {}, Buffer.concat([Buffer.from("note "), sig, Buffer.alloc(18)]))), "invalid-package", "in the comment");
+  assert.equal(code(Buffer.concat([rawDeck(false), sig])), "invalid-package", "after the end record");
+  assert.equal(code(rawDeck(false, { [SLIDE_RELS]: () => ({ localExtra: extraField(0x9999, sig), cdExtra: extraField(0x9999, sig) }) })), "invalid-package", "in a local header");
+});
+
+test("fix round 2, C: up to 16 bytes of NUL, tab, line feed, carriage return or space after the end record are accepted", () => {
+  const plain = fflateDeck(false);
+  // Three decks saved by PowerPoint 2007 and 2010 end with one line feed after the end record.
+  assert.equal(code(Buffer.concat([plain, Buffer.from("\n")])), undefined);
+  assert.equal(code(Buffer.concat([fflateDeck(true), Buffer.from("\n")])), "external-links");
+  assert.equal(code(Buffer.concat([plain, Buffer.from("\0\t\n\r \0\t\n\r \0\t\n\r \0")])), undefined, "16 bytes");
+  assert.equal(code(Buffer.concat([plain, Buffer.alloc(17)])), "invalid-package", "17 bytes");
+  assert.equal(code(Buffer.concat([plain, Buffer.from("\nx")])), "invalid-package", "another byte");
 });
 
 test("a zip with no entries is refused", () => {
