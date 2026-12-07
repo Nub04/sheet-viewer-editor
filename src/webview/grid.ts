@@ -153,13 +153,21 @@ function dateKindAt(kf: number[] | undefined, r: number, c: number): number {
   return 0;
 }
 
+/** Why the host shows this workbook read-only (a sheet too large to edit here), or undefined. */
+let readOnly: string | undefined;
+
+/** Whether the user may change sheet `s`: one with cells, in a workbook that is not read-only. */
+function canEdit(s: Sheet | undefined): boolean {
+  return !!s && s.editable && readOnly === undefined;
+}
+
 function updateFormulaBar(): void {
   if (!fxInput) return;
   const s = sheet();
-  const ok = !!(s && s.editable);
-  fxName.textContent = ok ? colName(cursor.c) + (cursor.r + 1) : "";
-  if (document.activeElement !== fxInput) fxInput.value = ok ? rawValue(cursor.r, cursor.c) : "";
-  fxInput.disabled = !ok;
+  const shows = !!(s && s.editable);
+  fxName.textContent = shows ? colName(cursor.c) + (cursor.r + 1) : "";
+  if (document.activeElement !== fxInput) fxInput.value = shows ? rawValue(cursor.r, cursor.c) : "";
+  fxInput.disabled = !canEdit(s);
 }
 
 function rowCount(s = sheet()): number {
@@ -252,8 +260,14 @@ function showSheet(): void {
   fileNameEl.textContent = fileName;
   renderTabs();
   lastWindow = "";
-  noticeEl.textContent = s?.truncated ?? "";
-  noticeEl.style.display = s?.truncated ? "" : "none";
+  // A truncated sheet says why itself; the other sheets of a read-only workbook give the workbook's reason.
+  const notice = s ? s.truncated ?? readOnly ?? "" : "";
+  noticeEl.textContent = notice;
+  noticeEl.style.display = notice ? "" : "none";
+  for (const id of ["addRow", "addCol", "delRow", "delCol"]) {
+    const button = document.getElementById(id) as HTMLButtonElement | null;
+    if (button) button.disabled = !canEdit(s);
+  }
   if (!s) {
     gridEl.innerHTML = "";
     return;
@@ -413,7 +427,7 @@ function updateStatus(): void {
     r1 === r2 && c1 === c2
       ? `${colName(cursor.c)}${cursor.r + 1}`
       : `${colName(c1)}${r1 + 1}:${colName(c2)}${r2 + 1} (${r2 - r1 + 1}×${c2 - c1 + 1})`;
-  statusEl.textContent = `${rowCount(s)} × ${colCount(s)}  ·  ${where}`;
+  statusEl.textContent = `${rowCount(s)} × ${colCount(s)}  ·  ${where}` + (readOnly === undefined ? "" : "  ·  read-only");
 }
 
 function renderTabs(): void {
@@ -421,7 +435,7 @@ function renderTabs(): void {
   sheets.forEach((s, i) => {
     const b = document.createElement("button");
     b.className = "tab" + (i === active ? " active" : "");
-    b.textContent = s.name + (s.editable ? "" : " 🔒");
+    b.textContent = s.name + (canEdit(s) ? "" : " 🔒");
     b.onclick = () => {
       commitEdit();
       active = i;
@@ -495,7 +509,7 @@ function cellEl(r: number, c: number): HTMLElement | null {
 /** Start editing the active cell; `initial` replaces its text (typing over a cell). */
 function startEdit(initial?: string): void {
   const s = sheet();
-  if (!s || !s.editable) return;
+  if (!canEdit(s)) return;
   commitEdit();
   anchor = { ...cursor };
   scrollIntoView(cursor.r, cursor.c);
@@ -566,6 +580,7 @@ function commitEdit(): void {
 }
 
 function pasteBlock(r: number, c: number, values: string[][]): void {
+  if (!canEdit(sheet())) return;
   for (let i = 0; i < values.length; i++) for (let j = 0; j < values[i].length; j++) setLocal(r + i, c + j, values[i][j]);
   vscode.postMessage({ type: "paste", sheet: active, row: r, col: c, values });
   render(true);
@@ -582,6 +597,7 @@ function refuseLargePaste(cells: number, what: string): boolean {
 }
 
 function clearSelection(): void {
+  if (!canEdit(sheet())) return;
   const { r1, r2, c1, c2 } = selection();
   if (refuseLargePaste((r2 - r1 + 1) * (c2 - c1 + 1), "Selection")) return;
   const blank: string[][] = [];
@@ -737,7 +753,7 @@ function commitFormulaBar(): void {
     if (value !== target.start) showNotice(`Edit discarded: the sheet "${target.name}" was removed.`);
     return;
   }
-  if (!s.editable || (s.cells[target.r]?.[target.c] ?? "") === value) return;
+  if (!canEdit(s) || (s.cells[target.r]?.[target.c] ?? "") === value) return;
   setLocal(target.r, target.c, value, s);
   vscode.postMessage({ type: "editCell", sheet: index, row: target.r, col: target.c, value });
   if (index === active) render(true);
@@ -914,7 +930,7 @@ document.addEventListener("copy", (ev) => {
 document.addEventListener("cut", (ev) => {
   if (!gridHasFocus()) return;
   const s = sheet();
-  if (!s || !s.editable) return;
+  if (!canEdit(s)) return;
   ev.clipboardData?.setData("text/plain", selectionAsTsv());
   ev.preventDefault();
   clearSelection();
@@ -922,7 +938,7 @@ document.addEventListener("cut", (ev) => {
 document.addEventListener("paste", (ev) => {
   if (!gridHasFocus()) return;
   const s = sheet();
-  if (!s || !s.editable) return;
+  if (!canEdit(s)) return;
   const text = ev.clipboardData?.getData("text/plain");
   if (text == null) return;
   ev.preventDefault();
@@ -945,7 +961,7 @@ document.addEventListener("paste", (ev) => {
 
 function structural(op: "addRow" | "addCol" | "delRow" | "delCol"): void {
   const s = sheet();
-  if (!s || !s.editable) return;
+  if (!canEdit(s)) return;
   commitEdit();
   const index = op === "addRow" ? cursor.r + 1 : op === "addCol" ? cursor.c + 1 : op === "delRow" ? cursor.r : cursor.c;
   vscode.postMessage({ type: "structural", sheet: active, op, index });
@@ -990,6 +1006,7 @@ window.addEventListener("message", (ev) => {
   fileName = msg.fileName || "";
   fileType = msg.fileType || "";
   date1904 = msg.date1904 === true;
+  readOnly = typeof msg.readOnly === "string" ? msg.readOnly : undefined;
   // CSV, TSV and .mat keep "=" as plain text.
   formulas = !["csv", "tsv", "mat"].includes(fileType) && !!window.SheetFormula;
   active = Math.max(0, Math.min(want, sheets.length - 1));
@@ -1019,7 +1036,7 @@ window.addEventListener("message", (ev) => {
   const kept = editAcrossInit;
   editAcrossInit = null;
   const s = sheet();
-  if (!s || !s.editable || active !== kept.sheet || kept.r >= rowCount() || kept.c >= colWidths.length) return;
+  if (!canEdit(s) || active !== kept.sheet || kept.r >= rowCount() || kept.c >= colWidths.length) return;
   cursor = { r: kept.r, c: kept.c };
   startEdit(kept.value);
   const input = editing?.input;

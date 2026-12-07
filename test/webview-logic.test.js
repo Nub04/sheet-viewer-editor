@@ -496,20 +496,73 @@ test("grid search: hits already on screen are marked as soon as the search runs"
   assert.deepEqual(marked(), [[1, 1]]);
 });
 
-test("grid: a sheet the host truncated shows its notice above the grid, and only on that sheet's tab", async () => {
-  const { $, init } = bootGrid({ active: 0 });
-  const notice = "Only the first 2 of 9 rows are shown.";
-  await init([
-    { name: "Big", cells: [["a"], ["b"]], editable: true, truncated: notice },
-    { name: "Small", cells: [["c"]], editable: true },
-  ]);
-  assert.equal($("notice").textContent, notice);
+// Fix round 1, item 5: a workbook with a sheet too large for the grid is read-only in the editor.
+const TRUNCATED = "This sheet is too large to edit here: only the first 2 of 9 rows are shown.";
+const READ_ONLY = 'This workbook is read-only: its sheet "Big" is too large to edit here.';
+const readOnlyInit = (dom) =>
+  dom.message({
+    type: "init",
+    fileName: "f.xlsx",
+    fileType: "xlsx",
+    readOnly: READ_ONLY,
+    sheets: [
+      { name: "Big", cells: [["a", "b"], ["c", "d"]], editable: true, truncated: TRUNCATED },
+      { name: "Small", cells: [["e"]], editable: true },
+    ],
+  });
+
+test("grid: a read-only workbook says why above the grid on every sheet, and shows its cells", async () => {
+  const { dom, $ } = bootGrid({ active: 0 });
+  await readOnlyInit(dom);
+  // The truncated sheet gives its own reason, the others the workbook's.
+  assert.equal($("notice").textContent, TRUNCATED);
   assert.notEqual($("notice").style.display, "none");
+  assert.equal($("grid").querySelector('td[data-row="1"][data-col="1"]').textContent, "d");
   $("tabs").children[1].onclick();
-  assert.equal($("notice").style.display, "none");
-  $("tabs").children[0].onclick();
-  assert.equal($("notice").textContent, notice);
+  assert.equal($("notice").textContent, READ_ONLY);
   assert.notEqual($("notice").style.display, "none");
+  assert.equal($("grid").querySelector('td[data-row="0"][data-col="0"]').textContent, "e");
+  for (const tab of $("tabs").children) assert.match(tab.textContent, /🔒$/);
+  // A workbook that is not read-only shows no notice on a sheet with none.
+  await dom.message({ type: "init", fileName: "f.xlsx", fileType: "xlsx", sheets: [{ name: "S", cells: [["x"]], editable: true }] });
+  assert.equal($("notice").style.display, "none");
+  assert.doesNotMatch($("tabs").children[0].textContent, /🔒/);
+});
+
+test("grid: a read-only workbook takes no edit by any key, click, clipboard, button or the formula bar, and still moves and selects", async () => {
+  const { dom, $, click } = bootGrid({ active: 0 });
+  await readOnlyInit(dom);
+  const td = (r, c) => $("grid").querySelector(`td[data-row="${r}"][data-col="${c}"]`);
+  click(td(1, 1));
+  assert.match($("status").textContent, /B2/);
+  assert.match($("status").textContent, /read-only/);
+  // The formula bar shows the value but cannot be typed in.
+  assert.equal($("fx").value, "d");
+  assert.equal($("fx").disabled, true);
+  const key = (k) => dom.fire(dom.document.activeElement, "keydown", { key: k, shiftKey: false });
+  for (const k of ["Enter", "F2", "Delete", "Backspace", "x"]) key(k);
+  dom.fire(td(0, 0), "dblclick", {});
+  assert.equal($("grid").querySelector("input"), null, "no cell editor opened");
+  dom.fire(dom.document.activeElement, "paste", { clipboardData: { getData: () => "p\tq" } });
+  dom.fire(dom.document.activeElement, "cut", { clipboardData: { setData() {}, getData: () => "" } });
+  for (const id of ["addRow", "addCol", "delRow", "delCol"]) $(id).onclick();
+  $("fx").focus();
+  $("fx").value = "typed";
+  dom.fire($("fx"), "keydown", { key: "Enter" });
+  dom.fire($("fx"), "blur");
+  assert.deepEqual(
+    dom.posted.filter((m) => m.type === "editCell" || m.type === "paste" || m.type === "structural"),
+    [],
+  );
+  assert.equal(td(0, 0).textContent, "a");
+  assert.equal(td(1, 1).textContent, "d");
+  // Moving and copying still work.
+  click(td(0, 0));
+  key("ArrowRight");
+  assert.match($("status").textContent, /B1/);
+  let copied;
+  dom.fire(dom.document.activeElement, "copy", { clipboardData: { setData: (_, t) => (copied = t) } });
+  assert.equal(copied, "b");
 });
 
 test("grid: the sheet on screen is reported on load and on each tab change, for Save As .csv", async () => {

@@ -500,7 +500,8 @@ const wholeSheet = (rows = []) => `<dimension ref="A1:XFD1048576"/><sheetData>${
 /** A1 and XFD1048576: real cells in both corners, so the cells there are span the whole sheet. */
 const cornerCells = () => xlsxWith(wholeSheet([[1, inline("A1", "first")], [1048576, inline("XFD1048576", "last")]]));
 const SHOWN_ROWS = Math.floor(MAX_SHEET_CELLS / 16384);
-const NOTICE = /^Only the first 1,220 of 1,048,576 rows are shown: the grid holds at most 20,000,000 cells\. Sheet Editor will not save this workbook, so the rows not shown stay in the file\.$/;
+const NOTICE = /^This sheet is too large to edit here: only the first 1,220 of 1,048,576 rows are shown, because the grid holds at most 20,000,000 cells\. The workbook is read-only, so the rows not shown stay in the file\.$/;
+const READ_ONLY = /^This workbook is read-only: its sheet "S" is too large to edit here\. Only part of it is shown, and a save would drop the rest\.$/;
 const REFUSED = /^Sheet Editor cannot save this workbook: the sheet "S" is larger than the grid holds and only part of it is shown, so a save would drop the rest\. The file was left unchanged\.$/;
 
 test("2a: the review's .xlsx, 1.4 KB that claims all 17 billion cells and holds none, opens at once as an empty sheet", () => {
@@ -558,20 +559,58 @@ test("2a: a truncated sheet is never saved, saved as another format or backed up
   assert.throws(() => wb.serializeModel(restored), { message: REFUSED });
 });
 
-test("2a: in the editor a truncated sheet says so on open and in the grid, and Save leaves the file as it was", async () => {
+test("2a: a workbook with a truncated sheet is read-only, and one without is not", () => {
+  assert.match(wb.readOnlyReason(wb.parseModel(cornerCells(), "xlsx")), READ_ONLY);
+  assert.equal(wb.readOnlyReason(wb.parseModel(xlsxWith(wholeSheet([[1, inline("A1", "a")]])), "xlsx")), undefined);
+});
+
+test("2a, fix round 1 item 5: in the editor a workbook with a truncated sheet is read-only: it says why, no message the webview sends edits it, and Save leaves the file as it was", async () => {
   sheetEditor.resetFake();
   const bytes = cornerCells();
   const s = await sheetEditor.open(bytes, "big.xlsx");
   assert.ok(
-    sheetEditor.fake.warnings.some((w) => !w.modal && w.message.startsWith('"') && /Only the first 1,220 of 1,048,576 rows are shown/.test(w.message)),
+    sheetEditor.fake.warnings.some((w) => !w.modal && w.message.startsWith('"') && /This sheet is too large to edit here: only the first 1,220 of 1,048,576 rows are shown/.test(w.message)),
     JSON.stringify(sheetEditor.fake.warnings.map((w) => w.message)),
   );
   await s.send({ type: "ready" });
   const init = s.posts.filter((m) => m.type === "init").pop();
   assert.match(init.sheets[0].truncated, NOTICE);
-  await s.edit(0, 0, 1, "edited");
+  assert.match(init.readOnly, READ_ONLY);
+  // Every message the webview posts that would change the workbook, as it sends them.
+  for (const msg of [
+    { type: "editCell", sheet: 0, row: 0, col: 1, value: "edited" },
+    { type: "paste", sheet: 0, row: 0, col: 0, values: [["p", "q"]] },
+    { type: "structural", sheet: 0, op: "addRow", index: 0 },
+    { type: "structural", sheet: 0, op: "addCol", index: 0 },
+    { type: "structural", sheet: 0, op: "delRow", index: 0 },
+    { type: "structural", sheet: 0, op: "delCol", index: 0 },
+  ]) {
+    await s.send(msg);
+  }
+  assert.equal(s.edits.length, 0, "no edit reached VS Code, so the editor never turns dirty and auto save never runs");
+  const sheet = s.doc.model.sheets[0];
+  assert.equal(sheet.cells.length, SHOWN_ROWS);
+  assert.equal(sheet.cells[0][0], "first");
+  assert.equal(sheet.cells[0][1], "");
+  // The messages that change nothing still work.
+  await s.send({ type: "activeSheet", sheet: 0 });
+  assert.equal(s.doc.activeSheet, 0);
+  const inits = s.posts.filter((m) => m.type === "init").length;
+  await s.send({ type: "ready" });
+  assert.equal(s.posts.filter((m) => m.type === "init").length, inits + 1);
+  // The save block stays behind it: a save that reaches the document anyway is refused.
   await assert.rejects(s.save(), { message: REFUSED });
   assert.deepEqual(new Uint8Array(fs.readFileSync(s.file)), bytes);
+  s.close();
+});
+
+test("2a, fix round 1 item 5: a workbook with no truncated sheet still takes edits in the editor", async () => {
+  const s = await sheetEditor.open(xlsxWith(wholeSheet([[1, inline("A1", "a")]])), "small.xlsx");
+  await s.send({ type: "ready" });
+  assert.equal(s.posts.filter((m) => m.type === "init").pop().readOnly, undefined);
+  await s.edit(0, 0, 0, "b");
+  assert.equal(s.edits.length, 1);
+  assert.equal(s.doc.model.sheets[0].cells[0][0], "b");
   s.close();
 });
 

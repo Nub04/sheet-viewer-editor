@@ -364,6 +364,9 @@ export class SheetDocument implements vscode.CustomDocument {
 
 type StructuralOp = "addRow" | "addCol" | "delRow" | "delCol";
 
+/** The webview messages that change nothing in the workbook: all a read-only one takes. */
+const VIEW_MESSAGES = new Set(["ready", "activeSheet", "openInMatlab"]);
+
 export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDocument> {
   /** Open sheets and their panels (one panel per document), by URI. */
   private readonly open = new Map<string, { doc: SheetDocument; panel: vscode.WebviewPanel }>();
@@ -411,6 +414,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         fileType: doc.model.fileType,
         fileName: doc.uri.path.split("/").pop(),
         date1904: doc.model.date1904,
+        readOnly: workbook().readOnlyReason(doc.model),
         sheets: doc.model.sheets.map((s) => ({
           name: s.name,
           cells: s.cells,
@@ -429,6 +433,8 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     });
     const messageSub = panel.webview.onDidReceiveMessage((msg) => {
       if (!isObject(msg) || typeof msg.type !== "string") return;
+      // A read-only workbook (see readOnlyReason) takes only the messages that change nothing.
+      if (workbook().readOnlyReason(doc.model) !== undefined && !VIEW_MESSAGES.has(msg.type)) return;
       switch (msg.type) {
         case "ready":
           sendModel();

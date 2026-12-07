@@ -61,8 +61,8 @@ export interface Sheet {
   note?: string;
   /**
    * Set when the sheet is larger than the grid holds (MAX_SHEET_CELLS) and only its
-   * first rows are shown: the notice that says so. Such a workbook is never saved,
-   * since the save would drop the rows not shown.
+   * first rows are shown: the notice that says so. Such a workbook is read-only in the
+   * editor (see readOnlyReason) and never saved, since a save would drop the rows not shown.
    */
   truncated?: string;
   /**
@@ -460,8 +460,18 @@ function gridSize(data: (XLSX.CellObject | undefined)[][], rows: number, width: 
   return {
     rows: shownRows,
     width: shownCols,
-    truncated: `Only ${what} are shown: the grid holds at most ${countText(MAX_SHEET_CELLS)} cells. Sheet Editor will not save this workbook, so the rows not shown stay in the file.`,
+    truncated: `This sheet is too large to edit here: only ${what} are shown, because the grid holds at most ${countText(MAX_SHEET_CELLS)} cells. The workbook is read-only, so the rows not shown stay in the file.`,
   };
+}
+
+/**
+ * Why the editor shows `model` read-only, or undefined when it can be edited. A workbook
+ * with a sheet that shows only part of itself (see Sheet.truncated) cannot be saved, so it
+ * takes no edits at all: the user is never led into changes that cannot be kept.
+ */
+export function readOnlyReason(model: Model): string | undefined {
+  const cut = model.sheets.find((s) => s.truncated);
+  return cut && `This workbook is read-only: its sheet "${cut.name}" is too large to edit here. Only part of it is shown, and a save would drop the rest.`;
 }
 
 /** Throws when a sheet of `sheets` shows only part of itself (see Sheet.truncated): a save would drop the rest. */
