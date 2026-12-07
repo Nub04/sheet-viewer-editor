@@ -753,7 +753,7 @@ test("in the editor: closing a document ends its read, VS Code's cancel ends an 
   const provider = require(path.join(sp.tmp, "provider.js"));
   const s = await sp.open(small(), "small.xlsx");
   // A reload from disk that is still reading when the document closes.
-  const reload = s.doc.loadFromDisk(books.sharedForm("farCell"), s.doc.currentEditId());
+  const reload = s.doc.loadFromDisk(books.sharedForm("farCell"), s.doc.changeStamp());
   await new Promise((r) => setTimeout(r, 200));
   const pid = sp.workbook.readState().pid;
   assert.ok(pid);

@@ -78,6 +78,11 @@ export class SheetDocument implements vscode.CustomDocument {
   private nextEditId = 1;
   private savedEditId = 0;
   /**
+   * Counts every edit, undo, redo and save. A reload compares it, not the edit id, which an
+   * undo brings back: a save and an undo while a file is read leave the edit id as it was.
+   */
+  private changes = 0;
+  /**
    * Bumped when the model is replaced with different content from disk. Undo and redo steps from
    * an older generation still move along VS Code's stack but leave the cells alone: they were made
    * on content that is gone. (File: Revert of an unchanged file keeps the generation, so its steps
@@ -143,9 +148,14 @@ export class SheetDocument implements vscode.CustomDocument {
     return doc;
   }
 
-  /** Where this document is on its undo stack; compare before and after an await to see whether an edit arrived. */
+  /** Where this document is on its undo stack. */
   currentEditId(): number {
     return this.editPos > 0 ? this.editIds[this.editPos - 1] : 0;
+  }
+
+  /** Changes with every edit, undo, redo and save; compare before and after an await to see whether any came. */
+  changeStamp(): number {
+    return this.changes;
   }
 
   /** True when the document has edits that are not on disk. */
@@ -159,17 +169,20 @@ export class SheetDocument implements vscode.CustomDocument {
   }
 
   /**
-   * Replace the model with `bytes` read from disk, as of edit `at`. Returns false and changes
-   * nothing when an edit arrived after `at` (while the file was read or parsed): that edit
-   * would be wiped. With `force` the model is replaced anyway, as of the edit it is at then
-   * (File: Revert and Load from Disk drop the edits). Rejects, changing nothing, when the
-   * bytes do not parse or the document is closed first.
+   * Replace the model with `bytes` read from disk, as of change `stamp` (see changeStamp).
+   * Returns false and changes nothing when an edit, undo, redo or save came after `stamp`, or
+   * the version on disk this document last read or wrote changed, while the file was read or
+   * parsed: the model would lose an edit, or show a version older than the one on disk. With
+   * `force` the model is replaced anyway, as of the edit it is at then (File: Revert and Load
+   * from Disk drop the edits). Rejects, changing nothing, when the bytes do not parse or the
+   * document is closed first.
    */
-  async loadFromDisk(bytes: Uint8Array, at: number, force = false): Promise<boolean> {
-    if (!force && this.currentEditId() !== at) return false;
+  async loadFromDisk(bytes: Uint8Array, stamp: number, force = false): Promise<boolean> {
+    if (!force && this.changes !== stamp) return false;
+    const base = this.diskHash;
     const model = await workbook().parseModel(bytes, workbook().fileTypeOf(this.uri.path), { signal: this.reads.signal, name: path.basename(this.uri.path) });
     const now = this.currentEditId();
-    if (!force && now !== at) return false;
+    if (!force && (this.changes !== stamp || this.diskHash !== base)) return false;
     const hash = hashOf(bytes);
     if (hash !== this.diskHash) this.generation++;
     this.model = model;
@@ -182,6 +195,7 @@ export class SheetDocument implements vscode.CustomDocument {
 
   applyEdit(edit: Edit): void {
     edit.redo();
+    this.changes++;
     // A new edit drops the steps that were undone, as VS Code's undo stack does.
     this.editIds.length = this.editPos;
     this.editIds.push(this.nextEditId++);
@@ -192,11 +206,13 @@ export class SheetDocument implements vscode.CustomDocument {
       label: edit.label,
       undo: () => {
         this.editPos = Math.max(0, this.editPos - 1);
+        this.changes++;
         if (generation !== this.generation) return;
         this._onModelChanged.fire(edit.undo() || undefined);
       },
       redo: () => {
         this.editPos = Math.min(this.editIds.length, this.editPos + 1);
+        this.changes++;
         if (generation !== this.generation) return;
         this._onModelChanged.fire(edit.redo() || undefined);
       },
@@ -272,6 +288,7 @@ export class SheetDocument implements vscode.CustomDocument {
     await vscode.workspace.fs.writeFile(target, result.bytes);
     // Its own write is not a change on disk to reload.
     if (inPlace) {
+      this.changes++;
       this.savedEditId = writtenAt;
       this.diskHash = hashOf(result.bytes);
       this.keptHash = undefined;
@@ -356,7 +373,7 @@ export class SheetDocument implements vscode.CustomDocument {
   async revert(): Promise<void> {
     const before = this.currentEditId();
     const bytes = await vscode.workspace.fs.readFile(this.uri);
-    await this.loadFromDisk(bytes, before, true);
+    await this.loadFromDisk(bytes, this.changes, true);
     // An edit typed while the file was read is gone from the model but still on VS Code's
     // stack: keep the sheet unsaved rather than call it clean.
     if (this.currentEditId() !== before) this.savedEditId = -1;
@@ -667,7 +684,8 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
    */
   async diskChanged(doc: SheetDocument, panel: vscode.WebviewPanel, retry = true): Promise<void> {
     const name = path.basename(doc.uri.path);
-    const at = doc.currentEditId();
+    const at = doc.changeStamp();
+    const base = doc.diskHash;
     let bytes: Uint8Array;
     try {
       bytes = await vscode.workspace.fs.readFile(doc.uri);
@@ -686,6 +704,12 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
           vscode.window.setStatusBarMessage(`Reloaded "${name}": it changed on disk.`, 4000);
           return;
         }
+        if (doc.isClosed) return;
+        // The document saved (or loaded) another version while the file was read: that one is on
+        // disk now, and a change after it comes as a change of its own.
+        if (doc.diskHash !== base) return;
+        // An edit and its undo came and went: read the file again, as of now.
+        if (!doc.isDirty) return void this.diskChanged(doc, panel, retry);
         // An edit arrived while the file was read: keep it and ask.
       } catch {
         if (doc.isClosed) return;
@@ -711,7 +735,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   /** Load from Disk: the sheet reloads itself, then File: Revert clears VS Code's unsaved mark. */
   private async loadFromDisk(doc: SheetDocument, panel: vscode.WebviewPanel, name: string): Promise<void> {
     try {
-      await doc.loadFromDisk(await vscode.workspace.fs.readFile(doc.uri), doc.currentEditId(), true);
+      await doc.loadFromDisk(await vscode.workspace.fs.readFile(doc.uri), doc.changeStamp(), true);
     } catch (err) {
       if (doc.isClosed) return;
       void vscode.window.showWarningMessage(

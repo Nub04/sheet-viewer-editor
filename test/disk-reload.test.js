@@ -232,6 +232,68 @@ test("an edit made while the changed file is being read is kept, and the user is
   assert.match(fake.warnings[0].message, /you have unsaved edits/);
 });
 
+/**
+ * A reload of `s` whose read waits behind another read of up to 1.5 s (workbooks are read one
+ * at a time, in a child process), so the test can act while it is in flight. Resolves when
+ * both reads are done.
+ */
+/** An .xlsx of one sheet whose A1 holds `text`: another program's version. */
+function otherVersion(text = "other") {
+  const XLSX = require("xlsx");
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([[text]]), "Sheet1");
+  return new Uint8Array(XLSX.write(book, { type: "buffer", bookType: "xlsx" }));
+}
+
+async function slowReload(s, otherVersion) {
+  const { workbook } = require("./helpers/sheet-provider.js");
+  const far = require("./helpers/hostile-books.js").sharedForm("farCell");
+  const blocker = workbook.parseModel(far, "xlsx", { timeoutMs: 1500 }).catch(() => {});
+  fs.writeFileSync(s.file, otherVersion);
+  watcherOf(s.file).change.fire(Uri.file(s.file));
+  await wait(SETTLE + 150);
+  assert.equal(workbook.readState().waiting, 1, "the reload waits behind the other read");
+  return async () => {
+    await blocker;
+    for (let i = 0; i < 300 && (workbook.readState().running || workbook.readState().waiting); i++) await wait(10);
+    await wait(100);
+  };
+}
+
+test("a save and an undo while a changed file is read: the reload neither loads the version the save replaced nor calls the sheet clean", async () => {
+  resetFake();
+  const s = await open(fx.buildWorkbook(), "save-undo.xlsx");
+  await s.send({ type: "ready" });
+  const before = s.doc.model.sheets[0].cells[0][0];
+  const done = await slowReload(s, otherVersion());
+  // While the reload waits: an edit, a save (over the other program's version, asked first), an undo.
+  await s.edit(0, 0, 0, "mine");
+  await s.save();
+  s.undo();
+  await done();
+  assert.notEqual(before, "other");
+  assert.equal(s.doc.model.sheets[0].cells[0][0], before, "the sheet shows what the undo left, not the version the save replaced");
+  assert.equal(s.doc.isDirty, true, "the file holds the saved edit, so the sheet is unsaved");
+  assert.ok(fs.readFileSync(s.file).length > 0);
+  const { workbook } = require("./helpers/sheet-provider.js");
+  const onDisk = await workbook.parseModel(new Uint8Array(fs.readFileSync(s.file)), "xlsx");
+  assert.equal(onDisk.sheets[0].cells[0][0], "mine", "the file on disk is the save");
+  assert.ok(!fake.warnings.some((w) => /you have unsaved edits/.test(w.message)), "its own save is not asked about as another program's change");
+});
+
+test("a save while a changed file is read: the reload stops quietly, the sheet stays as saved", async () => {
+  resetFake();
+  const s = await open(fx.buildWorkbook(), "save-during.xlsx");
+  await s.send({ type: "ready" });
+  const done = await slowReload(s, otherVersion());
+  await s.edit(0, 0, 0, "mine");
+  await s.save();
+  await done();
+  assert.equal(s.doc.model.sheets[0].cells[0][0], "mine");
+  assert.equal(s.doc.isDirty, false);
+  assert.ok(!fake.warnings.some((w) => /you have unsaved edits/.test(w.message)), JSON.stringify(fake.warnings.map((w) => w.message)));
+});
+
 test("undo after a reload from another program leaves the new content alone", async () => {
   resetFake();
   const s = await open(Buffer.from(CSV), "undo-stale.csv");
