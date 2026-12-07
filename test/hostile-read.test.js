@@ -484,16 +484,20 @@ test("a formula crosses once for its cell, its formula cache and its formula tex
 });
 
 test("what a file can make the host take: just under the reply limit it opens within the stated bound, just over it is refused", async () => {
-  // Long text, as the readme measured it at 256 MB: the host's peak grows by about 3.3 times
-  // the limit, and the open document holds about the limit in heap. Here at 16 MB, with 1,800
-  // and 1,900 cells of a 9,006-character shared formula: 16,200,000 and 17,100,000 characters.
+  // Long text, as the readme measured it at full size: 243,000,000 characters raised the host's
+  // peak by 633 MB, 2.6 times the text, and the open document held about the text in heap.
+  // Here at 16 MB, with 1,800 and 1,900 cells of a 9,006-character shared formula: 16,200,000
+  // and 17,100,000 characters. The answer comes in parts (see readProcess.ts), whose buffers
+  // stay until the next collection, and at this size none runs while it comes in: up to the
+  // answer once more. Measured on Linux: 64 MB, against 55 MB when it came in one message;
+  // on macOS (CI) 77 MB. So 4.3 times the limit here.
   // (Many short cells and formula cells cost the host more per MB sent; the cell cap and the
   // reader's heap limit bound them, as measured at full size in the readme.)
   const limits = { heapMb: 512, timeoutMs: 20000, replyMb: 16 };
   const under = await openFresh(books.sharedForm("upperSI", 1800), "under.xlsx", 60000, limits);
   assert.equal(under.error, undefined);
   assert.ok(under.opened);
-  assert.ok(under.peakGrewMb < 3.3 * 16 + 24, `the host's peak memory rose by ${Math.round(under.peakGrewMb)} MB`);
+  assert.ok(under.peakGrewMb < 4.3 * 16 + 24, `the host's peak memory rose by ${Math.round(under.peakGrewMb)} MB`);
   assert.ok(under.heldMb < 16 + 8, `the open document holds ${Math.round(under.heldMb)} MB of heap and outside it: ${JSON.stringify({ held: under.held, atOpen: under.atOpen })}`);
   assert.ok(under.held.externalMb < 4, `the open document holds ${Math.round(under.held.externalMb)} MB outside the heap: ${JSON.stringify({ held: under.held, atOpen: under.atOpen })}`);
   const over = await openFresh(books.sharedForm("upperSI", 1900), "over.xlsx", 60000, limits);
