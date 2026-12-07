@@ -800,6 +800,26 @@ test("a change made while VS Code was closed still asks before a restored sheet 
   assert.ok(!fs.existsSync(dest.fsPath) && !fs.existsSync(dest.fsPath + ".base"), "both files are removed");
 });
 
+test("a restored sheet whose file changed while VS Code was closed asks at open, and says its edits are the ones restored from the last session", async () => {
+  resetFake();
+  const s = await open(Buffer.from(CSV), "restored-ask.csv");
+  await s.edit(0, 1, 1, "5");
+  const dest = Uri.file(path.join(tmp, "restored-ask.backup"));
+  const backup = await s.provider.backupCustomDocument(s.doc, { destination: dest });
+  s.close();
+  fs.writeFileSync(s.file, "name,qty\ntheirs,1\n");
+  resetFake();
+  const again = await open(undefined, "restored-ask.csv", { file: s.file, backupId: backup.id });
+  for (let t = Date.now(); fake.warnings.length === 0 && Date.now() - t < 5000; ) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fake.warnings.length, 1);
+  const { message, items } = fake.warnings[0];
+  assert.match(message, /^"[a-z0-9]+-restored-ask\.csv" was changed on disk by another program since your last session\. The unsaved edits here are the ones restored from that session\. /);
+  assert.match(message, /Load the version on disk \(the restored edits are then dropped for good\), or keep your edits/);
+  assert.deepEqual(items, ["Load from Disk", "Keep My Edits"]);
+  again.close();
+  await backup.delete();
+});
+
 // ------------------------------------------------------------ Data Wrangler
 
 const openWith = () => fake.commands.filter(([id]) => id === "vscode.openWith");

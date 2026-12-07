@@ -45,10 +45,10 @@ export function setPostLimit(chars = MAX_POST_CHARS): void {
   postLimit = chars;
 }
 
-/** "256": `chars` as the MB the messages give. */
-function mbOf(chars: number): string {
+/** "256": `chars` as the MB the messages give, whole from 10 MB (the bound, 1 KB under 256 MB, is said as 256). */
+export function mbOf(chars: number): string {
   const mb = chars / (1024 * 1024);
-  return Number.isInteger(mb) ? countText(mb) : String(Number(mb.toPrecision(2)));
+  return Number.isInteger(mb) || mb >= 10 ? countText(Math.round(mb)) : String(Number(mb.toPrecision(2)));
 }
 
 /** Why a grid is not sent, in the messages: the bound it would pass. */
@@ -213,6 +213,8 @@ export class SheetDocument implements vscode.CustomDocument {
   private editPos = 0;
   private nextEditId = 1;
   private savedEditId = 0;
+  /** Its unsaved edits include the ones restored from a backup of the last session, until it is saved or loaded again. */
+  restoredEdits = false;
   /**
    * Counts every edit, undo, redo and save. A reload compares it, not the edit id, which an
    * undo brings back: a save and an undo while a file is read leave the edit id as it was.
@@ -302,6 +304,7 @@ export class SheetDocument implements vscode.CustomDocument {
     doc.checked = doc.changes;
     if (restored) {
       doc.savedEditId = -1;
+      doc.restoredEdits = true;
       // The version on disk the backup was based on, so a change made while VS Code was closed
       // still asks before it is saved over. Older backups have none: the file as it is now.
       try {
@@ -370,6 +373,7 @@ export class SheetDocument implements vscode.CustomDocument {
     this.diskHash = hash;
     this.keptHash = undefined;
     this.savedEditId = now;
+    this.restoredEdits = false;
     this.checked = this.changes;
     this._onModelChanged.fire(undefined);
     return true;
@@ -475,6 +479,7 @@ export class SheetDocument implements vscode.CustomDocument {
     if (inPlace) {
       this.changes++;
       this.savedEditId = writtenAt;
+      this.restoredEdits = false;
       this.diskHash = hashOf(result.bytes);
       this.keptHash = undefined;
     }
@@ -1038,9 +1043,13 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   private ask(doc: SheetDocument, panel: vscode.WebviewPanel, name: string, hash: string): void {
     doc.askedHash = hash;
     void (async () => {
-      const choice = await vscode.window.showWarningMessage(
-        `"${name}" was changed on disk by another program, and you have unsaved edits here. ` +
-          "Load the version on disk (your edits are dropped), or keep your edits (saving writes them over that version)?",
+      // At open, for a sheet restored from a backup: its edits are those of the last session.
+      const question = doc.restoredEdits
+        ? `"${name}" was changed on disk by another program since your last session. The unsaved edits here are the ones restored from that session. ` +
+          "Load the version on disk (the restored edits are then dropped for good), or keep your edits (saving writes them over that version)?"
+        : `"${name}" was changed on disk by another program, and you have unsaved edits here. ` +
+          "Load the version on disk (your edits are dropped), or keep your edits (saving writes them over that version)?";
+      const choice = await vscode.window.showWarningMessage(question,
         "Load from Disk",
         "Keep My Edits",
       );

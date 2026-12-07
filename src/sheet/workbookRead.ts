@@ -20,7 +20,7 @@ import {
   withPrototypeGuard,
 } from "./workbook";
 import { checkWorkbookZip, readsAsZip } from "./workbookZip";
-import { MAX_WORKBOOK_CELLS, MAX_WORKBOOK_SHEETS, countText } from "./limits";
+import { MAX_PART_NAME, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_SHEETS, countText } from "./limits";
 
 /** The model of a workbook SheetJS reads. Throws with a message for the user when it cannot. */
 export function readWorkbook(bytes: Uint8Array, fileType: LibraryFileType): Model {
@@ -266,11 +266,19 @@ function openedPackage(
   layout: SheetLayout | undefined,
   layoutError: string | undefined,
 ): XlsxSource {
+  // Without a readable layout the names SheetJS read still guard against a renamed sheet.
+  let sheetNames = layout?.sheetNames ?? sheets.map((s) => s.name);
+  // A name longer than the host takes (see MAX_PART_NAME): the workbook opens without its layout.
+  const long = (t: string | null) => t !== null && t.length > MAX_PART_NAME;
+  if (sheetNames.some(long) || layout?.sheetParts.some(long) || (layout && long(layout.workbookPart))) {
+    layout = undefined;
+    layoutError = `a sheet name or part name in it is longer than ${countText(MAX_PART_NAME)} characters`;
+    sheetNames = [];
+  }
   return {
     fileType,
     bytes,
-    // Without a readable layout the names SheetJS read still guard against a renamed sheet.
-    sheetNames: layout?.sheetNames ?? sheets.map((s) => s.name),
+    sheetNames,
     sheetParts: layout?.sheetParts ?? [],
     workbookPart: layout?.workbookPart ?? "",
     // Cut, as the host takes at most MAX_PART_NAME characters of it.

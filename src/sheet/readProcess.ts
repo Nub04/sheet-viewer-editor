@@ -606,7 +606,8 @@ function start(read: Read): void {
     if ("sent" in answer) settle(read, answer.sent, true);
     // The reader does not know the file's name: its refusals say "this workbook", which the
     // host names, as its own refusals do.
-    else if ("error" in answer) settle(read, new Error(read.options.name ? answer.error.replace(/^Sheet Editor cannot open this workbook:/, `Sheet Editor cannot open ${name}:`) : answer.error), true);
+    // A function, so a "$&" or "$'" in the file's name is not read as a pattern.
+    else if ("error" in answer) settle(read, new Error(read.options.name ? answer.error.replace(/^Sheet Editor cannot open this workbook:/, () => `Sheet Editor cannot open ${name}:`) : answer.error), true);
     else if (answer.limit === "reply") settle(read, tooLarge(`its cells and formulas come to more than ${countText(replyMb)} MB`, "reply"), true);
     else settle(read, heapReached());
   });

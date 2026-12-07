@@ -118,6 +118,17 @@ test("a file refused at a limit, or that cannot be read, opens as an editor that
   }
 });
 
+test("a reader's refusal names the file as it is, even when the name holds $& or another replacement pattern", async () => {
+  sp.resetFake();
+  await readsDone();
+  const name = "a$&b$`c$'d$1.xlsx";
+  const s = await withReader('send({ error: "Sheet Editor cannot open this workbook: a test refusal." });', () => sp.open(fx.buildWorkbook(), name, { unread: true }));
+  const shown = s.doc.unread.message;
+  assert.ok(shown.startsWith('Sheet Editor cannot open "') && shown.endsWith(`${name}": a test refusal.`), shown);
+  s.close();
+  await readsDone();
+});
+
 test("a workbook of more than 65,535 sheets opens as an editor that says so", async () => {
   sp.resetFake();
   const XLSX = require("xlsx");

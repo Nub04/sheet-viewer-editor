@@ -18,7 +18,7 @@ import {
   storedFormula,
 } from "./xlsxPatch";
 import { DATE_PART, ELAPSED, PLACES, SECONDS, TIME_PART, dateText } from "./dateText";
-import { MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_SHEETS, countText } from "./limits";
+import { MAX_PART_NAME, MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_SHEETS, countText } from "./limits";
 import { ReadOptions, readInChild } from "./readProcess";
 
 export {
@@ -845,8 +845,6 @@ export function sentModel(model: Model, maxChars = Infinity): SentModel | undefi
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
 
-/** The longest part name, sheet name or layout message the host takes from the reader. */
-const MAX_PART_NAME = 4096;
 
 /**
  * Throws unless `sent` has the form sentModel gives, with every length and index in range: at
@@ -2029,9 +2027,12 @@ function invalidFormulaNote(refs: string[]): string | undefined {
  * original package cannot be patched safely.
  */
 function patchPackage(model: Model, source: XlsxSource, invalid: string[], truncated: string[]): Uint8Array {
-  const sameSheets =
-    model.sheets.length === source.sheetNames.length &&
-    model.sheets.every((sheet, i) => sheet.name === source.sheetNames[i]);
+  // A layout the reader dropped (a name in it too long, see MAX_PART_NAME) comes with no sheet
+  // names: then the sheets are counted against the ones opened, and any change rebuilds below.
+  const dropped = source.layoutError !== undefined && source.sheetNames.length === 0;
+  const sameSheets = dropped
+    ? model.sheets.length === source.snapshot.length
+    : model.sheets.length === source.sheetNames.length && model.sheets.every((sheet, i) => sheet.name === source.sheetNames[i]);
   if (!sameSheets) throw new XlsxPatchError("the sheet list changed");
   // A moved cell keeps its formatting in the original package, so a shifted sheet is rewritten,
   // unless the grid is back as it was opened (an insert deleted again): then nothing changed.

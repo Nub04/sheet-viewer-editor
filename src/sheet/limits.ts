@@ -31,6 +31,14 @@ export const MAX_WORKBOOK_CELLS = 20_000_000;
  */
 export const MAX_WORKBOOK_SHEETS = 65_535;
 
+/**
+ * The longest part name, sheet name of the package layout, or layout message the host takes
+ * from the reader. A workbook whose layout holds a longer one (it can be written so; Excel
+ * itself keeps sheet names to 31 characters) opens without its layout, so a save that changes
+ * it rebuilds it from its cells and says so.
+ */
+export const MAX_PART_NAME = 4096;
+
 /** Most bytes one compressed .mat element may unpack to. */
 export const MAX_MAT_ELEMENT_BYTES = 512 * 1024 * 1024;
 
@@ -134,4 +142,4 @@ export function countText(n: number): string {
  * of more than 24 characters that are neither, and its texts sit between quotes and commas (a
  * short cell "1" takes 4 characters, 2 of them quotes: 1.5 times its length the second time).
  */
-export const MAX_POST_CHARS = 256 * 1024 * 1024;
+export const MAX_POST_CHARS = 256 * 1024 * 1024 - 1024;

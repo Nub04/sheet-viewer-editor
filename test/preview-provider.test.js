@@ -2,7 +2,7 @@
 // archive entry replies echo the request number, entry failures stay in the
 // preview pane, Extract writes every file from one batched read, and the HEIC
 // page fetches its decoder instead of receiving it in every load message.
-const { test, before, after } = require("node:test");
+const { test, before, after, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const os = require("os");
@@ -66,7 +66,8 @@ const vscodeStub = {
         else if (st?.isDirectory()) type |= FileType.Directory;
         return { mtime: (st ?? own).mtimeMs, size: (st ?? own).size, type };
       },
-      readFile: async (u) => new Uint8Array(fs.readFileSync(u.fsPath)),
+      // VS Code's readFile gives a Node Buffer in the extension host.
+      readFile: async (u) => fs.readFileSync(u.fsPath),
       writeFile: async (u, data) => {
         fs.mkdirSync(path.dirname(u.fsPath), { recursive: true });
         fs.writeFileSync(u.fsPath, data);
@@ -118,6 +119,25 @@ after(() => {
 /** The increments the progress bars were given. */
 const progressed = [];
 
+/** The typed arrays VS Code sends as binary: it knows a view by its constructor's name; a Buffer goes through its toJSON. */
+const SENT_AS_BYTES = new Set(["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array"]);
+
+/** Views posted that VS Code would not send as their own bytes: a Buffer, or a view of part of a larger buffer. */
+const badViews = [];
+function checkViews(v, where) {
+  if (ArrayBuffer.isView(v)) {
+    if (!SENT_AS_BYTES.has(v.constructor.name)) badViews.push(`${where}: a ${v.constructor.name}`);
+    else if (v.byteOffset !== 0 || v.buffer.byteLength !== v.byteLength) badViews.push(`${where}: ${v.byteLength} bytes of a buffer of ${v.buffer.byteLength}`);
+    return;
+  }
+  if (typeof v !== "object" || v === null) return;
+  for (const [k, x] of Object.entries(v)) checkViews(x, `${where}.${k}`);
+}
+afterEach(() => {
+  const bad = badViews.splice(0);
+  assert.deepEqual(bad, [], "every byte view posted is a standard typed array holding only its own bytes");
+});
+
 /** How many posts to the next panels throw (failPosts) or reject (rejectPosts, as VS Code's postMessage does). */
 let failPosts = 0;
 let rejectPosts = 0;
@@ -144,6 +164,7 @@ async function openPanel(file) {
           rejectPosts--;
           return Promise.reject(new RangeError("Invalid string length"));
         }
+        checkViews(m, m?.type ?? "message");
         posted.push(m);
         return Promise.resolve(true);
       },
@@ -220,7 +241,46 @@ test("an entry's bytes are sent as their own buffer, not the archive's they were
   const sent = posted[0].bytes;
   assert.equal(posted[0].view, "image");
   assert.equal(sent.length, 1000);
+  // The archive was read as a Buffer (as VS Code's readFile gives it): the entry is a Buffer cut from it.
+  assert.equal(sent.constructor, Uint8Array, "sent as a plain Uint8Array, which VS Code sends as bytes");
   assert.equal(sent.buffer.byteLength, 1000, "the buffer VS Code sends holds the entry only");
+});
+
+test("a file's bytes, which VS Code's readFile gives as a Node Buffer, are posted as a plain Uint8Array", async () => {
+  const file = path.join(tmpRoot, "picture.tif");
+  fs.writeFileSync(file, Buffer.alloc(5000, 3));
+  const { posted, send } = await openPanel(file);
+  await send({ type: "ready" });
+  const load = posted.find((m) => m.type === "load");
+  assert.ok(load, JSON.stringify(posted.map((m) => m.type)));
+  assert.equal(load.bytes.constructor, Uint8Array);
+  assert.equal(load.bytes.byteLength, 5000);
+  assert.equal(load.bytes.buffer.byteLength, 5000);
+});
+
+test("an entry 7-Zip writes to its output, a Node Buffer, is posted as a plain Uint8Array of its own bytes", { skip: process.platform === "win32" && "the stand-in 7-Zip is a shell script" }, async () => {
+  const dir = fs.mkdtempSync(path.join(tmpRoot, "7z-"));
+  const bin = path.join(dir, "bin");
+  fs.mkdirSync(bin);
+  const listing = ["Path = t.7z", "Type = 7z", "", "----------", "Path = a.png", "Size = 3", "Packed Size = 3", ""].join("\n");
+  fs.writeFileSync(path.join(dir, "listing.txt"), listing);
+  fs.writeFileSync(path.join(bin, "7z"), `#!/bin/sh\ncase "$1" in\n  i) exit 0 ;;\n  l) cat '${path.join(dir, "listing.txt")}' ;;\n  e) printf abc ;;\nesac\n`, { mode: 0o755 });
+  const archive = path.join(dir, "t.7z");
+  fs.writeFileSync(archive, "7z stand-in");
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${oldPath}`;
+  try {
+    const { posted, send } = await openPanel(archive);
+    await send({ type: "ready" });
+    posted.length = 0;
+    await send({ type: "entry", path: "a.png", seq: 1 });
+    assert.equal(posted[0].view, "image", JSON.stringify(posted[0]));
+    assert.equal(posted[0].bytes.constructor, Uint8Array);
+    assert.equal(Buffer.from(posted[0].bytes).toString(), "abc");
+    assert.equal(posted[0].bytes.buffer.byteLength, 3);
+  } finally {
+    process.env.PATH = oldPath;
+  }
 });
 
 test("entry replies echo the request number; a missing entry is an entry error, not a panel error", async () => {

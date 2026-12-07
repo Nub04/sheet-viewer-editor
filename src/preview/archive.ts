@@ -97,13 +97,28 @@ abstract class BaseArchive implements Archive {
         tooLarge?.(path);
         continue;
       }
-      if ((await each(path, await this.readOne(path))) === false) return;
+      const data = await this.readOrSkip(path, tooLarge);
+      if (data && (await each(path, data)) === false) return;
     }
   }
 
   /** An entry read for readMany (Extract): as read(), held to memberLimit where one is set. */
   protected readOne(path: string): Promise<Uint8Array> {
     return this.read(path);
+  }
+
+  /**
+   * readOne, or undefined for an entry found larger than memberLimit as it is read (its listed
+   * size was wrong): it goes to `tooLarge`, as one listed larger does, and the rest are read.
+   */
+  protected async readOrSkip(path: string, tooLarge?: (path: string) => void): Promise<Uint8Array | undefined> {
+    try {
+      return await this.readOne(path);
+    } catch (err) {
+      if ((err as { code?: unknown })?.code !== OUTPUT_TOO_LARGE) throw err;
+      tooLarge?.(path);
+      return undefined;
+    }
   }
 
   /** The requested paths that are readable files, once each, in archive order. */
@@ -336,6 +351,9 @@ class TarArchive extends BaseArchive {
 }
 
 /** Run a tool and collect stdout; the error message is the last stderr line. */
+/** The code of execFile's error for a process that wrote more than its maxBuffer. */
+const OUTPUT_TOO_LARGE = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+
 function run(cmd: string, args: string[], maxBuffer = 1 << 30): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, { encoding: "buffer", maxBuffer, timeout: 120_000, windowsHide: true }, (err, stdout, stderr) => {
@@ -402,15 +420,17 @@ function parseBsdtarList(text: string): ArchiveEntry[] {
 }
 
 class SevenZipArchive extends BaseArchive {
+  /** Extract copies each entry out of 7-Zip's output: as for a zip, at most 512 MB each (see ZIP_BUDGET). Open and the preview read as before. */
+  protected readonly memberLimit: number;
   constructor(
     private bin: string,
     private file: string,
     readonly format: string,
+    budget: ZipBudget,
   ) {
     super();
+    this.memberLimit = budget.entryBytes;
   }
-  /** Extract copies each entry out of 7-Zip's output: as for a zip, at most 512 MB each (see ZIP_BUDGET). Open and the preview read as before. */
-  protected readonly memberLimit = ZIP_BUDGET.entryBytes;
   protected async listEntries() {
     return parse7zList((await run(this.bin, ["l", "-slt", "--", this.file])).toString("utf8"));
   }
@@ -428,7 +448,9 @@ class SevenZipArchive extends BaseArchive {
    * after another in archive order, so the output is cut at the listed sizes. A
    * batch holds at most READ_BATCH_BYTES and a command line Windows accepts. If
    * the output does not add up (a repeated name, say), that batch is read entry
-   * by entry instead.
+   * by entry instead. A batch's process may write no more than the batch's listed size,
+   * and never more than memberLimit: past that it is stopped, and the batch is read entry
+   * by entry, each held to memberLimit.
    */
   async readMany(paths: Iterable<string>, each: EachEntry, tooLarge?: (path: string) => void): Promise<void> {
     const over = await this.overLimit();
@@ -454,20 +476,20 @@ class SevenZipArchive extends BaseArchive {
       }
       let out: Buffer | undefined;
       if (batch.length > 1) {
-        out = await run(this.bin, ["e", "-so", "-spd", "--", this.file, ...batch]).catch(() => undefined);
+        out = await run(this.bin, ["e", "-so", "-spd", "--", this.file, ...batch], Math.min(this.memberLimit, bytes)).catch(() => undefined);
         if (out && out.length !== bytes) out = undefined;
       }
       let offset = 0;
       for (const path of batch) {
-        let data: Uint8Array;
+        let data: Uint8Array | undefined;
         if (out) {
           const size = sizes.get(path) ?? 0;
           data = out.subarray(offset, offset + size);
           offset += size;
         } else {
-          data = await this.readOne(path);
+          data = await this.readOrSkip(path, tooLarge);
         }
-        if ((await each(path, data)) === false) return;
+        if (data && (await each(path, data)) === false) return;
       }
     }
   }
@@ -477,14 +499,16 @@ class SevenZipArchive extends BaseArchive {
 const MAX_COMMAND_CHARS = 24_000;
 
 class BsdtarArchive extends BaseArchive {
+  /** As for 7-Zip: each entry is copied out, at most 512 MB each. */
+  protected readonly memberLimit: number;
   constructor(
     private file: string,
     readonly format: string,
+    budget: ZipBudget,
   ) {
     super();
+    this.memberLimit = budget.entryBytes;
   }
-  /** As for 7-Zip: each entry is copied out, at most 512 MB each. */
-  protected readonly memberLimit = ZIP_BUDGET.entryBytes;
   protected async listEntries() {
     return parseBsdtarList((await run("bsdtar", ["-tvf", this.file])).toString("utf8"));
   }
@@ -514,9 +538,9 @@ export async function openArchive(
   if (ext === "7z" || ext === "rar") {
     if (!fsPath) throw new Error("7z and rar archives can only be previewed from a local or remote file system.");
     for (const bin of ["7z", "7zz", "7za"]) {
-      if (await available(bin, ["i"])) return new SevenZipArchive(bin, fsPath, ext);
+      if (await available(bin, ["i"])) return new SevenZipArchive(bin, fsPath, ext, budget);
     }
-    if (await available("bsdtar", ["--version"])) return new BsdtarArchive(fsPath, ext);
+    if (await available("bsdtar", ["--version"])) return new BsdtarArchive(fsPath, ext, budget);
     throw new Error(NEED_TOOL);
   }
   const bytes = await readBytes();

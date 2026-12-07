@@ -35,11 +35,93 @@ test("the count of a message's JSON is the length JSON.stringify gives, and stop
     { type: "init", sheets: [{ name: "S", cells: [["=A1", "x"], ["", "1"]], fc: { "0:0": ["=A1", 3] }, kv: null }] },
   ];
   for (const v of values) assert.equal(jsonChars(v, Infinity), JSON.stringify(v).length, JSON.stringify(v));
-  assert.equal(jsonChars(new Uint8Array(1000), Infinity), 64, "bytes go apart from the JSON");
+  assert.equal(jsonChars(new Uint8Array(1000), Infinity), 160, "bytes go apart from the JSON, with a reference in their place");
   // Past the limit it stops, without walking the rest.
   const big = Array.from({ length: 1000 }, () => "x".repeat(1000));
   assert.equal(jsonChars(big, 10_000), Infinity);
   assert.equal(jsonChars(big, 2_000_000), JSON.stringify(big).length);
+});
+
+test("the bound leaves room for VS Code's wrapper when the message is turned into JSON a second time", () => {
+  const { MAX_POST_CHARS } = loadTs("src/sheet/limits.ts");
+  // VS Code turns the message into JSON, then posts JSON.stringify([handle, that text]) with a
+  // 36-character id: 43 characters around the text, where each quote and backslash of the
+  // text takes two. A message of the bound's length is at most twice that, plus 43.
+  const V8_MAX_STRING = 536_870_888;
+  const wrapper = JSON.stringify(["0123456789abcdef0123456789abcdef0123", ""]).length;
+  assert.equal(wrapper, 43);
+  assert.ok(2 * MAX_POST_CHARS + wrapper <= V8_MAX_STRING, `${2 * MAX_POST_CHARS + wrapper} characters`);
+  assert.equal(Math.round(MAX_POST_CHARS / MB), 256, "said as 256 MB");
+  const sp = require("./helpers/sheet-provider");
+  const { mbOf } = require(path.join(sp.tmp, "provider.js"));
+  assert.equal(mbOf(MAX_POST_CHARS), "256", "the sheet editor's messages say 256 MB");
+  assert.equal(mbOf(16 * MB), "16");
+  assert.equal(mbOf(MB / 2), "0.5");
+});
+
+/** The typed arrays VS Code sends as binary: it knows a view by its constructor's name. */
+const SENT_AS_BYTES = new Set(["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array"]);
+
+/** The JSON VS Code makes of `msg` (its serializeWebviewMessage): each view it sends apart is a reference to its buffer. */
+function vscodeJson(msg) {
+  const buffers = [];
+  const index = (b) => (buffers.includes(b) ? buffers.indexOf(b) : buffers.push(b) - 1);
+  return JSON.stringify(msg, (_k, v) => {
+    if (v instanceof ArrayBuffer) return { $$vscode_array_buffer_reference$$: true, index: index(v) };
+    if (ArrayBuffer.isView(v) && SENT_AS_BYTES.has(v.constructor.name)) {
+      return { $$vscode_array_buffer_reference$$: true, index: index(v.buffer), view: { type: 2, byteLength: v.byteLength, byteOffset: v.byteOffset } };
+    }
+    return v;
+  });
+}
+
+test("a Node Buffer is counted as the JSON VS Code makes of it, and a preview's post sends it as a plain Uint8Array of its own bytes", async () => {
+  const { jsonChars, postWithin } = loadTs("src/postSize.ts");
+  // VS Code sends only the standard typed arrays as bytes; a Buffer goes through its toJSON.
+  const small = { type: "load", bytes: Buffer.from([1, 2, 3, 200]) };
+  assert.equal(jsonChars(small, Infinity), JSON.stringify(small).length);
+  const pool = Buffer.from("x".repeat(9000));
+  const cases = {
+    "a Buffer that is its whole memory": Buffer.from(new Uint8Array(5000).fill(1).buffer),
+    "a small Buffer from Node's shared pool": Buffer.from([9, 8, 7]),
+    "a Buffer cut from a larger one": pool.subarray(100, 4100),
+    "a Float64Array cut from a larger one": new Float64Array(100).subarray(10, 20),
+    "a DataView": new DataView(new ArrayBuffer(16), 4, 8),
+  };
+  for (const [what, view] of Object.entries(cases)) {
+    let deep = { bytes: view };
+    for (let i = 0; i < 12; i++) deep = { inner: deep };
+    for (const msg of [{ type: "load", bytes: view }, { type: "list", items: [{ bytes: view }] }, deep]) {
+      const posted = [];
+      const ok = await postWithin({ postMessage: async (m) => (posted.push(m), true) }, msg, (why) => ({ type: "error", why }), 1_000_000, 1_000_000);
+      assert.equal(ok, true, what);
+      let sent = posted[0];
+      let original = msg;
+      while (sent.inner) (sent = sent.inner), (original = original.inner);
+      const bytes = sent.bytes ?? sent.items[0].bytes;
+      assert.ok(SENT_AS_BYTES.has(bytes.constructor.name), `${what}: sent as ${bytes.constructor.name}`);
+      const kind = view instanceof Float64Array ? Float64Array : Uint8Array;
+      assert.equal(bytes.constructor, kind, what);
+      assert.equal(bytes.byteOffset, 0, what);
+      assert.equal(bytes.buffer.byteLength, view.byteLength, `${what}: the buffer VS Code sends holds the view's bytes only`);
+      assert.deepEqual([...new Uint8Array(bytes.buffer)], [...new Uint8Array(view.buffer, view.byteOffset, view.byteLength)], what);
+      // Counted as sent: the reference VS Code writes for a view is at most the 160 it is counted as.
+      const real = vscodeJson(posted[0]).length;
+      const counted = jsonChars(posted[0], Infinity);
+      assert.ok(counted >= real && counted - real <= 160, `${what}: counted ${counted}, sent ${real}`);
+    }
+  }
+  // Counted as sent: a Buffer whose JSON would pass the bound is sent, as bytes.
+  const posted = [];
+  const big = Buffer.alloc(100_000, 255);
+  assert.equal(await postWithin({ postMessage: async (m) => (posted.push(m), true) }, { type: "load", bytes: big }, () => ({ type: "error" }), 1000, 1_000_000), true);
+  assert.equal(posted[0].bytes.constructor, Uint8Array);
+  assert.equal(posted[0].bytes.byteLength, 100_000);
+  // The byte bound is on what is sent: a view's bytes, not its whole buffer.
+  posted.length = 0;
+  const view = Buffer.alloc(100_000).subarray(0, 10);
+  assert.equal(await postWithin({ postMessage: async (m) => (posted.push(m), true) }, { bytes: view }, () => ({ type: "error" }), 1000, 100), true);
+  assert.equal(posted[0].bytes.buffer.byteLength, 10);
 });
 
 /**

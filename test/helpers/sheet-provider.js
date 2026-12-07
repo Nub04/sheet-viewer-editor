@@ -120,8 +120,9 @@ const vscodeStub = {
   workspace: {
     fs: {
       readFile: async (u) => {
-        // A test can make reads slow, to land an edit while one is in flight.
-        const bytes = new Uint8Array(fs.readFileSync(u.fsPath));
+        // A Node Buffer, as VS Code's readFile gives in the extension host. A test can make
+        // reads slow, to land an edit while one is in flight.
+        const bytes = fs.readFileSync(u.fsPath);
         // A test can follow what becomes of each file read.
         fake.onRead?.(bytes, u);
         if (fake.readDelay) await new Promise((r) => setTimeout(r, fake.readDelay));
@@ -203,11 +204,12 @@ const workbook = require(path.join(tmp, "workbook.js"));
  * send(msg) posts a webview message, undo()/redo() run the last VS Code edit
  * steps, save() runs the real save and returns the written bytes.
  */
-async function open(bytes, name, { unread = false } = {}) {
-  const file = path.join(tmp, `${Math.random().toString(36).slice(2)}-${name}`);
-  fs.writeFileSync(file, bytes);
+async function open(bytes, name, { unread = false, file: existing, backupId } = {}) {
+  // `existing`: open that file as it is (bytes unused); `backupId`: restored from that backup.
+  const file = existing ?? path.join(tmp, `${Math.random().toString(36).slice(2)}-${name}`);
+  if (!existing) fs.writeFileSync(file, bytes);
   const provider = new SheetEditorProvider({ extensionUri: Uri.file(root) });
-  const doc = await provider.openCustomDocument(Uri.file(file), {});
+  const doc = await provider.openCustomDocument(Uri.file(file), { backupId });
   // A file that was not read opens as a document that says why (see SheetDocument.unread). Most
   // tests want that reason as the open's error; those about that document ask for it.
   if (doc.unread && !unread) {

@@ -229,3 +229,37 @@ test("a workbook whose defined name names a sheet it does not have opens, and bo
     wb.stopAllReads();
   }
 });
+
+test("a workbook whose sheet name or part name is longer than 4,096 characters opens without its layout, and a save rebuilds it and says so", async () => {
+  const XLSX = require("xlsx");
+  const { unzipSync, zipSync, strToU8, strFromU8 } = require("fflate");
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["x"]]), "S");
+  const files = unzipSync(new Uint8Array(XLSX.write(book, { type: "buffer", bookType: "xlsx" })));
+  const text = (name) => strFromU8(files[name]);
+  const longName = "N".repeat(5000);
+  const longPart = "xl/worksheets/" + "d/".repeat(2500) + "sheet1.xml";
+  const cases = {
+    "a sheet name": { ...files, "xl/workbook.xml": strToU8(text("xl/workbook.xml").replace('name="S"', `name="${longName}"`)) },
+    "a part name": {
+      ...Object.fromEntries(Object.entries(files).filter(([k]) => k !== "xl/worksheets/sheet1.xml")),
+      [longPart]: files["xl/worksheets/sheet1.xml"],
+      "xl/_rels/workbook.xml.rels": strToU8(text("xl/_rels/workbook.xml.rels").replace("worksheets/sheet1.xml", longPart.slice(3))),
+      "[Content_Types].xml": strToU8(text("[Content_Types].xml").replace("/xl/worksheets/sheet1.xml", "/" + longPart)),
+    },
+  };
+  const wb = require(path.join(repo, "dist", "workbook.js"));
+  try {
+    for (const [what, parts] of Object.entries(cases)) {
+      const model = await wb.parseModel(zipSync(parts), "xlsx");
+      assert.equal(model.sheets[0].cells[0][0], "x", what);
+      model.sheets[0].cells[0][0] = "edited";
+      const saved = wb.serializeModel(model);
+      assert.match(saved.warning ?? "", /cannot keep the original formatting of this workbook \(a sheet name or part name in it is longer than 4,096 characters\), so saving rebuilds it/, what);
+      const again = await wb.parseModel(saved.bytes, "xlsx");
+      assert.equal(again.sheets[0].cells[0][0], "edited", what);
+    }
+  } finally {
+    wb.stopAllReads();
+  }
+});

@@ -4,7 +4,10 @@
 /**
  * The length JSON.stringify would give `value`, as VS Code turns a message into JSON to post
  * it, counted without building it; or Infinity once it passes `limit`, where the count stops.
- * A typed array or ArrayBuffer counts as 64: VS Code sends their bytes apart from the JSON.
+ * A standard typed array (a Uint8Array, a Float64Array, ...) or an ArrayBuffer counts as
+ * REFERENCE_CHARS: VS Code sends their bytes apart from the JSON, and puts a reference in their
+ * place. Any other view goes into the JSON as JSON.stringify gives it, and is counted so: a
+ * Node Buffer through its toJSON, about 3.6 characters a byte.
  * Strings are counted with their escapes: a quote, backslash or control character, and a
  * surrogate without its pair, take more than one character.
  */
@@ -35,7 +38,7 @@ export function jsonChars(value: unknown, limit: number): number {
         throw new TypeError("a BigInt cannot be posted");
     }
     if (v === null) return add(4);
-    if (ArrayBuffer.isView(v) || v instanceof ArrayBuffer) return add(64);
+    if ((ArrayBuffer.isView(v) && SENT_AS_BYTES.has(v.constructor as TypedArrayKind)) || v instanceof ArrayBuffer) return add(REFERENCE_CHARS);
     if (typeof (v as { toJSON?: unknown }).toJSON === "function") return walk((v as { toJSON(): unknown }).toJSON(), inArray);
     if (Array.isArray(v)) {
       add(2 + Math.max(0, v.length - 1));
@@ -64,6 +67,13 @@ export function jsonChars(value: unknown, limit: number): number {
 
 const OVER = new Error("over the limit");
 
+/**
+ * What a typed array or ArrayBuffer is counted as. VS Code writes a reference in its place,
+ * {"$$vscode_array_buffer_reference$$":true,"index":0,"view":{"type":2,"byteLength":1000,
+ * "byteOffset":0}}: 100 characters for that one, at most 146 with the largest numbers.
+ */
+const REFERENCE_CHARS = 160;
+
 /** Characters that need more than themselves in JSON: quote, backslash, controls, surrogates. */
 const SPECIAL = /["\\\u0000-\u001f\ud800-\udfff]/;
 
@@ -89,39 +99,127 @@ interface Postable {
   postMessage(message: unknown): Thenable<boolean>;
 }
 
+type TypedArrayKind =
+  | Int8ArrayConstructor
+  | Uint8ArrayConstructor
+  | Uint8ClampedArrayConstructor
+  | Int16ArrayConstructor
+  | Uint16ArrayConstructor
+  | Int32ArrayConstructor
+  | Uint32ArrayConstructor
+  | Float32ArrayConstructor
+  | Float64ArrayConstructor
+  | BigInt64ArrayConstructor
+  | BigUint64ArrayConstructor;
+
 /**
- * `value` with each typed array that is a view of part of a larger buffer replaced by a copy of
- * just its bytes, and the bytes all of them hold. VS Code sends a typed array's whole buffer
- * apart from the JSON, not the view: an entry cut from a tar archive held in memory would send
- * the archive. Walks plain objects and lists, as messages are built here; a message is small
- * apart from its texts and bytes.
+ * The typed arrays VS Code sends as bytes, apart from the JSON. It knows a view by its
+ * constructor: a Node Buffer, a subclass of Uint8Array, is not one of them and goes into the
+ * JSON through its toJSON, as a list of numbers.
  */
-export function withOwnBuffers(value: unknown): { value: unknown; bytes: number } {
-  let bytes = 0;
-  const walk = (v: unknown, depth: number): unknown => {
-    if (ArrayBuffer.isView(v)) {
-      bytes += v.byteLength;
-      if (v.byteOffset === 0 && v.byteLength === v.buffer.byteLength) return v;
-      return v instanceof DataView ? new DataView(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)) : (v as Uint8Array).slice();
+const SENT_AS_BYTES = new Set<TypedArrayKind>([
+  Int8Array,
+  Uint8Array,
+  Uint8ClampedArray,
+  Int16Array,
+  Uint16Array,
+  Int32Array,
+  Uint32Array,
+  Float32Array,
+  Float64Array,
+  BigInt64Array,
+  BigUint64Array,
+]);
+
+const OVER_BYTES = new Error("over the byte bound");
+
+/**
+ * `view` as VS Code sends it as bytes: a standard typed array (a Buffer or a DataView becomes a
+ * Uint8Array, any other view the standard typed array it is) whose buffer holds only its bytes.
+ * VS Code sends a typed array's whole buffer, not the view: an entry cut from a tar archive held
+ * in memory would send the archive. A view that already fills its buffer is wrapped again
+ * without a copy; only a part of a larger buffer is copied.
+ */
+function ownView(view: ArrayBufferView): ArrayBufferView {
+  let kind: TypedArrayKind = Uint8Array;
+  for (const k of SENT_AS_BYTES) {
+    if (view instanceof k) {
+      kind = k;
+      break;
     }
-    if (v instanceof ArrayBuffer) {
-      bytes += v.byteLength;
-      return v;
-    }
-    if (depth > 8 || typeof v !== "object" || v === null) return v;
-    if (Array.isArray(v)) return v.map((x) => walk(x, depth + 1));
-    if (Object.getPrototypeOf(v) !== Object.prototype) return v;
-    const out: Record<string, unknown> = {};
-    for (const [k, x] of Object.entries(v)) out[k] = walk(x, depth + 1);
-    return out;
-  };
-  return { value: walk(value, 0), bytes };
+  }
+  const whole = view.buffer instanceof ArrayBuffer && view.byteOffset === 0 && view.byteLength === view.buffer.byteLength;
+  if (whole && view.constructor === kind) return view;
+  if (whole) return new kind(view.buffer as ArrayBuffer);
+  const copy = new Uint8Array(view.byteLength);
+  copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+  return new kind(copy.buffer);
 }
 
 /**
- * Posts `msg` to a preview's webview within a bound: at most `limit` characters of JSON
- * (counted before VS Code builds it) and at most `maxBytes` bytes of typed arrays, each sent
- * as its own buffer (see withOwnBuffers). A message past either, or whose post fails (VS Code
+ * `value` with each byte view replaced as ownView gives it, and the bytes all the views and
+ * ArrayBuffers hold; or undefined when they come to more than `maxBytes`, found before any copy
+ * past it is made. The rest is kept as it is: a list or object is copied only when something in
+ * it changed, so a message of no views (an archive's listing) is walked and not built again. An
+ * object that is not a plain one is taken as JSON takes it (its toJSON, or its own keys), so
+ * nothing in it is left out of the walk.
+ */
+export function withOwnBuffers(value: unknown, maxBytes = Infinity): { value: unknown; bytes: number } | undefined {
+  let bytes = 0;
+  const count = (n: number) => {
+    bytes += n;
+    if (bytes > maxBytes) throw OVER_BYTES;
+  };
+  const walk = (v: unknown): unknown => {
+    if (typeof v !== "object" || v === null) return v;
+    if (ArrayBuffer.isView(v)) {
+      count(v.byteLength);
+      return ownView(v);
+    }
+    if (v instanceof ArrayBuffer) {
+      count(v.byteLength);
+      return v;
+    }
+    if (typeof (v as { toJSON?: unknown }).toJSON === "function") {
+      const json = (v as { toJSON(): unknown }).toJSON();
+      const out = walk(json);
+      return out === json ? v : out;
+    }
+    if (Array.isArray(v)) {
+      let out: unknown[] | undefined;
+      for (let i = 0; i < v.length; i++) {
+        const x = walk(v[i]);
+        if (x !== v[i]) (out ??= v.slice())[i] = x;
+      }
+      return out ?? v;
+    }
+    let out: Record<string, unknown> | undefined;
+    const keys = Object.keys(v);
+    for (const k of keys) {
+      const item = (v as Record<string, unknown>)[k];
+      const x = walk(item);
+      if (x !== item) {
+        if (!out) {
+          out = {};
+          for (const key of keys) out[key] = (v as Record<string, unknown>)[key];
+        }
+        out[k] = x;
+      }
+    }
+    return out ?? v;
+  };
+  try {
+    return { value: walk(value), bytes };
+  } catch (err) {
+    if (err === OVER_BYTES) return undefined;
+    throw err;
+  }
+}
+
+/**
+ * Posts `msg` to a preview's webview within a bound: at most `maxBytes` bytes of typed arrays,
+ * each sent as a standard typed array of its own bytes (see withOwnBuffers), and at most `limit`
+ * characters of JSON, counted on that message before VS Code builds it. A message past either, or whose post fails (VS Code
  * rejects; a throw is caught too), is replaced by what `instead` makes of the reason, posted
  * once: a failure of that post is not reported again. Resolves to whether `msg` was sent.
  */
@@ -142,9 +240,9 @@ export async function postWithin(
   };
   let sent: unknown;
   try {
-    if (jsonChars(msg, limit) > limit) return sayInstead(`it would take more than ${mbOf(limit)} MB of text to send to the preview`);
-    const own = withOwnBuffers(msg);
-    if (own.bytes > maxBytes) return sayInstead(`it would take more than ${mbOf(maxBytes)} MB of data to send to the preview`);
+    const own = withOwnBuffers(msg, maxBytes);
+    if (!own) return sayInstead(`it would take more than ${mbOf(maxBytes)} MB of data to send to the preview`);
+    if (jsonChars(own.value, limit) > limit) return sayInstead(`it would take more than ${mbOf(limit)} MB of text to send to the preview`);
     sent = own.value;
   } catch (err) {
     return sayInstead(`it could not be measured (${err instanceof Error ? err.message : String(err)})`);

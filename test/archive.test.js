@@ -337,6 +337,69 @@ test("7z and rar Extract skips an entry over 512 MB and reads the rest, as for a
   }
 });
 
+/**
+ * A stand-in 7z on PATH for `fn`: lists a.txt and b.bin, 3 bytes each, and gives "abc" for
+ * a.txt and `bBytes` bytes for b.bin (more than listed: its listing was wrong). Each call's
+ * maxBuffer is recorded.
+ */
+async function withStandIn7z(bBytes, fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sve-7z-cap-"));
+  const oldPath = process.env.PATH;
+  const cp = require("child_process");
+  const execFile = cp.execFile;
+  const caps = [];
+  try {
+    const bin = path.join(dir, "bin");
+    fs.mkdirSync(bin);
+    const listing = ["Path = t.7z", "Type = 7z", "", "----------", "Path = a.txt", "Size = 3", "Packed Size = 3", "", "Path = b.bin", "Size = 3", "Packed Size = 3", ""].join("\n");
+    fs.writeFileSync(path.join(dir, "listing.txt"), listing);
+    const script = [
+      "#!/bin/sh",
+      'case "$1" in',
+      "  i) exit 0 ;;",
+      `  l) cat '${path.join(dir, "listing.txt")}' ;;`,
+      `  e) for a in "$@"; do case "$a" in a.txt) printf abc ;; b.bin) head -c ${bBytes} /dev/zero ;; esac; done ;;`,
+      "esac",
+      "",
+    ].join("\n");
+    fs.writeFileSync(path.join(bin, "7z"), script, { mode: 0o755 });
+    process.env.PATH = `${bin}${path.delimiter}${oldPath}`;
+    cp.execFile = (cmd, args, opts, cb) => {
+      if (args[0] === "e") caps.push(opts.maxBuffer);
+      return execFile(cmd, args, opts, cb);
+    };
+    return await fn(path.join(dir, "t.7z"), caps);
+  } finally {
+    cp.execFile = execFile;
+    process.env.PATH = oldPath;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const standIn = { skip: process.platform === "win32" && "the stand-in 7-Zip is a shell script" };
+
+test("Extract from a .7z holds each 7-Zip process, a batch too, to the most one file may take", standIn, async () => {
+  await withStandIn7z(3, async (file, caps) => {
+    const a = await openArchive("7z", file, async () => new Uint8Array());
+    const written = {};
+    const result = await writeEntries(a, ["a.txt", "b.bin"], async (p, data) => void (written[p] = data.length));
+    assert.deepEqual(written, { "a.txt": 3, "b.bin": 3 });
+    assert.equal(result.written, 2);
+    assert.ok(caps.length >= 1, "7-Zip was run");
+    for (const cap of caps) assert.ok(cap <= 512 * 1024 * 1024, `a 7-Zip process may give ${cap} bytes`);
+  });
+});
+
+test("Extract from a .7z skips a file found larger than the limit while it is read, reports it, and writes the rest", standIn, async () => {
+  await withStandIn7z(64, async (file) => {
+    const a = await openArchive("7z", file, async () => new Uint8Array(), { entryBytes: 16, totalBytes: 1024 });
+    const written = {};
+    const result = await writeEntries(a, ["a.txt", "b.bin"], async (p, data) => void (written[p] = Buffer.from(data).toString()));
+    assert.deepEqual(written, { "a.txt": "abc" });
+    assert.deepEqual(result, { written: 1, tooLarge: 1, tooLargeNames: ["b.bin"], failed: 0 });
+  });
+});
+
 // ---------------------------------------------------------------- extract planning
 
 test("folder selections extract zips with backslash paths and tars with absolute paths", () => {
