@@ -33,13 +33,13 @@ const refused = (name) =>
  * grew, and how far its peak memory (VmHWM) rose. A process still busy after `wait` ms is
  * ended, and says so.
  */
-function openFresh(bytes, name, wait = 60000) {
+function openFresh(bytes, name, wait = 60000, limits = LIMITS) {
   const input = path.join(childTmp, `input-${process.hrtime.bigint()}`);
   fs.writeFileSync(input, bytes);
   const script = `
 const fs = require("fs");
 const sp = require(${JSON.stringify(path.join(__dirname, "helpers", "sheet-provider.js"))});
-if (sp.workbook.setReadLimits) sp.workbook.setReadLimits(${JSON.stringify(LIMITS)});
+if (sp.workbook.setReadLimits) sp.workbook.setReadLimits(${JSON.stringify(limits)});
 const bytes = new Uint8Array(fs.readFileSync(${JSON.stringify(input)}));
 const mb = (field) => Number(new RegExp(field + ":\\\\s+(\\\\d+) kB").exec(fs.readFileSync("/proc/self/status", "utf8"))[1]) / 1024;
 global.gc();
@@ -51,9 +51,12 @@ const t0 = Date.now();
 (async () => {
   let error;
   let opened = false;
+  let heldMb;
   try {
     const s = await sp.open(bytes, ${JSON.stringify(name)});
     opened = true;
+    global.gc();
+    heldMb = (process.memoryUsage().heapUsed - heap0) / 1048576;
     s.close();
     s.doc.dispose();
   } catch (e) {
@@ -65,7 +68,7 @@ const t0 = Date.now();
   const peakGrewMb = mb("VmHWM") - rss0;
   global.gc();
   const heapGrewMb = (process.memoryUsage().heapUsed - heap0) / 1048576;
-  process.stdout.write(JSON.stringify({ error, opened, ms, ticks: counted, heapGrewMb, peakGrewMb }));
+  process.stdout.write(JSON.stringify({ error, opened, ms, ticks: counted, heapGrewMb, peakGrewMb, heldMb }));
   sp.cleanup();
   process.exit(0);
 })();`;
@@ -143,7 +146,14 @@ test("bytes that are not a zip go to SheetJS as before: a password-protected pac
 const wb = require(path.join(repo, "dist", "workbook.js"));
 const limitsTs = require("./helpers/bundle.js").loadTs("src/sheet/limits.ts");
 const MB = 1024 * 1024;
-const DEFAULTS = { heapMb: undefined, timeoutMs: limitsTs.READ_TIME_MS, freeMb: () => Math.floor(os.freemem() / MB) };
+const DEFAULTS = {
+  heapMb: undefined,
+  timeoutMs: limitsTs.READ_TIME_MS,
+  replyMb: limitsTs.READ_REPLY_MB,
+  memory: () => ({ totalMb: Math.floor(os.totalmem() / MB), availableMb: wb.availableMb() }),
+};
+/** A machine with 16 GB and `availableMb` MB available. */
+const machine = (availableMb) => () => ({ totalMb: 16384, availableMb });
 const small = () => books.xlsxWith('<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>');
 /** Resolves once no read's child is running or waiting, or fails after `ms`. */
 async function settled(ms = 3000) {
@@ -172,24 +182,55 @@ async function gone(pid, ms = 2000) {
 /** A stand-in reader at `name` in the test's folder: `body` runs on the job, with `answer(model)` to send it. */
 function fakeReader(name, body) {
   const file = path.join(childTmp, name);
-  fs.writeFileSync(file, `const { serialize } = require("v8");\nconst answer = (model) => process.send({ reply: serialize({ model }) });\nprocess.once("message", (job) => { ${body} });`);
+  fs.writeFileSync(file, `const { serialize } = require("v8");\nconst answer = (model) => process.send({ reply: serialize({ model, strings: [] }) });\nprocess.once("message", (job) => { ${body} });`);
   return file;
 }
 
-test("the heap limit is half the free memory, at least 1,024 MB and at most 3,072 MB, and the time limit 120 s", () => {
+test("the heap limit: a quarter of the machine's memory, 1,024 to 3,072 MB, and no more than half of what is available, where that is read", () => {
   assert.equal(limitsTs.READ_HEAP_MIN_MB, 1024);
   assert.equal(limitsTs.READ_HEAP_MAX_MB, 3072);
   assert.equal(limitsTs.READ_TIME_MS, 120000);
-  for (const [free, heap] of [[500, 1024], [2048, 1024], [3072, 1536], [4097, 2048], [6144, 3072], [16384, 3072]]) assert.equal(wb.readHeapMb(free), heap, `${free} MB free`);
-  // Read when the read starts, from os.freemem() unless a test gives its own.
+  // The ceiling, from the total alone.
+  for (const [total, heap] of [[2048, 1024], [4096, 1024], [8192, 2048], [12288, 3072], [16384, 3072], [65536, 3072]]) assert.equal(wb.readHeapCeilingMb(total), heap, `${total} MB in all`);
+  // With no reading of available memory, the ceiling.
+  assert.equal(wb.readHeapMb({ totalMb: 16384 }), 3072);
+  assert.equal(wb.readHeapMb({ totalMb: 8192 }), 2048);
+  // With one, half of it, between 1,024 MB and the ceiling.
+  for (const [available, heap] of [[500, 1024], [2048, 1024], [3072, 1536], [4097, 2048], [6144, 3072], [16000, 3072]]) assert.equal(wb.readHeapMb({ totalMb: 16384, availableMb: available }), heap, `${available} MB available`);
+  assert.equal(wb.readHeapMb({ totalMb: 8192, availableMb: 7000 }), 2048);
+  // Read when the read starts, unless a test gives its own.
   try {
-    wb.setReadLimits({ freeMb: () => 3072 });
-    assert.deepEqual(wb.readLimits(), { heapMb: 1536, timeoutMs: 120000, freeMb: 3072, short: true });
-    wb.setReadLimits({ freeMb: () => 9000 });
-    assert.deepEqual(wb.readLimits(), { heapMb: 3072, timeoutMs: 120000, freeMb: 9000, short: false });
+    wb.setReadLimits({ memory: machine(3072) });
+    assert.deepEqual(wb.readLimits(), { heapMb: 1536, timeoutMs: 120000, replyMb: 256, memory: { totalMb: 16384, availableMb: 3072 }, short: true });
+    wb.setReadLimits({ memory: machine(9000) });
+    assert.equal(wb.readLimits().heapMb, 3072);
+    assert.equal(wb.readLimits().short, false);
+    wb.setReadLimits({ memory: () => ({ totalMb: 16384 }) });
+    assert.equal(wb.readLimits().heapMb, 3072);
   } finally {
     wb.setReadLimits(DEFAULTS);
   }
+});
+
+test("available memory is read on Windows (os.freemem) and Linux (MemAvailable), and not on macOS or elsewhere", () => {
+  const GB = 1024 * 1024 * 1024;
+  const meminfo = "MemTotal:       16378020 kB\nMemFree:          812344 kB\nMemAvailable:   10547200 kB\nBuffers:          100 kB\n";
+  const never = () => assert.fail("not read on this platform");
+  assert.equal(wb.availableMb("win32", never, () => 6 * GB), 6144);
+  // Linux: MemAvailable, not MemFree (which an older libuv gives as os.freemem()).
+  assert.equal(wb.availableMb("linux", () => meminfo, never), 10300);
+  assert.equal(wb.availableMb("linux", () => "MemTotal: 1 kB\nMemFree: 1 kB\n", never), undefined);
+  assert.equal(
+    wb.availableMb("linux", () => {
+      throw new Error("EACCES");
+    }, never),
+    undefined,
+  );
+  // macOS: os.freemem() counts free pages only, so there is no reading and the limit is the ceiling.
+  assert.equal(wb.availableMb("darwin", never, never), undefined);
+  assert.equal(wb.availableMb("freebsd", never, never), undefined);
+  // This machine.
+  if (process.platform === "linux") assert.ok(wb.availableMb() > 0);
 });
 
 test("the child gets the heap limit, the reader's own folder, and none of the host's environment but what Node needs", async () => {
@@ -202,7 +243,7 @@ test("the child gets the heap limit, the reader's own folder, and none of the ho
   process.env.SHEET_EDITOR_TEST_SECRET = "host only";
   let got;
   try {
-    wb.setReadLimits({ freeMb: () => 3000 });
+    wb.setReadLimits({ memory: machine(3000) });
     got = await wb.parseModel(small(), "xls", { readerFile: file });
   } finally {
     wb.setReadLimits(DEFAULTS);
@@ -223,7 +264,7 @@ test("the child gets the heap limit, the reader's own folder, and none of the ho
 test("short of free memory, a file that needs more is refused with a message that says why", async () => {
   // 917 KB of shared formulas that need more than 1,024 MB to read.
   try {
-    wb.setReadLimits({ freeMb: () => 1800 });
+    wb.setReadLimits({ memory: machine(1800) });
     await assert.rejects(wb.parseModel(books.sharedForm("upperSI", 200000), "xlsx", { name: "big.xlsx" }), {
       message:
         'Sheet Editor cannot open "big.xlsx": reading it needs more memory than is free right now. It used more than 1,024 MB, ' +
@@ -233,6 +274,55 @@ test("short of free memory, a file that needs more is refused with a message tha
     wb.setReadLimits(DEFAULTS);
   }
   await settled();
+});
+
+// ---------------------------------------------------------------------------- what crosses back
+
+test("a model larger than the reply limit is refused in the child, before it is sent", async () => {
+  // 2,000 cells that share a formula of 9,006 characters: 18,000,000 characters of formula text.
+  try {
+    wb.setReadLimits({ heapMb: 512, replyMb: 8 });
+    await assert.rejects(wb.parseModel(books.sharedForm("upperSI", 2000), "xlsx", { name: "wide.xlsx" }), {
+      message: 'Sheet Editor cannot open "wide.xlsx": it is too large or too complex to read here (its cells and formulas come to more than 8 MB). The file is unchanged.',
+    });
+  } finally {
+    wb.setReadLimits(DEFAULTS);
+  }
+  await settled();
+});
+
+test("the reply limit is 256 MB", () => {
+  assert.equal(limitsTs.READ_REPLY_MB, 256);
+  wb.setReadLimits(DEFAULTS);
+  assert.equal(wb.readLimits().replyMb, 256);
+});
+
+test("a formula crosses once for its cell, its formula cache and its formula text, and the model comes back the same", async () => {
+  const bytes = books.sharedForm("upperSI", 2000);
+  const reader = require(path.join(repo, "dist", "workbookReadThread.js"));
+  const text = reader.readWorkbook(bytes, "xlsx").sheets[0].cells.reduce((n, row) => n + row.reduce((m, c) => m + c.length, 0), 0);
+  assert.ok(text > 18000000, `${text} characters`);
+  const sent = require("v8").serialize(wb.sentModel(reader.readWorkbook(bytes, "xlsx")));
+  // Not three copies: the cache and the formula text as SheetJS read it are the cell's own.
+  assert.ok(sent.length < 1.1 * text, `${sent.length} bytes sent for ${text} characters of cell text`);
+  const back = wb.receivedModel(require("v8").deserialize(sent), bytes);
+  assert.deepEqual(back, await wb.parseModel(bytes, "xlsx"));
+  await settled();
+});
+
+test("what a file can make the host take: just under the reply limit it opens within the stated bound, just over it is refused", async () => {
+  // The readme's bound, at 256 MB: the host's peak grows by at most 3.3 times the limit, and
+  // the open document holds at most the limit in heap. Here at 16 MB, with 1,800 and 1,900
+  // cells of a 9,006-character shared formula: 16,200,000 and 17,100,000 characters.
+  const limits = { heapMb: 512, timeoutMs: 20000, replyMb: 16 };
+  const under = await openFresh(books.sharedForm("upperSI", 1800), "under.xlsx", 60000, limits);
+  assert.equal(under.error, undefined);
+  assert.ok(under.opened);
+  assert.ok(under.peakGrewMb < 3.3 * 16 + 24, `the host's peak memory rose by ${Math.round(under.peakGrewMb)} MB`);
+  assert.ok(under.heldMb < 16 + 8, `the open document holds ${Math.round(under.heldMb)} MB of heap`);
+  const over = await openFresh(books.sharedForm("upperSI", 1900), "over.xlsx", 60000, limits);
+  assert.match(over.error ?? "(opened)", /^Sheet Editor cannot open "(?:[a-z0-9]+-)?over\.xlsx": it is too large or too complex to read here \(its cells and formulas come to more than 16 MB\)\. The file is unchanged\.$/);
+  assert.ok(over.peakGrewMb < 24, `the host's peak memory rose by ${Math.round(over.peakGrewMb)} MB`);
 });
 
 // ---------------------------------------------------------------------------- the child's life

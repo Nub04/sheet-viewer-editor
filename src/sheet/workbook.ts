@@ -21,8 +21,8 @@ import { DATE_PART, ELAPSED, PLACES, SECONDS, TIME_PART, dateText } from "./date
 import { MAX_SHEET_CELLS, countText } from "./limits";
 import { ReadOptions, readInChild } from "./readProcess";
 
-export { stopAllReads, readLimits, readHeapMb, readState, setReadLimits, ReadCancelled } from "./readProcess";
-export type { ReadOptions } from "./readProcess";
+export { stopAllReads, readLimits, readHeapMb, readHeapCeilingMb, availableMb, readState, setReadLimits, ReadCancelled } from "./readProcess";
+export type { ReadOptions, MemoryReading } from "./readProcess";
 
 // The formula engine is plain JS shared with the webview; it sits next to
 // this file in dist/ and is not bundled.
@@ -726,19 +726,107 @@ export function parseOwnFormat(bytes: Uint8Array, fileType: FileType): Model | u
   return withPrototypeGuard(() => parseDelimitedModel(bytes, fileType));
 }
 
+/** A text at least this long crosses from the reader once, however many cells hold it (see sentModel). */
+const SHARED_TEXT = 64;
+
 /**
- * What crosses from the reader's process to the extension host: the model without the bytes the
- * host already holds and without the opened copy of the cells, which receivedModel makes again
- * from the cells (a copy sent across would not share their strings, and would take as much
- * memory again).
+ * What the reader sends (see sentModel). In the cells, the formula caches and the formula
+ * texts, a number is the index of a text in `strings`; a value of another kind than a string
+ * is wrapped in a one-element array; and in a formula cache or a formula text, null stands
+ * for what the cell itself holds (the cell's text, or that text without its "=").
  */
-export function sentModel(model: Model): Model {
-  if (model.xlsx) model.xlsx = { ...model.xlsx, bytes: new Uint8Array(0), snapshot: [] };
-  return model;
+export interface SentModel {
+  model: Model;
+  strings: string[];
 }
 
-/** The model the reader sent (see sentModel), with what it left out put back; `bytes` are the ones it read. */
-export function receivedModel(model: Model, bytes: Uint8Array): Model {
+/** The row and column of a "row:col" key of a formula cache or a formula text. */
+function cellAt(key: string): [number, number] {
+  const colon = key.indexOf(":");
+  return [Number(key.slice(0, colon)), Number(key.slice(colon + 1))];
+}
+
+/**
+ * What crosses from the reader's process to the extension host, which receivedModel turns
+ * back into the model. Serialization does not share strings: a formula held by its cell, its
+ * formula cache and its formula text would cross three times, and be held three times in the
+ * host, and a long text in many cells once for each. So the cache and the formula text cross
+ * as null when they hold what the cell holds, and each text of SHARED_TEXT characters or more
+ * crosses once, in `strings`. The bytes the host already holds, and the opened copy of the
+ * cells, which receivedModel makes again, do not cross. Changes `model`. Gives undefined, and
+ * stops, once the texts come to more than `maxChars` characters.
+ */
+export function sentModel(model: Model, maxChars = Infinity): SentModel | undefined {
+  if (model.xlsx) model.xlsx = { ...model.xlsx, bytes: new Uint8Array(0), snapshot: [] };
+  const strings: string[] = [];
+  const index = new Map<string, number>();
+  let chars = 0;
+  const packed = (v: unknown): unknown => {
+    if (typeof v !== "string") return [v];
+    if (v.length < SHARED_TEXT) {
+      chars += v.length;
+      return v;
+    }
+    let i = index.get(v);
+    if (i === undefined) {
+      i = strings.push(v) - 1;
+      index.set(v, i);
+      chars += v.length;
+    }
+    return i;
+  };
+  const formulas = (model.xlsx?.formulas ?? []) as Map<string, unknown>[];
+  for (const [n, sheet] of model.sheets.entries()) {
+    const cells = sheet.cells as unknown[][];
+    // Before the cells are packed, while they can be compared.
+    for (const [key, cached] of Object.entries(sheet.fc ?? {}) as [string, unknown[]][]) {
+      const [r, c] = cellAt(key);
+      cached[0] = cached[0] === cells[r]?.[c] ? null : packed(cached[0]);
+    }
+    const texts = formulas[n];
+    for (const [key, text] of texts ?? []) {
+      const [r, c] = cellAt(key);
+      const cell = cells[r]?.[c];
+      const same = typeof text === "string" && typeof cell === "string" && cell.length === text.length + 1 && cell.charCodeAt(0) === 61 && cell.endsWith(text);
+      texts!.set(key, same ? null : packed(text));
+    }
+    if (chars > maxChars) return undefined;
+    for (const row of cells) {
+      for (let c = 0; c < row.length; c++) if (c in row) row[c] = packed(row[c]);
+      if (chars > maxChars) return undefined;
+    }
+  }
+  // Formula texts of a sheet the model does not have, if any.
+  for (const texts of formulas.slice(model.sheets.length)) for (const [key, text] of texts) texts.set(key, packed(text));
+  if (chars > maxChars) return undefined;
+  return { model, strings };
+}
+
+/** The model the reader sent (see sentModel), with its texts and what it left out put back; `bytes` are the ones it read. */
+export function receivedModel(sent: SentModel, bytes: Uint8Array): Model {
+  const { model, strings } = sent;
+  const unpacked = (v: unknown): unknown => (typeof v === "number" ? strings[v] : Array.isArray(v) ? v[0] : v);
+  const formulas = (model.xlsx?.formulas ?? []) as Map<string, unknown>[];
+  for (const [n, sheet] of model.sheets.entries()) {
+    const cells = sheet.cells as unknown[][];
+    for (const row of cells) for (let c = 0; c < row.length; c++) if (c in row) row[c] = unpacked(row[c]);
+    for (const [key, cached] of Object.entries(sheet.fc ?? {}) as [string, unknown[]][]) {
+      if (cached[0] !== null) cached[0] = unpacked(cached[0]);
+      else {
+        const [r, c] = cellAt(key);
+        cached[0] = cells[r][c];
+      }
+    }
+    const texts = formulas[n];
+    for (const [key, text] of texts ?? []) {
+      if (text !== null) texts!.set(key, unpacked(text));
+      else {
+        const [r, c] = cellAt(key);
+        texts!.set(key, (cells[r][c] as string).slice(1));
+      }
+    }
+  }
+  for (const texts of formulas.slice(model.sheets.length)) for (const [key, text] of texts) texts.set(key, unpacked(text));
   if (model.xlsx) {
     model.xlsx.bytes = bytes;
     model.xlsx.snapshot = snapshotOf(model.sheets);

@@ -17,9 +17,9 @@ if (isMainThread && process.argv.includes(READER_ARG) && process.send) {
   const done = () => process.exit(0);
   // The host went away, or closed the channel: nothing is left to read for.
   process.on("disconnect", done);
-  process.once("message", (job: { bytes: Uint8Array; fileType: string; heapMb: number }) => {
+  process.once("message", (job: { bytes: Uint8Array; fileType: string; heapMb: number; replyMb: number }) => {
     const reader = new Worker(path.join(__dirname, "workbookReadThread.js"), {
-      workerData: { readerJob: { bytes: job.bytes, fileType: job.fileType } },
+      workerData: { readerJob: { bytes: job.bytes, fileType: job.fileType, replyMb: job.replyMb } },
       resourceLimits: { maxOldGenerationSizeMb: job.heapMb },
     });
     // The thread's first word is the answer: its message, its error, or its exit.

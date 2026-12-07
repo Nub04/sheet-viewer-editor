@@ -16,10 +16,15 @@ export const MAX_MAT_ELEMENT_BYTES = 512 * 1024 * 1024;
 
 /**
  * The heap limit, in MB, of the child process that reads a workbook with SheetJS (.xlsx,
- * .xlsm, .xlsb, .xls, .ods, and the package of an .xlsx/.xlsm backup): half of the memory
- * free when the read starts (os.freemem()), but at least READ_HEAP_MIN_MB and at most
- * READ_HEAP_MAX_MB. So a file that needs more than half of what is free is refused, with a
- * message that says so, before it pushes the machine into swap.
+ * .xlsm, .xlsb, .xls, .ods, and the package of an .xlsx/.xlsm backup). Its ceiling is a
+ * quarter of the machine's memory, at least READ_HEAP_MIN_MB and at most READ_HEAP_MAX_MB.
+ * Where the memory available when the read starts can be read, the limit is also no more
+ * than half of that, but never under READ_HEAP_MIN_MB: so a file that needs more than half
+ * of what is available is refused, with a message that says so, before it pushes the machine
+ * into swap. Available memory is read on Windows (os.freemem(), the available physical
+ * memory) and on Linux (MemAvailable in /proc/meminfo). It is not read on macOS, where
+ * os.freemem() counts only free pages: there the limit is the ceiling, 3,072 MB on a Mac
+ * with 16 GB, whatever else runs.
  *
  * SheetJS can build far more than a file holds: it copies a shared formula's text, shifted,
  * into every cell the formula covers, so a 1.57 MB .xls reached 635 MB. The read runs in its
@@ -29,8 +34,9 @@ export const MAX_MAT_ELEMENT_BYTES = 512 * 1024 * 1024;
  * one shared formula opened with 768 MB and not with 512 MB; one of 1,000,000 rows of four
  * columns (two numbers, a shared formula, text) with 1,280 MB and not with 1,024 MB; and one
  * of 880,000 rows of twenty columns of numbers, 17,600,000 cells, the largest whose sheet
- * fits in MAX_WORKBOOK_PART_BYTES, with 2,048 MB and not with 1,536 MB. With 3 GB free the
- * limit is 1,536 MB, so that last sheet is refused there, as needing more memory than is free.
+ * fits in MAX_WORKBOOK_PART_BYTES, with 2,048 MB and not with 1,536 MB. So that sheet opens on
+ * a machine with 8 GB or more, and is refused, as needing more memory than is free, on Windows
+ * or Linux while 3 GB are available (a limit of 1,536 MB).
  */
 export const READ_HEAP_MAX_MB = 3072;
 export const READ_HEAP_MIN_MB = 1024;
@@ -42,6 +48,22 @@ export const READ_HEAP_MIN_MB = 1024;
  * held it for 172 s) is refused at this limit instead.
  */
 export const READ_TIME_MS = 120_000;
+
+/**
+ * The most MB the model may take as the child sends it to the extension host, which takes it
+ * in at once and then holds it while the file is open. The child's heap limit does not bound
+ * the host: a 226 KB file of shared formulas that reads within it holds 430 MB of formula
+ * text in its cells. Sent as it was, that was a 1,291 MB reply and a 4,028 MB peak in the
+ * host. A model larger than this is refused in the child, before it is sent, and a formula
+ * crosses once for its cell, its formula cache and its formula text (see workbook.ts's
+ * sentModel). Measured on Node 26: the largest honest sheets send 79 MB (1,000,000 rows of
+ * one formula), 109 MB (1,000,000 rows of four columns) and 123 MB (880,000 rows of twenty
+ * columns of numbers), so this is 2.1 times the largest. A file built to send just under it
+ * (261,000,000 characters) raised the host's peak by 816 to 823 MB while it was taken in,
+ * which stopped the host for 430 ms, and the open file held 259 MB of the host's heap; the
+ * sheet of four columns raises the peak by 1,093 MB.
+ */
+export const READ_REPLY_MB = 256;
 
 /**
  * Most bytes one part of a workbook's zip may unpack to, by what its zip entry declares,
