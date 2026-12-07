@@ -84,7 +84,15 @@ function withProgress(options, task) {
     token.isCancellationRequested = true;
     for (const f of listeners) f();
   };
-  const token = { isCancellationRequested: false, onCancellationRequested: (f) => (listeners.push(f), { dispose() {} }) };
+  // Like VS Code's token: dispose removes the listener. `listening()` counts those left.
+  const token = {
+    isCancellationRequested: false,
+    onCancellationRequested: (f) => {
+      listeners.push(f);
+      return { dispose: () => listeners.includes(f) && listeners.splice(listeners.indexOf(f), 1) };
+    },
+  };
+  shown.listening = () => listeners.length;
   fake.progress.push(shown);
   return Promise.resolve(task({ report: (v) => shown.messages.push(v.message) }, token)).finally(() => (shown.done = true));
 }

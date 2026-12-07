@@ -522,6 +522,49 @@ test("an open file whose model keeps typed arrays holds them, not the answer the
   );
 });
 
+test("a read refused at a limit keeps nothing of the file, also while its error is kept", async () => {
+  // The error's stack refers to the reader's closures; one of them kept the file's bytes, so
+  // whatever kept the error (here the test; in the editor the notification's Cancel button)
+  // kept the whole file: 24 MB for a refused file of 24 MB. Measured in a new process, which
+  // can collect its garbage on demand.
+  const XLSX = require("xlsx");
+  const crypto = require("crypto");
+  const rows = Array.from({ length: 20000 }, () => [crypto.randomBytes(300).toString("base64")]);
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(rows), "S");
+  const input = path.join(childTmp, "refused-kept.xlsx");
+  fs.writeFileSync(input, XLSX.write(book, { type: "buffer", bookType: "xlsx" }));
+  const script = `
+const fs = require("fs");
+const wb = require(${JSON.stringify(path.join(repo, "dist", "workbook.js"))});
+const outside = async () => {
+  for (let i = 0; i < 4; i++) {
+    global.gc();
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return process.memoryUsage().arrayBuffers / 1048576;
+};
+(async () => {
+  wb.setReadLimits({ replyMb: 1 });
+  let bytes = new Uint8Array(fs.readFileSync(${JSON.stringify(input)}));
+  const fileMb = bytes.length / 1048576;
+  // Here this process holds the file; after the read it does not.
+  const withFile = await outside();
+  const err = await wb.parseModel(bytes, "xlsx", { signal: new AbortController().signal, name: "refused.xlsx" }).catch((e) => e);
+  bytes = undefined;
+  for (let t = Date.now(); wb.readState().running && Date.now() - t < 5000; ) await new Promise((r) => setTimeout(r, 20));
+  const kept = (await outside()) - (withFile - fileMb);
+  process.stdout.write(JSON.stringify({ message: err.message, fileMb, kept }));
+  process.exit(0);
+})();`;
+  const got = await new Promise((resolve, reject) =>
+    execFile(process.execPath, ["--expose-gc", "-e", script], { cwd: repo, encoding: "utf8", timeout: 60000 }, (err, stdout) => (err && !stdout ? reject(err) : resolve(JSON.parse(stdout)))),
+  );
+  assert.match(got.message, /come to more than 1 MB/);
+  assert.ok(got.fileMb > 5, `a file of ${got.fileMb} MB`);
+  assert.ok(got.kept < got.fileMb / 2, `${got.kept.toFixed(1)} MB kept of a file of ${got.fileMb.toFixed(1)} MB`);
+});
+
 // ---------------------------------------------------------------------------- the child's life
 
 test("an ordinary workbook reads in a child while the host's timers run, and the child is gone after", async () => {
@@ -929,6 +972,8 @@ test("a read that runs or waits 2 s shows a notification with the file's name, w
     assert.equal(doc.model.sheets[0].cells[0][0], "1");
     assert.deepEqual(waiting.messages, ['Waiting for "slow-progress.xlsx" to be read first.', "Reading the file."]);
     await until(() => running.done && waiting.done, 1000, "the notifications close");
+    // Neither keeps a listener on its Cancel button, through which it would keep the read.
+    assert.deepEqual([running.listening(), waiting.listening()], [0, 0]);
   } finally {
     t.mock.timers.reset();
     sp.workbook.stopAllReads();

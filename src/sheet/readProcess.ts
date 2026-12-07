@@ -271,20 +271,23 @@ export function readState(): { running: boolean; pid?: number; waiting: number }
 
 /** Reads `bytes` with SheetJS in a child process, after the reads before it. See workbook.ts's parseModel. */
 export function readInChild(bytes: Uint8Array, fileType: LibraryFileType, options: ReadOptions = {}): Promise<SentModel> {
-  return new Promise<SentModel>((resolve, reject) => {
-    if (options.signal?.aborted) {
-      reject(new ReadCancelled());
-      return;
-    }
-    const read: Read = { bytes, fileType, options, resolve, reject, settled: false };
-    if (options.signal) {
-      read.onAbort = () => settle(read, new ReadCancelled());
-      options.signal.addEventListener("abort", read.onAbort, { once: true });
-    }
-    queue.push(read);
-    if (running) options.onState?.({ behind: running.options.name });
-    next();
+  if (options.signal?.aborted) return Promise.reject(new ReadCancelled());
+  // No closure here refers to `bytes`, only the read, which lets them go when it ends. The stack
+  // of a read's error refers to these closures, and a closure that referred to `bytes` kept the
+  // whole file for as long as anything kept that error.
+  const read: Read = { bytes, fileType, options, resolve: () => {}, reject: () => {}, settled: false };
+  const done = new Promise<SentModel>((resolve, reject) => {
+    read.resolve = resolve;
+    read.reject = reject;
   });
+  if (options.signal) {
+    read.onAbort = () => settle(read, new ReadCancelled());
+    options.signal.addEventListener("abort", read.onAbort, { once: true });
+  }
+  queue.push(read);
+  if (running) options.onState?.({ behind: running.options.name });
+  next();
+  return done;
 }
 
 /** Ends every read, running or waiting, as cancelled, and kills the running child: the extension is stopping. */

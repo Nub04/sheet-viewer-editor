@@ -57,10 +57,11 @@ async function readWithProgress(uri: vscode.Uri, bytes: Uint8Array, signal: Abor
     void vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Sheet Editor: "${name}"`, cancellable: true }, (progress, token) => {
       report = (message) => progress.report({ message });
       report(state);
-      token.onCancellationRequested(abort);
+      // Removed when the read ends, so the button does not keep the read and its error.
+      const cancel = token.onCancellationRequested(abort);
       return reading.then(
-        () => undefined,
-        () => undefined,
+        () => cancel.dispose(),
+        () => cancel.dispose(),
       );
     });
   }, READ_PROGRESS_MS);
