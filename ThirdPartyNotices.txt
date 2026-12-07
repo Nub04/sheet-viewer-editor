@@ -1196,7 +1196,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-libheif-js (libheif compiled to WebAssembly) 1.23.5  (LGPL-3.0)  https://github.com/catdad-experiments/libheif-js
+libheif-js (libheif compiled to WebAssembly) 1.23.7  (LGPL-3.0)  https://github.com/catdad-experiments/libheif-js
 ==============================================================================
                    GNU LESSER GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007

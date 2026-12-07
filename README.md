@@ -310,7 +310,9 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     most 1,024 MB together, a part listed more than once counted each time.
     Previews of PowerPoint slide text keep their own lower limits. A zip whose
     directory lists entries that share their data is refused as damaged. A
-    `.zip` that is only listed is not affected.
+    `.zip` that is only listed is not affected. Extract stops, with that
+    message, at a file of the `.zip` that unpacks to more than 512 MB; the
+    files before it are already written.
   - A workbook with more than 65,535 sheets is refused.
 - **Extract** skips any file that would be written through a symbolic link
   already in the chosen folder, and the message says how many were skipped.
