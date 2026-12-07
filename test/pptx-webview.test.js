@@ -117,3 +117,20 @@ test("a slide that can't be loaded keeps its message through later refreshes", a
     w.restore();
   }
 });
+
+test("the outline banner shows a notice as the whole sentence, and a reason with the usual ending", async () => {
+  const w = boot();
+  try {
+    const notice = "This presentation links to outside files, so it is shown as text only.";
+    await w.dom.message({ type: "outline", name: "d.pptx", reason: "This presentation links to outside files", notice, slides: [] });
+    await flush();
+    const banner = w.dom.document.querySelector(".pp-banner");
+    assert.equal(banner.textContent, notice);
+    assert.equal(banner.hidden, false);
+    await w.dom.message({ type: "outline", name: "d.pptx", reason: "PowerPoint isn't available here", slides: [] });
+    await flush();
+    assert.equal(banner.textContent, "PowerPoint isn't available here. Showing slide text only.");
+  } finally {
+    w.restore();
+  }
+});

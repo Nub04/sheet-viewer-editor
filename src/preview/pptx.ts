@@ -12,6 +12,7 @@ import {
   SlideCache,
   currentHost,
   describeExportError,
+  outlineNotice,
   exportCacheKey,
   extractOutline,
   openWithWindowsShell,
@@ -209,7 +210,8 @@ export class PptxPreview {
     return this.panel.webview.asWebviewUri(vscode.Uri.file(file)).toString();
   }
 
-  private async showOutline(reason: string, outline: () => Promise<OutlineSlide[]>, token: object): Promise<void> {
+  /** `notice`, when given, is the whole banner sentence (see outlineNotice); otherwise the banner is built from `reason`. */
+  private async showOutline(reason: string, outline: () => Promise<OutlineSlide[]>, token: object, notice?: string): Promise<void> {
     let slides: OutlineSlide[];
     try {
       slides = await outline();
@@ -217,7 +219,7 @@ export class PptxPreview {
       if (token === this.token) this.emit({ type: "error", message: errorMessage(err) });
       return;
     }
-    if (token === this.token) this.emit({ type: "outline", name: this.name, reason, slides });
+    if (token === this.token) this.emit({ type: "outline", name: this.name, reason, slides, ...(notice ? { notice } : {}) });
   }
 
   private listener(token: object): DeckListener {
@@ -246,7 +248,7 @@ export class PptxPreview {
       fail: (err, outline) => {
         if (!live()) return;
         if (!outline) this.emit({ type: "error", message: errorMessage(err) });
-        else void this.showOutline(describeExportError(err), outline, token);
+        else void this.showOutline(describeExportError(err), outline, token, outlineNotice(err));
       },
     };
   }

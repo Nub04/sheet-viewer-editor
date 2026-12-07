@@ -220,11 +220,11 @@ after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
 const fakePaths = isWin ? {} : writeFakes(tmpRoot);
 const fakeHost = (name) => ({ kind: "win32", powershell: fakePaths[name] });
 
-const ZIP_HEAD = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0, 0, 0]);
+const { PLAIN_DECK } = require("./pptx-fakes");
 
 function makeJob(extra) {
   return new lib.DeckExport({
-    bytes: ZIP_HEAD,
+    bytes: PLAIN_DECK,
     ext: "pptx",
     width: 1920,
     host: fakeHost("ok"),
@@ -234,11 +234,13 @@ function makeJob(extra) {
   });
 }
 
-test("checkPackage: OLE containers are encrypted, non-zip bytes are invalid, zip passes", () => {
+test("checkPackage: OLE containers are encrypted, non-zip bytes are invalid, a readable package passes", () => {
   const ole = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0]);
   assert.equal(lib.checkPackage(ole).code, "encrypted");
   assert.equal(lib.checkPackage(new Uint8Array([1, 2, 3, 4, 5])).code, "invalid-package");
-  assert.equal(lib.checkPackage(ZIP_HEAD), undefined);
+  assert.equal(lib.checkPackage(PLAIN_DECK), undefined);
+  // A zip header with nothing after it cannot be checked for outside links, so it is not opened.
+  assert.equal(lib.checkPackage(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0, 0, 0])).code, "invalid-package");
 });
 
 test("describeExportError gives a readable reason for each known code", () => {

@@ -89,6 +89,10 @@ wait
 `,
   // Replaces itself with sleep, so a kill ends the process and its pipes close normally.
   hangExec: `#!/bin/bash\n${ARGS}exec sleep 60\n`,
+  // PowerPoint would not take AutomationSecurity = 3, so the real script stops before it opens the deck.
+  macroGuard: `#!/bin/bash\n${ARGS}echo '{"type":"error","code":"macro-guard","message":"PowerPoint could not be set to keep macros off, so the deck was not opened."}'
+exit 1
+`,
   // PowerPoint missing.
   notInstalled: `#!/bin/bash\n${ARGS}echo '{"type":"error","code":"not-installed","message":"Microsoft PowerPoint is not installed."}'
 exit 1
@@ -151,6 +155,12 @@ function recorder() {
   return rec;
 }
 
-const ZIP_HEAD = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0, 0, 0]);
+// The smallest deck checkPackage passes: a readable zip with a presentation part and no
+// relationships to outside files. (Eight bytes of zip header used to do; a package the
+// check cannot read is now kept from PowerPoint.)
+const { zipSync, strToU8 } = require("fflate");
+const PLAIN_DECK = zipSync({
+  "ppt/presentation.xml": strToU8('<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:sldIdLst/></p:presentation>'),
+});
 
-module.exports = { writeFakes, withEnv, lines, sleep, recorder, ZIP_HEAD };
+module.exports = { writeFakes, withEnv, lines, sleep, recorder, PLAIN_DECK };

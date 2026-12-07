@@ -315,35 +315,217 @@ export interface ExportOptions {
 
 const OLE_MAGIC = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
 
-/** True when presentation.xml carries a password to modify (p:modifyVerifier). */
-function hasModifyPassword(bytes: Uint8Array): boolean {
-  try {
-    const files = unzipSync(bytes, {
-      filter: (f) => f.name === "ppt/presentation.xml" && f.originalSize <= MAX_PART_BYTES,
-    });
-    const pres = files["ppt/presentation.xml"];
-    return !!pres && /<(?:[\w.-]+:)?modifyVerifier[\s/>]/.test(strFromU8(pres));
-  } catch {
-    return false;
-  }
-}
-
-/**
- * What a .pptx or .pptm must look like before PowerPoint is asked to open it. An OLE
- * container is an encrypted (or rights-protected) package, and a deck with a password
- * to modify may also prompt: PowerPoint would show a password dialog on the user's
- * desktop and wait for it, so such a file never reaches PowerPoint.
- */
-export function checkPackage(bytes: Uint8Array): ExportError | undefined {
+/** An OLE container is an encrypted (or rights-protected) package; anything else must be a zip. */
+function checkContainer(bytes: Uint8Array): ExportError | undefined {
   if (bytes.length >= OLE_MAGIC.length && OLE_MAGIC.every((b, i) => bytes[i] === b)) {
     return new ExportError("encrypted", "The presentation is encrypted or password protected.");
   }
   if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
     return new ExportError("invalid-package", "This file isn't a valid PowerPoint package.");
   }
-  if (hasModifyPassword(bytes)) {
+  return undefined;
+}
+
+/**
+ * The relationship types of a hyperlink. PowerPoint follows one only when it is clicked
+ * in a slide show, so a hyperlink to an outside file or web page is allowed.
+ */
+const HYPERLINK_TYPES = new Set([
+  "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
+  "http://purl.oclc.org/ooxml/officeDocument/relationships/hyperlink",
+]);
+
+/** A zip entry name as a part name: forward slashes, no leading slash, percent-decoded, lower case. Undefined when it cannot be decoded. */
+function partNameOf(entry: string): string | undefined {
+  try {
+    return decodeURIComponent(entry.replace(/\\/g, "/").replace(/^\/+/, "")).toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+/** A relationships part: "<folder>/_rels/<source>.rels", or "_rels/.rels" for the package. */
+const isRelsPart = (name: string): boolean => /(^|\/)_rels\/[^/]*\.rels$/.test(name);
+/** One piece of a part stored in several zip entries ("[0].piece" ... "[n].last.piece"). */
+const isPiece = (name: string): boolean => /(^|\/)\[\d+\](\.last)?\.piece$/.test(name);
+
+/**
+ * The text of an XML part. UTF-8 or UTF-16, as the package format allows, told apart by a
+ * byte order mark or the first bytes of "<"; undefined for bytes that are neither, or a
+ * declaration that names another encoding.
+ */
+function xmlText(bytes: Uint8Array): string | undefined {
+  let encoding = "utf-8";
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) encoding = "utf-16le";
+  else if (bytes[0] === 0xfe && bytes[1] === 0xff) encoding = "utf-16be";
+  else if (bytes[0] === 0x3c && bytes[1] === 0x00) encoding = "utf-16le";
+  else if (bytes[0] === 0x00 && bytes[1] === 0x3c) encoding = "utf-16be";
+  let text: string;
+  try {
+    // ignoreBOM false: the decoder drops the byte order mark it was chosen by.
+    text = new TextDecoder(encoding, { fatal: true }).decode(bytes);
+  } catch {
+    return undefined;
+  }
+  const declared = /^\s*<\?xml\s[^>]*?\bencoding\s*=\s*["']([^"']*)["']/.exec(text)?.[1];
+  if (declared !== undefined && !/^utf-?(8|16)$/i.test(declared.trim())) return undefined;
+  return text;
+}
+
+interface PackageRelationship {
+  /** The relationships part it is in. */
+  part: string;
+  id: string;
+  type: string;
+  target: string;
+  /** False only for TargetMode left out or exactly "Internal", with a target inside the package. */
+  external: boolean;
+}
+
+/**
+ * The relationships of one relationships part, or undefined when the part cannot be read
+ * the way PowerPoint would read it: not UTF-8 or UTF-16, a document type declaration
+ * (which could define entities), a relationship with an attribute given twice, or XML
+ * that stops before its root element closes (an entry whose stated size is smaller than
+ * its data is cut there without an error).
+ */
+function readRelationships(part: string, bytes: Uint8Array): PackageRelationship[] | undefined {
+  const xml = xmlText(bytes);
+  if (xml === undefined || /<!DOCTYPE|<!ENTITY/i.test(xml)) return undefined;
+  const out: PackageRelationship[] = [];
+  let depth = 0;
+  let roots = 0;
+  let closed = false;
+  let bad = false;
+  const scan = scanXml(xml, {
+    open(name, raw) {
+      if (closed || bad) {
+        bad = true;
+        return;
+      }
+      if (depth === 0) {
+        roots++;
+        if (name !== "Relationships") bad = true;
+      }
+      depth++;
+      if (name !== "Relationship") return;
+      const attrs: Record<string, string> = {};
+      for (const a of raw.matchAll(XML_ATTR)) {
+        if (a[1] in attrs) bad = true;
+        attrs[a[1]] = decodeEntities(a[2] ?? a[3] ?? "");
+      }
+      const target = attrs.Target ?? "";
+      const mode = attrs.TargetMode;
+      // Inside the package: a relative or "/"-rooted part name. Not "//host", "\\host",
+      // "C:\..." or any "scheme:" (a drive letter reads as one too).
+      const inside = !/^[\\/]{2}/.test(target.trim()) && !/^[a-z][a-z0-9+.-]*:/i.test(target.trim());
+      out.push({ part, id: attrs.Id ?? "", type: attrs.Type ?? "", target, external: !((mode === undefined || mode === "Internal") && inside) });
+    },
+    close() {
+      depth--;
+      if (depth < 0) bad = true;
+      if (depth === 0) closed = true;
+    },
+    text() {},
+  });
+  return !bad && scan.complete && roots === 1 && closed ? out : undefined;
+}
+
+/**
+ * Reads what checkPackage needs in one pass over the zip: every relationships part and
+ * ppt/presentation.xml. Fails (undefined) when the package cannot be read as PowerPoint
+ * reads it: an unreadable zip, two entries with the same part name (PowerPoint and this
+ * reader might each take another), a part stored in pieces, or relationships parts larger
+ * than MAX_PART_BYTES each or MAX_TOTAL_BYTES together.
+ */
+function readPackageParts(bytes: Uint8Array): { rels: Map<string, Uint8Array>; presentation?: Uint8Array } | undefined {
+  const seen = new Set<string>();
+  const wanted = new Map<string, string>(); // zip entry name -> part name
+  let total = 0;
+  let unreadable = false;
+  let files: Record<string, Uint8Array>;
+  try {
+    files = unzipSync(bytes, {
+      filter: (f) => {
+        const name = partNameOf(f.name);
+        if (name === undefined || isPiece(name)) {
+          unreadable = true;
+          return false;
+        }
+        if (name.endsWith("/")) return false;
+        if (seen.has(name)) unreadable = true;
+        seen.add(name);
+        if (unreadable) return false;
+        if (name === "ppt/presentation.xml") {
+          // As before: too large to hold a password to modify worth finding.
+          if (f.originalSize > MAX_PART_BYTES) return false;
+        } else if (isRelsPart(name)) {
+          if (f.originalSize > MAX_PART_BYTES || total + f.originalSize > MAX_TOTAL_BYTES) {
+            unreadable = true;
+            return false;
+          }
+          total += f.originalSize;
+        } else {
+          return false;
+        }
+        wanted.set(f.name, name);
+        return true;
+      },
+    });
+  } catch {
+    return undefined;
+  }
+  if (unreadable) return undefined;
+  const rels = new Map<string, Uint8Array>();
+  let presentation: Uint8Array | undefined;
+  for (const [entry, data] of Object.entries(files)) {
+    const name = wanted.get(entry);
+    if (name === "ppt/presentation.xml") presentation = data;
+    else if (name !== undefined) rels.set(name, data);
+  }
+  return { rels, presentation };
+}
+
+/**
+ * What a .pptx or .pptm must look like before PowerPoint is asked to open it.
+ *
+ * - An OLE container is an encrypted (or rights-protected) package, and a deck with a
+ *   password to modify may also prompt: PowerPoint would show a password dialog on the
+ *   user's desktop and wait for it.
+ * - A relationship to something outside the package (a picture, video, sound, linked
+ *   object or any other part that is not a hyperlink) is fetched by PowerPoint while it
+ *   renders the slides, from any web or network address the file names, which tells that
+ *   server the file was opened and can send the user's Windows sign-in to it. Every
+ *   relationships part is read, in any folder, and hyperlinks are the one external kind
+ *   allowed.
+ * - A package this reader cannot read the way PowerPoint does is not checked, so it is
+ *   not opened either.
+ *
+ * Such a file never reaches PowerPoint; the preview shows the slide text instead.
+ */
+export function checkPackage(bytes: Uint8Array): ExportError | undefined {
+  const container = checkContainer(bytes);
+  if (container) return container;
+  const unchecked = (why: string) => new ExportError("invalid-package", `This file isn't a valid PowerPoint package: ${why}.`);
+  const parts = readPackageParts(bytes);
+  if (!parts) return unchecked("its zip entries could not all be read");
+  for (const [name, data] of parts.rels) {
+    const rels = readRelationships(name, data);
+    if (!rels) return unchecked(`the relationships part ${name} could not be read`);
+    if (rels.some((r) => r.external && !HYPERLINK_TYPES.has(r.type))) {
+      return new ExportError("external-links", "The presentation links to outside files.");
+    }
+  }
+  const pres = parts.presentation;
+  if (pres && /<(?:[\w.-]+:)?modifyVerifier[\s/>]/.test(strFromU8(pres))) {
     return new ExportError("write-protected", "The presentation has a password to modify.");
   }
+  return undefined;
+}
+
+/** The sentence the text outline shows for a deck that was not given to PowerPoint because of `err`, when it has its own. */
+export function outlineNotice(err: unknown): string | undefined {
+  if (err instanceof ExportError && err.code === "external-links") return "This presentation links to outside files, so it is shown as text only.";
   return undefined;
 }
 
@@ -359,6 +541,10 @@ export function describeExportError(err: unknown): string {
         return "The presentation has a password to modify, so PowerPoint can't preview it here";
       case "invalid-package":
         return "This file isn't a valid PowerPoint package";
+      case "external-links":
+        return "This presentation links to outside files";
+      case "macro-guard":
+        return "PowerPoint couldn't be set to keep macros off, so the deck wasn't opened";
       case "open-failed":
         return "PowerPoint couldn't open this file. It may be damaged";
       case "timeout":
@@ -1603,8 +1789,10 @@ const yieldToHost = (): Promise<void> => new Promise((resolve) => setImmediate(r
  * deck never holds the extension host for long.
  */
 export async function extractOutline(bytes: Uint8Array): Promise<OutlineSlide[]> {
-  const bad = checkPackage(bytes);
-  if (bad && bad.code !== "write-protected") throw new Error(bad.message);
+  // Only the container: the outline reads text on this side and opens nothing a part links to,
+  // so it is the view for decks checkPackage keeps from PowerPoint.
+  const bad = checkContainer(bytes);
+  if (bad) throw new Error(bad.message);
   // fflate allocates each part from the size the archive header declares, so the
   // declared sizes are capped, per part and in total, before anything is inflated.
   let declaredTotal = 0;

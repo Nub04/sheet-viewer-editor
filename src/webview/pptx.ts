@@ -636,7 +636,9 @@ function showOutline(msg: any): void {
   titleEl.textContent = S.name;
   titleEl.title = S.name;
   counter.title = "";
-  banner.textContent = `${String(msg.reason ?? "PowerPoint isn't available here")}. Showing slide text only.`;
+  // A notice is the whole sentence (a deck kept from PowerPoint says why); a reason gets the usual ending.
+  banner.textContent =
+    typeof msg.notice === "string" ? msg.notice : `${String(msg.reason ?? "PowerPoint isn't available here")}. Showing slide text only.`;
   banner.hidden = false;
   cardEls = slides.map((s) => {
     const card = el("section", { class: "pp-card" }, el("h3", null, `${s.index}. ${s.title || "Untitled slide"}`));

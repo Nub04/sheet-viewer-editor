@@ -7,7 +7,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const Module = require("module");
-const { writeFakes, withEnv, lines, sleep } = require("./pptx-fakes");
+const { writeFakes, withEnv, lines, sleep, PLAIN_DECK } = require("./pptx-fakes");
 
 const posixOnly = process.platform === "win32" ? { skip: "uses a POSIX shell as the PowerShell stand-in" } : {};
 const repo = path.join(__dirname, "..");
@@ -83,7 +83,7 @@ function setup(name) {
   fs.copyFileSync(path.join(repo, "scripts", "export-slides.ps1"), path.join(dir, "ext", "dist", "export-slides.ps1"));
   const context = { globalStorageUri: Uri.file(path.join(dir, "gs")), extensionUri: Uri.file(path.join(dir, "ext")) };
   const deck = path.join(dir, "deck.pptx");
-  fs.writeFileSync(deck, Buffer.from([0x50, 0x4b, 3, 4, 0, 0, 0, 0, 1, 2, 3]));
+  fs.writeFileSync(deck, PLAIN_DECK);
   return { dir, context, deck };
 }
 
@@ -167,7 +167,9 @@ test("a changed file starts a new export and cancels the old one cooperatively",
     const pv = preview(ctx, p, { n: 0 });
     await pv.onMessage({ type: "ready" });
     await until(() => p.types().includes("slide"));
-    fs.writeFileSync(ctx.deck, Buffer.from([0x50, 0x4b, 3, 4, 0, 0, 0, 0, 9, 9, 9, 9]));
+    // Another deck, of another size: a new cache key.
+    const { zipSync, strToU8 } = require("fflate");
+    fs.writeFileSync(ctx.deck, zipSync({ "ppt/presentation.xml": strToU8('<p:presentation xmlns:p="p"><p:sldIdLst/></p:presentation>'), "docProps/app.xml": strToU8("<Properties/>") }));
     await pv.load();
     await until(() => p.types().includes("slidesDone"));
     const last = p.posted.slice(p.posted.findLastIndex((m) => m.type === "slidesStart"));
@@ -210,10 +212,36 @@ test("without PowerPoint the outline is shown, and a webview reload replays it w
   await pv.onMessage({ type: "ready" });
   assert.equal(p.posted.at(-1).type, "outline");
   assert.match(p.posted.at(-1).reason, /Linux/);
+  assert.equal(p.posted.at(-1).notice, undefined, "only a deck kept from PowerPoint for its links has its own notice");
   await pv.onMessage({ type: "ready" });
   assert.equal(p.posted.at(-1).type, "outline");
   assert.equal(reads.n, 1);
   pv.dispose();
+});
+
+test("a deck that links to outside files shows the outline with its one notice, and PowerShell never runs", posixOnly, async () => {
+  lib.setHostForTesting({ kind: "win32", powershell: fakes.ok });
+  const log = path.join(tmpRoot, "external.log");
+  const ctx = setup("external");
+  const { zipSync, strToU8 } = require("fflate");
+  const rels =
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://files.example/logo.png" TargetMode="External"/></Relationships>';
+  fs.writeFileSync(
+    ctx.deck,
+    zipSync({ "ppt/presentation.xml": strToU8('<p:presentation xmlns:p="p"><p:sldIdLst/></p:presentation>'), "ppt/_rels/presentation.xml.rels": strToU8(rels) }),
+  );
+  await withEnv({ FAKE_LOG: log }, async () => {
+    const p = panel();
+    const pv = preview(ctx, p, { n: 0 });
+    await pv.onMessage({ type: "ready" });
+    await until(() => p.types().includes("outline"));
+    const msg = p.posted.find((m) => m.type === "outline");
+    assert.equal(msg.notice, "This presentation links to outside files, so it is shown as text only.");
+    assert.equal(msg.reason, "This presentation links to outside files");
+    pv.dispose();
+  });
+  assert.deepEqual(lines(log), [], "PowerShell never ran");
 });
 
 test("shutdownPptx deletes this host's session folder and nothing else", posixOnly, async () => {

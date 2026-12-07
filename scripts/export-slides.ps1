@@ -371,8 +371,21 @@ try {
   if ($null -ne $oldSecurity) { $script:Run['security'] = [string][int]$oldSecurity }
   Save-State
   $app.DisplayAlerts = 1   # ppAlertsNone
-  # msoAutomationSecurityForceDisable: macros in a .pptm never run and never prompt.
-  if ($null -ne $oldSecurity) { try { $app.AutomationSecurity = 3 } catch { } }
+  # msoAutomationSecurityForceDisable: macros in a .pptm never run and never prompt. Fail closed:
+  # the deck is opened only once PowerPoint reports the setting back as 3. An old value that
+  # could not be read counts as a failure too, since it could not be put back afterwards.
+  $guarded = $false
+  if ($null -ne $oldSecurity) {
+    try {
+      $app.AutomationSecurity = 3
+      $guarded = ([int]$app.AutomationSecurity -eq 3)
+    } catch { $guarded = $false }
+  }
+  if ($null -eq $oldSecurity -or -not $guarded) {
+    Emit ([ordered]@{ type = 'error'; code = 'macro-guard'; message = 'PowerPoint could not be set to keep macros off, so the deck was not opened.' })
+    $exitCode = 1
+    throw 'handled'
+  }
   # ReadOnly, not Untitled, no window: the deck never gets a window or a save prompt.
   $stage = 'open'
   $pres = $app.Presentations.Open($In, -1, 0, 0)

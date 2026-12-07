@@ -6,7 +6,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const lib = require(path.join(__dirname, "..", "dist", "powerpoint.js"));
-const { writeFakes, withEnv, lines, sleep, recorder, ZIP_HEAD } = require("./pptx-fakes");
+const { writeFakes, withEnv, lines, sleep, recorder, PLAIN_DECK } = require("./pptx-fakes");
 
 const posixOnly = process.platform === "win32" ? { skip: "uses a POSIX shell as the PowerShell stand-in" } : {};
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sve-cache-test-"));
@@ -26,7 +26,7 @@ function newCache(fake = "ok", root) {
 }
 const key = (s) => require("crypto").createHash("sha1").update(s).digest("hex");
 function reader() {
-  const r = { calls: 0, read: async () => (r.calls++, ZIP_HEAD) };
+  const r = { calls: 0, read: async () => (r.calls++, PLAIN_DECK) };
   return r;
 }
 
@@ -269,14 +269,14 @@ test("the scan hook runs once on the deck an export reads; its result reaches li
   a.media = (m) => media.push(["a", m, a.events.length]);
   cache.open({ key: key("scan"), ext: "pptx", force: false, read: reader().read }, a);
   assert.equal(await a.ended, "done");
-  assert.deepEqual(media[0].slice(0, 2), ["a", { slides: ZIP_HEAD.length }]);
+  assert.deepEqual(media[0].slice(0, 2), ["a", { slides: PLAIN_DECK.length }]);
   assert.equal(media[0][2], 1, "right after start, before the first slide");
   const b = recorder();
   const second = reader();
   b.media = (m) => media.push(["b", m]);
   cache.open({ key: key("scan"), ext: "pptx", force: false, read: second.read }, b);
   assert.equal(second.calls, 0, "no deck read on a cache hit");
-  assert.deepEqual(media[1], ["b", { slides: ZIP_HEAD.length }]);
+  assert.deepEqual(media[1], ["b", { slides: PLAIN_DECK.length }]);
   assert.equal(scans, 1);
   // A throwing scan never fails the export.
   const c = new lib.SlideCache({

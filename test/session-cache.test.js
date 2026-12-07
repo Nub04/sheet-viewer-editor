@@ -7,7 +7,7 @@ const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
 const lib = require(path.join(__dirname, "..", "dist", "powerpoint.js"));
-const { writeFakes, withEnv, lines, sleep, recorder, ZIP_HEAD } = require("./pptx-fakes");
+const { writeFakes, withEnv, lines, sleep, recorder, PLAIN_DECK } = require("./pptx-fakes");
 
 const posixOnly = process.platform === "win32" ? { skip: "uses a POSIX shell as the PowerShell stand-in" } : {};
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sve-session-test-"));
@@ -70,8 +70,8 @@ test("two windows on one deck: closing one deletes only its own folder; the othe
   const k = key("same deck");
   const a = recorder();
   const b = recorder();
-  winA.open({ key: k, ext: "pptx", force: false, read: async () => ZIP_HEAD }, a);
-  winB.open({ key: k, ext: "pptx", force: false, read: async () => ZIP_HEAD }, b);
+  winA.open({ key: k, ext: "pptx", force: false, read: async () => PLAIN_DECK }, a);
+  winB.open({ key: k, ext: "pptx", force: false, read: async () => PLAIN_DECK }, b);
   assert.equal(await a.ended, "done");
   assert.equal(await b.ended, "done");
 
@@ -93,7 +93,7 @@ test("shutdown lets a running export stop at its next slide, then deletes the fo
     const root = path.join(tmpRoot, "shutdown-ok");
     const cache = cacheAt(root);
     const a = recorder();
-    cache.open({ key: key("busy"), ext: "pptx", force: false, read: async () => ZIP_HEAD }, a);
+    cache.open({ key: key("busy"), ext: "pptx", force: false, read: async () => PLAIN_DECK }, a);
     while (a.slides().length < 1) await sleep(10);
     const started = Date.now();
     assert.equal(await cache.shutdown(5000), true);
@@ -112,11 +112,11 @@ test("shutdown never kills: an export that cannot stop in time keeps the folder 
   const cache = cacheAt(root);
   // A finished deck first, so the session folder exists with real files in it.
   const first = recorder();
-  cache.open({ key: key("finished"), ext: "pptx", force: false, read: async () => ZIP_HEAD }, first);
+  cache.open({ key: key("finished"), ext: "pptx", force: false, read: async () => PLAIN_DECK }, first);
   assert.equal(await first.ended, "done");
   await withEnv({ FAKE_OPEN_DELAY: "1.5", FAKE_CLEANUP_LOG: cleanupLog, FAKE_DONE: done }, async () => {
     const a = recorder();
-    cache.open({ key: key("slow"), ext: "pptx", force: false, read: async () => ZIP_HEAD }, a);
+    cache.open({ key: key("slow"), ext: "pptx", force: false, read: async () => PLAIN_DECK }, a);
     await sleep(300); // PowerShell is "inside Presentations.Open"
     assert.equal(await cache.shutdown(200), false);
     assert.ok(fs.existsSync(root), "nothing deleted while the export may still write");
