@@ -55,12 +55,17 @@ const { watchMemory } = require(${JSON.stringify(path.join(__dirname, "helpers",
   });
 }
 
-/** Checks that `got` was refused with the plain message, and that it cost at most `timesSize` times its size in memory (plus 48 MB for the process) and `ms` milliseconds. */
-function assertRefusedCheaply(t, got, { timesSize = 4, ms = 2000 } = {}) {
+/**
+ * Checks that `got` was refused with the plain message, at a cost of at most `timesSize` times
+ * its size in memory (plus 16 MB for the process) and `ms` milliseconds. Measured here: up to
+ * about 5 times, nearly all of it v8.deserialize itself (an answer of 4,194,304 references to
+ * one object raised the peak by 40 MB for 8 MB).
+ */
+function assertRefusedCheaply(t, got, { timesSize = 6, ms = 2000 } = {}) {
   t.diagnostic(`${got.bytes} bytes: ${got.result}; ${Math.round(got.ms)} ms; peak rose by ${Math.round(got.peakGrewMb)} MB`);
   assert.equal(got.ended, undefined, got.ended);
   assert.match(got.result, /^Sheet Editor could not read this file: its reader's answer could not be read \(.+\)\.$/, got.result);
-  assert.ok(got.peakGrewMb < (timesSize * got.bytes) / MB + 48, `the peak rose by ${Math.round(got.peakGrewMb)} MB for an answer of ${Math.round(got.bytes / MB)} MB`);
+  assert.ok(got.peakGrewMb < (timesSize * got.bytes) / MB + 16, `the peak rose by ${Math.round(got.peakGrewMb)} MB for an answer of ${Math.round(got.bytes / MB)} MB`);
   assert.ok(got.ms < ms, `${Math.round(got.ms)} ms`);
 }
 
@@ -72,7 +77,7 @@ test("a boxed String in the answer is refused before its characters become keys"
   }
 });
 
-test("typed arrays reached from many places are counted each time: kept cells shared by 30 sheets are refused", async (t) => {
+test("typed arrays reached from many places are refused: kept cells shared by 30 sheets", async (t) => {
   // Deserializing keeps identity, so 30 sheets can point at the same two 4 MB arrays for the
   // bytes of one; receivedModel copied them once for each sheet (240 MB).
   const got = await take(`(serialize) => {
@@ -92,17 +97,20 @@ test("a long list of references to one object is refused without a walk as wide 
       const refs = new Array(4 * 1024 * 1024).fill({});
       return serialize({ model: { fileType: "xls", sheets: [] }, strings: [], ${where} });
     }`);
-    assertRefusedCheaply(t, got, { timesSize: 2 });
+    assertRefusedCheaply(t, got);
   }
 });
 
-test("a list of references to one row is counted once for each reference, and costs about what as many rows would", async (t) => {
-  // 4,194,304 references to one row of 2 cells: rows the shape allows, at 2 bytes each where a
-  // row of its own takes 8. Counted 3 places each, they pass the 8 MB budget.
-  const got = await take(`(serialize) => serialize({ model: { fileType: "xls", sheets: [{ name: "S", cells: new Array(4 * 1024 * 1024).fill(["a", "b"]), editable: true }] }, strings: [] })`);
-  t.diagnostic(`${got.bytes} bytes: ${got.result}; ${Math.round(got.ms)} ms; peak rose by ${Math.round(got.peakGrewMb)} MB`);
-  assert.match(got.result, /could not read this file: its reader's answer could not be read \(it holds more than its size in places\)/);
-  assert.ok(got.ms < 2000 && got.peakGrewMb < (4 * got.bytes) / MB + 48);
+test("rows that are one list reached many times are refused: the reader sends no list twice", async (t) => {
+  // 4,194,304 references to one row, at 2 bytes each where a row of its own takes more. Taken,
+  // the row empty and the model an .xlsx (whose opened copy copies each row), they raised the
+  // peak by 249 MB for 8 MB, and an edit to one row would have changed them all.
+  for (const row of ["[]", '["a", "b"]']) {
+    const got = await take(`(serialize) => serialize({ model: { fileType: "xlsx", sheets: [{ name: "S", cells: new Array(4 * 1024 * 1024).fill(${row}), editable: true }],
+      xlsx: { fileType: "xlsx", bytes: new Uint8Array(0), sheetNames: ["S"], sheetParts: [], workbookPart: "", snapshot: [], formulas: [new Map()] } }, strings: [] })`);
+    assertRefusedCheaply(t, got);
+    assert.match(got.result, /\(it holds one list or object in more than one place\)/);
+  }
 });
 
 test("values v8 carries that the reader never sends are refused with the plain message", () => {
@@ -128,7 +136,7 @@ test("values v8 carries that the reader never sends are refused with the plain m
   }
 });
 
-test("an honest answer of 2,000,000 cells is taken, at a cost near its size", async (t) => {
+test("an honest answer of 2,000,000 cells is taken, at a cost near what deserializing it costs", async (t) => {
   const got = await take(`(serialize) => {
     const cells = [];
     for (let r = 0; r < 100000; r++) { const row = []; for (let c = 0; c < 20; c++) row.push("v" + ((r * 20 + c) % 1000)); cells.push(row); }
@@ -136,6 +144,11 @@ test("an honest answer of 2,000,000 cells is taken, at a cost near its size", as
   }`);
   t.diagnostic(`${got.bytes} bytes: ${got.result}; ${Math.round(got.ms)} ms; peak rose by ${Math.round(got.peakGrewMb)} MB`);
   assert.equal(got.result, "taken: 1 sheets");
+  // The model itself: 100,000 lists and 2,000,000 strings. Measured here: v8.deserialize alone
+  // raised the peak by 106 MB for this 12 MB answer, and took 71 ms; checking and unpacking
+  // took about 105 ms in all and the peak rose by 108 to 113 MB.
+  assert.ok(got.peakGrewMb < (10 * got.bytes) / MB + 16, `the peak rose by ${Math.round(got.peakGrewMb)} MB`);
+  assert.ok(got.ms < 2000, `${Math.round(got.ms)} ms`);
 });
 
 test("each field the host takes from the reader has its type and range checked: a wrong one refuses the answer", () => {
@@ -179,5 +192,20 @@ test("each field the host takes from the reader has its type and range checked: 
   };
   for (const [what, a] of Object.entries(cases)) {
     assert.match(take(a), /^Sheet Editor could not read this file: its reader's answer could not be read \(.+\)\.$/, what);
+  }
+});
+
+test("a workbook whose defined name names a sheet it does not have opens: the reader drops that name", async () => {
+  const XLSX = require("xlsx");
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["a"]]), "S");
+  book.Workbook = { Names: [{ Name: "kept", Ref: "S!$A$1" }, { Name: "local", Ref: "S!$A$1", Sheet: 0 }, { Name: "stray", Ref: "S!$A$1", Sheet: 5 }] };
+  const bytes = new Uint8Array(XLSX.write(book, { type: "buffer", bookType: "xlsx" }));
+  const wb = require(path.join(repo, "dist", "workbook.js"));
+  try {
+    const model = await wb.parseModel(bytes, "xlsx");
+    assert.deepEqual(model.names.map((n) => n.Name), ["kept", "local"]);
+  } finally {
+    wb.stopAllReads();
   }
 });

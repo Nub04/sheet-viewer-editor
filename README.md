@@ -340,8 +340,7 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     4,000,000 rows of a 30-character shared formula (about 398 MB) and 27,000
     cells of a 9,006-character one (about 487 MB). Counting takes about as
     long as building the text would. Measured on 100,000 rows and scaled to
-    1,000,000, not run at that size: 0.4 to 0.7 seconds on one machine, 0.1 to
-    0.2 seconds on another. A grid that edits make larger than the bound is
+    1,000,000, not run at that size: 0.4 to 0.7 seconds. A grid that edits make larger than the bound is
     hidden with the reason, takes no edits, and comes back when an undo or redo
     makes it fit. The previews of other files (archives, Word, PowerPoint) are
     held to the same bound.

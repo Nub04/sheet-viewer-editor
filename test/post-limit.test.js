@@ -200,3 +200,17 @@ test("a grid hidden after edits comes back when an undo of a cell fits it again:
   }
   s.close();
 });
+
+test("a message that cannot be counted (a value JSON does not take) is said in the editor area as a post that failed", async () => {
+  const sp = require("./helpers/sheet-provider");
+  sp.resetFake();
+  const s = await sp.open(Buffer.from("a,b\n1,2\n"), "uncounted.csv");
+  // A value no reader gives, so that counting it throws; and the model counted afresh.
+  s.doc.model.sheets[0].cells[0][0] = 1n;
+  s.doc.checked = undefined;
+  await s.send({ type: "ready" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(s.posts.map((m) => m.type), ["unshown"]);
+  assert.match(s.posts[0].message, /^"(?:[a-z0-9]+-)?uncounted\.csv" could not be shown: .+\. Close it and open it again\.$/);
+  s.close();
+});

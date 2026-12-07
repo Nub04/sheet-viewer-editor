@@ -130,7 +130,8 @@ export function countText(n: number): string {
  * quote and backslash of the first JSON takes two characters. The bound is half of V8's
  * string limit of 536,870,888 characters, rounded to 256 MB: doubled it is 536,870,912, 24
  * characters past that limit, which only a message of nothing but quotes and backslashes
- * reaches. A grid's message holds its texts between quotes and commas: a short cell "1" takes
- * 4 characters, 2 of them quotes, so 1.5 times its length the second time.
+ * could reach. None is: a grid's message holds field names ("type", "sheets", "cells", ...)
+ * of more than 24 characters that are neither, and its texts sit between quotes and commas (a
+ * short cell "1" takes 4 characters, 2 of them quotes: 1.5 times its length the second time).
  */
 export const MAX_POST_CHARS = 256 * 1024 * 1024;

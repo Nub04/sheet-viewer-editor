@@ -97,8 +97,13 @@ abstract class BaseArchive implements Archive {
         tooLarge?.(path);
         continue;
       }
-      if ((await each(path, await this.read(path))) === false) return;
+      if ((await each(path, await this.readOne(path))) === false) return;
     }
+  }
+
+  /** An entry read for readMany (Extract): as read(), held to memberLimit where one is set. */
+  protected readOne(path: string): Promise<Uint8Array> {
+    return this.read(path);
   }
 
   /** The requested paths that are readable files, once each, in archive order. */
@@ -404,13 +409,16 @@ class SevenZipArchive extends BaseArchive {
   ) {
     super();
   }
-  /** Each entry is copied out of 7-Zip's output: as for a zip, at most 512 MB each (see ZIP_BUDGET). */
+  /** Extract copies each entry out of 7-Zip's output: as for a zip, at most 512 MB each (see ZIP_BUDGET). Open and the preview read as before. */
   protected readonly memberLimit = ZIP_BUDGET.entryBytes;
   protected async listEntries() {
     return parse7zList((await run(this.bin, ["l", "-slt", "--", this.file])).toString("utf8"));
   }
   async read(path: string) {
-    // An entry that gives more than its limit (its listed size was wrong) fails, not holds more.
+    return run(this.bin, ["e", "-so", "-spd", "--", this.file, path]);
+  }
+  /** For Extract: an entry that gives more than its limit (its listed size was wrong) fails, not holds more. */
+  protected readOne(path: string) {
     return run(this.bin, ["e", "-so", "-spd", "--", this.file, path], this.memberLimit);
   }
 
@@ -457,7 +465,7 @@ class SevenZipArchive extends BaseArchive {
           data = out.subarray(offset, offset + size);
           offset += size;
         } else {
-          data = await this.read(path);
+          data = await this.readOne(path);
         }
         if ((await each(path, data)) === false) return;
       }
@@ -481,10 +489,17 @@ class BsdtarArchive extends BaseArchive {
     return parseBsdtarList((await run("bsdtar", ["-tvf", this.file])).toString("utf8"));
   }
   async read(path: string) {
-    // bsdtar treats member names as patterns.
-    const literal = path.replace(/([\\*?[\]])/g, "\\$1");
-    return run("bsdtar", ["-xOf", this.file, "--", literal], this.memberLimit);
+    return run("bsdtar", ["-xOf", this.file, "--", literal(path)]);
   }
+  /** For Extract: held to memberLimit, as for 7-Zip. */
+  protected readOne(path: string) {
+    return run("bsdtar", ["-xOf", this.file, "--", literal(path)], this.memberLimit);
+  }
+}
+
+/** A member name as bsdtar takes it: it treats names as patterns. */
+function literal(path: string): string {
+  return path.replace(/([\\*?[\]])/g, "\\$1");
 }
 
 const NEED_TOOL =

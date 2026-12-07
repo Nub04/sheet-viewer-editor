@@ -687,7 +687,15 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     // not built into a message. At open and reload it is refused (see checkShowable); one that
     // edits made larger says so.
     const tooLarge = (msg: object) => {
-      if (jsonChars(msg, postLimit) <= postLimit) return false;
+      // A message that cannot be counted cannot be sent either: said as a post that failed.
+      let chars: number;
+      try {
+        chars = jsonChars(msg, postLimit);
+      } catch (err) {
+        failed(err);
+        return true;
+      }
+      if (chars <= postLimit) return false;
       hidden = true;
       post({
         type: "unshown",
