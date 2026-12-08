@@ -48,7 +48,12 @@ so opening a font does not load the PowerPoint renderer.
   PowerPoint** button; the preview reloads when you save the deck there. Animated
   GIFs play on the slide you are looking at, and slides with video or audio get a
   mark that opens them in PowerPoint. Without PowerPoint (Linux, macOS), the
-  preview shows the text of each slide.
+  preview shows the text of each slide. On Windows, and in WSL, opening a deck
+  hands a copy of it to the installed PowerPoint at once, to draw its slides:
+  PowerPoint opens the copy read-only, with no window, and with macros turned
+  off (the deck is not opened unless PowerPoint reports them off). It opens it
+  through automation, not in Protected View, and the copy, written afresh to
+  the Windows temp folder, carries no mark of where the file came from.
 - **EPUB** (`.epub`): a reader with a table of contents, working links between
   chapters, text size, and light, sepia, and dark pages. Scripts inside a book
   never run.
@@ -104,8 +109,10 @@ observe a polluted prototype in between. It costs one
 SheetJS is built into its own file, `dist/workbook.js`, and is loaded the first
 time a spreadsheet opens, so the previews never load it. The preview libraries
 are pinned to exact versions in `package.json`. Every preview runs under a
-Content Security Policy that only allows the extension's own script, and links
-inside documents open in the browser only when they are `http` or `https`.
+Content Security Policy that only allows the extension's own script, sends no
+form and takes no `<base>`, and links inside documents open in the browser only
+when they are `http` or `https`: a Word document's other links do nothing, and
+VS Code does not see the click.
 
 ## Works alongside the official MATLAB extension
 
@@ -200,7 +207,9 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   numeric-looking text into is stored as a number. Dates show as `2023-03-15`,
   `2023-03-15 18:00` or `18:00`, by their format, on the same day in every time
   zone. Save As `.csv` or `.tsv` writes the sheet on screen, and asks first when
-  the workbook has others.
+  the workbook has others. Text that starts with `=`, `+`, `-` or `@` is
+  written as it is, and the extension says so after the save: Excel and other
+  spreadsheet programs that open the file may run such text as a formula.
 - **Formula results:** the grid works out formulas itself, with the functions
   it has. It cannot work out a formula that uses a defined name or a table
   reference (`=Rate*A1`, `=SUM(Table1[Amount])`), one with a function it does
@@ -221,6 +230,11 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   and Save As `.csv`, `.tsv` or `.ods`. A rebuilt `.xlsx` or `.xlsm` asks Excel
   to work out every formula again when it opens the file, as one saved in place
   already did.
+  A formula's text result longer than 32,767 characters is `#VALUE!`, as in
+  Excel (a long text read from the file is shown as it is). A formula nested
+  more than 128 levels deep in brackets, functions and signs is one the grid
+  cannot work out. A long chain of formulas, such as a running balance down
+  1,000,000 rows, is worked out in full, from whichever end is shown first.
 - **CSV / TSV:** every field is kept as the exact text in the file, so leading
   zeros, long IDs, `1.50`, and dates are never converted. A file saved without
   edits is byte-for-byte the same, including its BOM, line endings, and quoting.
@@ -317,6 +331,9 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     below.
   - A `.mat` variable of more than 20,000,000 cells is shown read-only, and a
     compressed `.mat` element that unpacks past 512 MB is listed as unreadable.
+    All the variables of a `.mat` file together show at most 20,000,000 cells
+    and 2,097,152 rows, as all the sheets of a workbook do; a variable past
+    them is shown read-only and saved as it was.
     Both are kept unchanged when you save.
   - A shared formula longer than Excel's 8,192 characters is not expanded for
     the cells that share it; they show the formula text the `xlsx` library reads.
