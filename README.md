@@ -258,8 +258,11 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     rows.
   - All the sheets of a workbook together show at most 1,048,576 formulas and
     100,000,000 characters of formula text, and each formula cell counts as 12
-    cells against the 20,000,000 cells above (a formula cell costs the
-    extension host about as much as twelve short cells). The sheet whose
+    cells against the 20,000,000 cells above (in memory, a formula cell costs
+    the extension host about as much as twelve short cells; in time it costs
+    more: 1,048,576 rows of a formula, 13,600,000 cells by this count,
+    stopped the host for 7.6 seconds, and 17,600,000 short cells for 2.3).
+    The sheet whose
     formulas pass one of these shows the rows before the row that passes it
     and says so above the grid, each sheet after it shows what is left of the
     bounds (one without formulas shows as long as cells and rows are left),
@@ -268,6 +271,15 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   - A workbook opens with at most 100,000 defined names. One with more keeps
     the first 100,000, says so, and is read-only, since a save would drop the
     rest.
+  - Unsaved changes VS Code backed up (when it closed with them, for example)
+    are restored onto a new read of the file. If that read cuts a sheet and
+    the backup holds rows or columns it does not show, or rows that were
+    inserted, moved or deleted, so that they are not the first rows the notice
+    above the grid speaks of, the backup is not restored: the editor says why,
+    the open fails, and VS Code keeps the backup. This happens only when the
+    changes were made under other limits than this version's (an earlier
+    version, or a file that grew); the version they were made with can open
+    them.
   - The process that reads a workbook counts these, and the size of the
     grid's message (below), before it sends anything back, so the extension
     host never takes in more of what they count. What they cost the host at
@@ -330,14 +342,18 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     - Formulas mixed with short cells: each formula counts as 12 cells
       against the 20,000,000. At that bound, 666,666 rows of one shared
       formula and 18 numbers raised the peak by 1,357 MB, kept 685 MB and
-      stopped the host for 5.6 seconds. The reader itself peaked at
+      stopped the host for 5.6 seconds (the peak leaves out the reader's
+      answer, about 120 MB here, and "kept" the file's own 51 MB; see the
+      table below). The reader itself peaked at
       2,989 MB on this file, close to its 3,072 MB limit, so it may be
       refused by that limit instead.
     - A file of 243,000,000 characters of long text (27,000 cells of a
       9,006-character formula) raised the peak by 633 MB and kept 241 MB, and
       later was refused after it was read, by the bound on what the grid is
       sent. Now it opens with its first 11,100 rows, read-only, cut by the
-      limit on formula text: 154 MB, 99 MB and 0.2 seconds.
+      limit on formula text: 154 MB, 99 MB and 0.2 seconds, measured for the
+      host's unpack alone, not the whole open path the bullets around this one
+      give.
     - Sheets of 1,000,000 rows of one formula, of 1,000,000 rows of four
       columns and of 880,000 rows of 20 columns of numbers raised the peak by
       956 MB, 427 MB and 1,096 MB, and stopped the host for 7.4, 0.8 and 2.3
@@ -345,7 +361,9 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     - Date cells cost the most for each cell, because the grid is also sent
       each date's serial number. 6,000,000 date cells (a 22 MB file) raised
       the peak by 1,914 MB, kept 830 MB and stopped the host for 3.3 seconds;
-      8,000,000 are refused at the reply limit.
+      8,000,000 are refused at the reply limit. The peak leaves out the
+      reader's answer, 245 MB here, and "kept" the file's own 22 MB (see the
+      table below).
   - Before the library reads a workbook, the workbook is refused when a part
     unpacks to more than 512 MB, when its parts together unpack to more than
     1,024 MB, when a part does not hold the size its zip entry declares, and
@@ -440,7 +458,7 @@ Most of the extra time on the large sheets is the copy of the opened sheet from 
 
 ### Bounds on what a file can make the extension host hold (0.5.6)
 
-Each bound is counted in the process that reads the workbook, so a file past it costs the host what a file at it costs. Measured on one WSL2 machine with Node 26: the real reader on a generated file, then the host's whole open path in a new process. That path is checking and unpacking the reader's answer, building the grid's message and counting its characters (as the open does), and building it again and turning it into JSON (as the post to the grid does). "Peak" is how far that process's peak rose, "kept" what the open model held in heap and outside it after garbage collection, "stop" the time of those steps together, for which the host's thread is held. The largest real values come from the 835 files of the Apache POI project's spreadsheet test data (790 open).
+Each bound is counted in the process that reads the workbook, so a file past it costs the host what a file at it costs. Measured on one WSL2 machine with Node 26: the real reader on a generated file, then the host's whole open path in a new process. That path is checking and unpacking the reader's answer, building the grid's message and counting its characters (as the open does), and building it again and turning it into JSON (as the post to the grid does). "Peak" is how far that process's peak rose, "kept" what the open model held in heap and outside it after garbage collection, "stop" the time of those steps together, for which the host's thread is held. Two things are left out. The measuring script reads the reader's answer and the file before it takes its starting point, so each peak is low by the answer's size: about 27 MB for the empty rows, 71 MB at the formula bound, 116 to 123 MB for the formulas with numbers, and 245 MB for 6,000,000 dates. And "kept" leaves out the file's own bytes, which the open model also holds: 14 to 51 MB for these files. The largest real values come from the 835 files of the Apache POI project's spreadsheet test data (790 open).
 
 | Shape | Bound | At the bound: peak / kept / stop | Just under | Just past | Largest real value | Bound / real |
 |------|------:|------:|------:|------:|------:|------:|
@@ -460,7 +478,7 @@ Shapes that needed no new bound, with their cost now (the same as before): a dim
 
 ### Memory over a working day (0.5.6)
 
-`npm run soak` (`scripts/soak.js`, not in the package) replays a day in rounds against the tests' stand-in for VS Code: each round opens, edits, saves and closes a `.csv`, a generated 3,000-row `.xlsx`, a `.mat`, a `.docx` (in its text editor) and a `.pptx` (its slide text), reloads an `.xlsx` changed on disk, and runs the grid's Find. After each round it forces garbage collection and records the JS heap, external memory, timers and handles, child processes, file watchers and their listeners, reads waiting, documents not collected, the lazily loaded modules and the extension's entries in Node's module cache. It prints the trend of each over the second half of the run and exits with 1 when one grows. Measured on one WSL2 machine with Node 26, median of 5 runs of 200 rounds:
+`npm run soak` (`scripts/soak.js`, not in the package) replays a day in rounds against the tests' stand-in for VS Code: each round opens, edits, saves and closes a `.csv`, a generated 3,000-row `.xlsx`, a `.mat`, a `.docx` (in its text editor) and a `.pptx` (its slide text), reloads an `.xlsx` changed on disk, and runs the grid's Find. After each round it forces garbage collection and records the JS heap, external memory, timers and handles, child processes, file watchers and their listeners, reads waiting, documents not collected, the lazily loaded modules and the extension's entries in Node's module cache. It prints the trend of each over the second half of the run and exits with 1 when one grows past its threshold: for the heap, 0.008 MB a round in runs of 100 rounds or more and 0.02 in shorter ones, whose trends are noisier. Measured on one WSL2 machine with Node 26, median of 5 runs of 200 rounds:
 
 | | Before the idle release | With it |
 |------|------:|------:|
@@ -470,11 +488,11 @@ Shapes that needed no new bound, with their cost now (the same as before): a dim
 | JS heap after 200 rounds, each followed by an idle gap | 12.9 MB | 10.9 MB |
 | JS heap after 200 rounds, notifications left up | | 13.3 MB |
 | External memory after the idle gap | 3.9 MB | 3.3 MB |
-| Opening the `.csv` (median of the rounds) | 2.0 ms | 1.4 ms, or 9.1 ms after a release |
+| Opening the `.csv` (median of the rounds) | 2.0 ms | 1.4 ms, or 9.4 ms after a release |
 
-The column before the idle release was measured with the first version of the soak, which made a provider for each file; the column with it, on the final code with the soak described here. No measure grew round after round: the heap's trend was 0.0027 MB a round, 0.0023 with idle gaps and 0.0036 with notifications left up, against a threshold of 0.02, and every count stayed flat (no reader process, watcher, listener or document left behind). With notifications left up, the soak first found each "Undo save" offer of a closed Word preview holding that preview, about 24 KB a save of the soak's small `.docx` (the heap reached 15.8 MB after 200 rounds, a trend of 0.016 a round); the offer now holds only the file's name and a handle the preview empties when it closes. In five further runs of 50 rounds with idle gaps, the heap at the end was 11.77 to 12.46 MB before the idle release and 10.49 to 10.50 MB with it, so its gain is larger than the spread between runs.
+The column before the idle release was measured with the first version of the soak, which made a provider for each file; the column with it, on the final code with the soak described here, which runs the development build. No measure grew round after round: the heap's trend was 0.0027 MB a round, 0.0022 with idle gaps and 0.0038 with notifications left up, against the threshold of 0.008, and every count stayed flat (no reader process, watcher, listener or document left behind). With notifications left up, the soak found each "Undo save" offer of a closed Word preview holding that preview, about 13 KB a save of the soak's small `.docx`: the heap reached 15.8 MB after 200 rounds instead of 13.1 MB. Its trend, 0.016 MB a round, was under the threshold of 0.02 the soak then used for every run, so the soak said "flat" and the leak showed only in the heap figure; that is why runs of 100 rounds or more now use 0.008: on the code before the fix a run of 200 rounds now gives 0.0157 and exits with 1. The offer now holds only the file's name and a handle the preview empties when it closes. With `--plant-leak` the self-check (40 rounds) found the planted heap, watcher and listener growing. In five further runs of 50 rounds with idle gaps, the heap at the end was 11.77 to 12.46 MB before the idle release and 10.49 to 10.50 MB with it, so its gain is larger than the spread between runs.
 
-The code loaded on first use (SheetJS in `workbook.js`, the Word editor and the PowerPoint controller) is now given back 5 to 10 minutes after the last file that needs it is closed, and loaded again by the next one: about 8 to 21 ms for `workbook.js` (see below). It is kept while any sheet document lives (unsaved, saving, backing up or reloading), while a file is read, while a Word preview is open or a save of it runs, and while a deck preview is open. The PowerPoint controller is also kept once PowerPoint has exported a deck in the session, because its slide images are reused when a deck opens again. After a release its functions are collected, but about 3.1 MB of heap stays until V8 runs a collection that reduces memory; writing a heap snapshot runs one, so a snapshot shows none of it. Loading `workbook.js` again takes about 8 ms while that copy is there, about 21 ms once it is gone, and about 35 ms in a new process.
+The code loaded on first use (SheetJS in `workbook.js`, the Word editor and the PowerPoint controller) is now given back 5 to 10 minutes after the last file that needs it is closed, and loaded again by the next one: about 6 to 18 ms for `workbook.js` (see below). It is kept while any sheet document lives (unsaved, saving, backing up or reloading), while a file is read, while a Word preview is open or a save of it runs, and while a deck preview is open. The PowerPoint controller is also kept once PowerPoint has exported a deck in the session, because its slide images are reused when a deck opens again. After a release its functions are collected, but about 2.5 MB of heap (2.3 to 2.7 MB) stays until V8 runs a collection that reduces memory; writing a heap snapshot runs one, so a snapshot shows none of it. Loading `workbook.js` again takes about 6 ms while that copy is there, about 18 ms once it is gone, and about 33 ms in a new process. These are for the build the package ships (`npm run build`, minified), median of 5 runs; the development build the tests and the soak use is larger and slower to load (about 8, 21 and 35 ms, and 3.1 MB).
 
 What the soak cannot see: the webviews, VS Code's own processes, the reader's child process (only counted), and the Windows-only paths (PowerShell and PowerPoint). Those are measured in real VS Code on Windows. Notifications are answered at once, or with `--pending-replies` left up for the whole run, but never answered late; a late answer after a release is covered by the tests. One provider of each kind runs the whole day, as in VS Code, but what VS Code's own objects hold of them (tabs, the extension's context) is not modelled. With `--plant-leak` the self-check plants 100 KB of heap and one file watcher with a listener a round, and requires all three to be found growing.
 

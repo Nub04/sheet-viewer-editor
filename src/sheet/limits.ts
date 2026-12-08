@@ -51,10 +51,12 @@ export const MAX_FORMULA_CHARS = 100_000_000;
 
 /**
  * What one formula cell counts against MAX_SHEET_CELLS and MAX_WORKBOOK_CELLS: its place in the
- * grid and this many more less one. A formula cell costs the host about as much as twelve short
- * cells (its text, its cached value and its formula text), so formulas and short cells together
- * cost no more than the worst file of short cells. 1,000,000 rows of a number and a formula
- * count 13,000,000 cells and open in full.
+ * grid and this many more less one. In memory a formula cell costs the host about as much as
+ * twelve short cells (its text, its cached value and its formula text), so formulas and short
+ * cells together cost no more memory than the worst file of short cells. Not time: through the
+ * host's whole open path 1,048,576 rows of a number and a formula (13,600,000 cells by this
+ * count) stopped it for 7.6 s, 17,600,000 short cells for 2.3 s. 1,000,000 rows of a number and
+ * a formula count 13,000,000 cells and open in full.
  */
 export const FORMULA_CELL_WEIGHT = 12;
 
