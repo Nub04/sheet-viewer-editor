@@ -171,6 +171,12 @@ test("a row 0 (SheetJS's key -1) is not a row of the grid: its formulas neither 
   const whole = reader.readWorkbook(book([["S", `<row r="0">${fx("A0", "1+1")}${fx("B0", "1+1")}</row>` + formulaRows(5, (r) => `A${r}*2`)]]), "xlsx", { formulas: 6 });
   assert.equal(whole.sheets[0].cells.length, 5);
   assert.equal(whole.sheets[0].truncated, undefined);
+  // A column key of -1 is not a column of the grid either: two formula cells written r="a2" (SheetJS
+  // puts them at column key "-1") in row 2 of 12 do not take the formula bound, so 3 rows show, not 2.
+  const twelve = formulaRows(12, (r) => `A${r}*2`).replace('<row r="2">', `<row r="2">${fx("a2", "1+1")}${fx("a2", "1+1")}`);
+  const columnKey = reader.readWorkbook(book([["S", twelve]]), "xlsx", { formulas: 3 });
+  assert.equal(columnKey.sheets[0].cells.length, 3);
+  assert.equal(columnKey.xlsx.formulas[0].size, 3);
 });
 
 test("formulas below the rows the row bound leaves are not counted against the formula bound", () => {
@@ -191,6 +197,22 @@ test("formulas in columns past the width the cells leave are not counted against
   assert.match(m.sheets[1].truncated, /only the first 1 rows and 4 columns of 2 by 6 are shown/);
   assert.doesNotMatch(m.sheets[1].truncated, /formula/);
   assert.equal(Object.keys(m.sheets[1].fc ?? {}).length, 0);
+});
+
+test("shared formulas in columns past the width the cells leave are not counted either", () => {
+  // E1 holds a shared formula over E1:G1, with F1 and G1 its dependents; under 7 cells the second sheet shows A1:D1.
+  const shared = `<c r="E1"><f t="shared" ref="E1:G1" si="0">A1+1</f><v>1</v></c><c r="F1"><f t="shared" si="0"/><v>1</v></c><c r="G1"><f t="shared" si="0"/><v>1</v></c>`;
+  const m = reader.readWorkbook(
+    book([
+      ["One", `<row r="1">${vx("A1", 1)}${vx("B1", 2)}${vx("C1", 3)}</row>`],
+      ["Two", `<row r="1">${vx("A1", 1)}${vx("B1", 1)}${vx("C1", 1)}${vx("D1", 1)}${shared}</row><row r="2">${vx("A2", 1)}</row>`],
+    ]),
+    "xlsx",
+    { cells: 7 },
+  );
+  assert.equal(shape(m), "1x3:0:- 1x4:0:cut");
+  assert.match(m.sheets[1].truncated, /only the first 1 rows and 4 columns of 2 by 7 are shown/);
+  assert.doesNotMatch(m.sheets[1].truncated, /formula/);
 });
 
 test("shared formulas in rows 1 to 5 and plain ones in rows 6 to 10 are counted in row order", () => {
@@ -385,12 +407,17 @@ test("a backup that fits in what a read that cuts the sheet shows, with nothing 
   assert.equal(restored.sheets[0].truncated, cut.sheets[0].truncated);
 });
 
-test("a backup that recorded a cut narrowing the sheet, restored where the read shows the same rows wider: its own notice, and nothing of the read outside its grid", () => {
+/** Two sheets; under 6 cells the read shows the second as its first row's first 3 columns, under 19 as all 5. */
+const narrowing = () => {
   const row1 = `<c r="A1"><v>0</v></c><c r="B1"><v>1</v></c><c r="C1"><v>2</v></c><c r="D1"><f>A1+1</f><v>1</v></c><c r="E1" t="inlineStr"><is><t>007</t></is></c>`;
-  const bytes = book([
+  return book([
     ["One", `<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c><c r="C1"><v>3</v></c></row>`],
     ["Two", `<row r="1">${row1}</row><row r="2"><c r="A2"><v>9</v></c></row><row r="3"><c r="A3"><v>9</v></c></row>`],
   ]);
+};
+
+test("a backup that recorded a cut narrowing the sheet, restored where the read shows the same rows wider: its own notice, and nothing of the read outside its grid", () => {
+  const bytes = narrowing();
   const narrow = opened(reader.readWorkbook(bytes, "xlsx", { cells: 6 }));
   const wide = opened(reader.readWorkbook(bytes, "xlsx", { cells: 19 }));
   // The same one row: 3 columns under 6 cells, 5 under 19, with a formula result at 0:3 and a kept text at E1.
@@ -406,7 +433,7 @@ test("a backup that recorded a cut narrowing the sheet, restored where the read 
   assert.equal(restored.kept, undefined);
 });
 
-test("a backup with columns the read does not show is refused, and so is one that counts shifts with no moves logged", () => {
+test("a backup with columns the read does not show is refused, and so are one that counts shifts with no moves logged and one with a recorded cut and a column deleted", () => {
   const whole = opened(reader.readWorkbook(book([["Data", formulaRows(5, (r) => `A${r}*2`)]]), "xlsx"));
   // One column more than the read shows, in rows it shows.
   const wider = opened(reader.readWorkbook(book([["Data", formulaRows(5, (r) => `A${r}*2`)]]), "xlsx", { formulas: 3 }));
@@ -416,6 +443,19 @@ test("a backup with columns the read does not show is refused, and so is one tha
   whole.sheets[0].cells.length = 3;
   whole.sheets[0].shifts = 2;
   assert.throws(() => restoreUnder(whole, { formulas: 3 }), { ...REFUSED, message: /and rows or columns were inserted, moved or deleted in it, which this version cannot keep on a sheet it shows only in part\./ });
+  // A backup that recorded a cut, with its last column deleted (a move logged, 1 shift), restored
+  // under the same bounds: refused too, though it fits in the grid the read shows. The read shows 1 row.
+  const cut = opened(reader.readWorkbook(narrowing(), "xlsx", { cells: 6 }));
+  const two = cut.sheets[1];
+  assert.deepEqual(two.cells, [["0", "1", "2"]]);
+  assert.ok(two.truncated);
+  for (const row of two.cells) row.pop();
+  two.moves = [{ axis: "col", at: 2, insert: false }];
+  two.shifts = 1;
+  assert.throws(() => restoreUnder(cut, { cells: 6 }), {
+    name: "BackupRefused",
+    message: /^Sheet Editor cannot restore the unsaved changes to this workbook: they were made under other limits than this version's, which show 1 row by 3 columns of the sheet "Two", and rows or columns were inserted, moved or deleted in it, which this version cannot keep on a sheet it shows only in part\. /,
+  });
 });
 
 test("a refused backup names a sheet the read does not show as not shown, and says the file cannot be opened here with the changes", () => {

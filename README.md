@@ -273,12 +273,13 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     rest.
   - Unsaved changes VS Code backed up (when it closed with them, for example)
     are restored onto a new read of the file. If that read cuts a sheet and
-    the backup holds rows or columns it does not show, or rows that were
-    inserted, moved or deleted, so that they are not the first rows the notice
-    above the grid speaks of, the backup is not restored: the editor says why,
-    the open fails, and VS Code keeps the backup. This happens only when the
-    changes were made under other limits than this version's (an earlier
-    version); the version they were made with can open them.
+    the backup holds rows or columns it does not show, or rows or columns that
+    were inserted, moved or deleted, so that they are not the first rows and
+    columns the notice above the grid speaks of, the backup is not restored:
+    the editor says why, the open fails, and VS Code keeps the backup. This
+    happens only when the changes were made under other limits than this
+    version's (an earlier version); the version they were made with can open
+    them.
   - The process that reads a workbook counts these, and the size of the
     grid's message (below), before it sends anything back, so the extension
     host never takes in more of what they count. What they cost the host at

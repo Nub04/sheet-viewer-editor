@@ -71,7 +71,10 @@ export function pptxModule(): typeof PptxModule {
   return (loaded ??= require(path.join(__dirname, "pptx.js")));
 }
 
-/** Tests: forget the controller and its holds, as if none had been loaded (a test that put a stand-in in its place). */
+/**
+ * Tests: forget the controller and its holds, as if none had been loaded (a test that put a stand-in in its place).
+ * Call it only with no deck open: an open deck's later unhold would take the count of holds below zero.
+ */
 export function resetPptxForTesting(): void {
   loaded = undefined;
   pptxHolds = 0;
