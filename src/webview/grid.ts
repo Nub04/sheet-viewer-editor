@@ -41,6 +41,7 @@ interface SheetFormulaGlobal {
       kept: (si: number) => { kv: number[]; texts: string[] } | null;
       date1904: boolean;
       refNames?: string[];
+      storedOnly: boolean;
     },
   ): FormulaEngine;
   display(v: unknown): string;
@@ -135,6 +136,8 @@ function displayValue(r: number, c: number, raw: string): string {
       },
       date1904,
       refNames,
+      // A cut sheet: formulas would be worked out over the rows shown only, so each shows its stored result.
+      storedOnly: sheets.some((s) => s.truncated !== undefined),
     });
   }
   const v = engine.value(active, r, c);

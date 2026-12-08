@@ -261,6 +261,8 @@
 
     // opts.fallback(si, r, c, text): the result the file stores for the formula `text` in that cell,
     // or undefined (or null) for none. A formula the engine cannot work out shows it (see Unsupported).
+    // opts.storedOnly: every formula shows its stored result and none is worked out (a workbook with a
+    // cut sheet, whose formulas would be worked out over only the cells shown).
     // opts.refNames: the defined names spelled like a cell ("TAX2023", from an old .xls); a reference
     // spelled so, with no $ or sheet, cannot be worked out, as the engine does not know which is meant.
     const refNames = opts.refNames ? new Set(Array.from(opts.refNames, (n) => String(n).toLowerCase())) : null;
@@ -290,6 +292,8 @@
         }
         return coerceRaw(rw);
       }
+      // No formula is worked out, so none reads another: this runs for the cell asked for only.
+      if (opts.storedOnly) { const s = storedResult(si, r, c, rw); cache.set(key, s); return s; }
       if (busy.has(key)) return E(CIRC);
       busy.add(key);
       let v;

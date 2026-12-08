@@ -61,7 +61,7 @@ export interface KeptValues {
 interface FormulaModule {
   createEngine(
     sheets: Sheet[],
-    opts: { fallback: Fallback; kept?: (sheet: number) => KeptValues | null; date1904?: boolean; refNames?: readonly string[] },
+    opts: { fallback: Fallback; kept?: (sheet: number) => KeptValues | null; date1904?: boolean; refNames?: readonly string[]; storedOnly?: boolean },
   ): FormulaEngine;
   display(v: unknown): string;
   isFormula(s: unknown): s is string;
@@ -844,7 +844,8 @@ const KEY_COLUMNS = 2 ** 26;
 
 /**
  * A formula engine over the model's cells. A formula it cannot work out (a defined name, a
- * function it does not have) shows the result the file stores. Exported for tests.
+ * function it does not have) shows the result the file stores; in a workbook with a cut sheet,
+ * every formula does (see the engine's storedOnly). Exported for tests.
  */
 export function engineOf(model: Model): FormulaEngine {
   return Formula.createEngine(model.sheets, {
@@ -852,6 +853,7 @@ export function engineOf(model: Model): FormulaEngine {
     kept: (si) => keptValues(model.sheets[si]),
     date1904: model.date1904,
     refNames: refNamesOf(model),
+    storedOnly: model.sheets.some((s) => s.truncated !== undefined),
   });
 }
 

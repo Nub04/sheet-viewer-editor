@@ -1,7 +1,8 @@
 "use strict";
 // Formulas the engine cannot work out (a defined name, a function it does not have, text it cannot
 // parse, a table reference, a name spelled like a cell) show the result the file stores, never an
-// answer of IFERROR, ISERROR and the like, and the saves write that result.
+// answer of IFERROR, ISERROR and the like, and the saves write that result. A workbook with a cut
+// sheet shows stored results for its formulas, never ones worked out from the rows shown.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("path");
@@ -241,6 +242,26 @@ test("Save As .csv and .ods write the stored result of each formula over a name"
   );
 });
 
+// ------------------------------------------------------------------ cut sheets
+
+test("a cut sheet: =SUM(A1:A10) over 3 rows shown shows the 55 the file stores, marked, not 6", () => {
+  const m = reader.readWorkbook(book([["S", TEN]]), "xlsx", { rows: 3 });
+  assert.equal(m.sheets[0].cells.length, 3);
+  const e = wb.engineOf(m);
+  assert.equal(Formula.display(e.value(0, 0, 1)), "55");
+  assert.equal(e.isStored(0, 0, 1), true);
+});
+
+test("a formula on a sheet shown whole that reads a cut sheet shows its stored result", () => {
+  // "A" takes 1 of the 3 rows, so "B" shows 2 of its 10.
+  const m = reader.readWorkbook(book([["A", `<row r="1"><c r="A1"><f>SUM(B!A1:A10)</f><v>55</v></c></row>`], ["B", TEN]]), "xlsx", { rows: 3 });
+  assert.equal(m.sheets[0].truncated, undefined);
+  assert.ok(m.sheets[1].truncated);
+  const e = wb.engineOf(m);
+  assert.equal(Formula.display(e.value(0, 0, 0)), "55");
+  assert.equal(e.isStored(0, 0, 0), true);
+});
+
 // ------------------------------------------------------------------ grid
 
 function bootGrid() {
@@ -266,6 +287,16 @@ test("grid: a cell that shows its stored result is marked and says so; the cell-
   // Worked out here, or nothing stored: no mark.
   for (const c of [0, 3, 4]) assert.ok(!td(0, c).classList.contains("stored"));
   assert.ok(!td(0, 3).title);
+});
+
+test("grid: a workbook with a cut sheet shows each formula's stored result, marked", async () => {
+  const { dom, td } = bootGrid();
+  const m = reader.readWorkbook(book([["S", TEN]]), "xlsx", { rows: 3 });
+  const sheets = JSON.parse(JSON.stringify(m.sheets.map((s) => ({ name: s.name, editable: true, truncated: s.truncated, fc: s.fc, cells: s.cells }))));
+  await dom.message({ type: "init", fileType: "xlsx", fileName: "t.xlsx", sheets });
+  assert.equal(td(0, 1).textContent, "55");
+  assert.ok(td(0, 1).classList.contains("stored"));
+  assert.equal(td(0, 1).title, TITLE);
 });
 
 test("in the editor: the init carries the defined names spelled like a cell, and only those", async () => {
