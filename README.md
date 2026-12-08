@@ -210,10 +210,11 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   until you edit its formula. A function that catches errors, such as
   `IFERROR`, `IFNA`, `ISERROR` or `ISNUMBER`, does not turn such a formula into
   its own answer: `=IFERROR(Rate*A1,0)` shows what the file stores, not 0. A
-  formula that reads such a cell works from its stored result. A name spelled
-  like a cell, such as `TAX2023` in an old `.xls`, is taken as a name, not as
-  that cell. A formula with no stored result that the grid cannot work out
-  (one you typed or changed, for example) shows `#NAME?`. Saves write the
+  formula that reads such a cell works from its stored result, and takes a
+  stored text spelled like an error, such as "#N/A", as that error. A name
+  spelled like a cell, such as `TAX2023` in an old `.xls`, is taken as a name,
+  not as that cell. A formula with no stored result that the grid cannot work
+  out (one you typed or changed, for example) shows `#NAME?`. Saves write the
   stored result too: a rebuilt workbook, an `.xls` or `.xlsb` saved as values,
   and Save As `.csv`, `.tsv` or `.ods`. A rebuilt `.xlsx` or `.xlsm` asks Excel
   to work out every formula again when it opens the file, as one saved in place
@@ -269,7 +270,10 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     cut this way (here or by the bounds below), every formula shows the result
     the file stores, marked as under "Formula results" above, and none is worked
     out here, since it could read only the cells shown; a formula with no stored
-    result shows `#NAME?`.
+    result shows `#NAME?`. This shows whatever the file stores, placeholders
+    included: a file whose maker stores 0 for every formula shows 0 in each,
+    marked, and a file that stores no results shows `#NAME?` in every formula
+    cell.
   - All the sheets of a workbook together show at most 20,000,000 cells, counted
     the same way. The sheets are filled in order, and a sheet past that shows its
     first rows or nothing, says so above the grid, and makes the workbook
