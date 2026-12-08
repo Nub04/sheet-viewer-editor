@@ -1260,7 +1260,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${n}';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; form-action 'none'; base-uri 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${n}';" />
   <link href="${uri("grid.css")}" rel="stylesheet" />
   <title>Sheet Editor</title>
 </head>

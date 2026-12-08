@@ -680,6 +680,9 @@ test("the pptx webview CSP allows blob: images (GIF overlays) and fetches of its
   );
   assert.deepEqual(directives["img-src"], ["vscode-resource:", "blob:", "data:"]);
   assert.deepEqual(directives["default-src"], ["'none'"]);
+  // default-src does not cover these two.
+  assert.deepEqual(directives["form-action"], ["'none'"]);
+  assert.deepEqual(directives["base-uri"], ["'none'"]);
   // Slides are fetched and decoded into ImageBitmaps: only from the webview's own resources.
   assert.deepEqual(directives["connect-src"], ["vscode-resource:"]);
   assert.equal(directives["frame-src"], undefined);

@@ -38,15 +38,20 @@ onLoad(async (msg) => {
     renderChanges: false,
     useBase64URL: false,
     experimental: true,
+    // An altChunk is HTML or another document the file embeds whole: not shown.
+    renderAltChunks: false,
   });
 
   // Links: in-document anchors work normally; http(s) links go to the host; the rest are blocked.
+  // VS Code's webview opens any link a click reaches it with, whatever its scheme and even after
+  // preventDefault, so the click goes no further than here.
   pages.addEventListener("click", (ev) => {
     const anchor = (ev.target as Element).closest("a");
     if (!anchor) return;
     const href = anchor.getAttribute("href") || "";
     if (href.startsWith("#")) return;
     ev.preventDefault();
+    ev.stopPropagation();
     if (/^https?:\/\//i.test(href)) vscode.postMessage({ type: "openExternal", url: href });
   });
 

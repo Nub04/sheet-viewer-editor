@@ -609,6 +609,9 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     const uri = (f: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, f));
     const csp = [
       "default-src 'none'",
+      // default-src does not cover these two: no form is sent anywhere, and no <base> moves the page's links.
+      "form-action 'none'",
+      "base-uri 'none'",
       `img-src ${webview.cspSource} blob: data:`,
       "media-src blob: data:",
       `style-src ${webview.cspSource} 'unsafe-inline'${kind === "epub" ? " blob:" : ""}`,
