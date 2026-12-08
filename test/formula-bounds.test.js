@@ -193,9 +193,9 @@ test("a walk that skips the cells past the used area gives what a walk of every 
 });
 
 /** Works out `read` in a child process held to 256 MB and `seconds`: a formula that never ends is stopped. */
-function inChild(job, seconds = 20) {
+function inChild(job, seconds = 20, flags = []) {
   const { spawnSync } = require("child_process");
-  const r = spawnSync(process.execPath, ["--max-old-space-size=256", require.resolve("./helpers/formula-child.js")], { input: JSON.stringify(job), timeout: seconds * 1000, encoding: "utf8" });
+  const r = spawnSync(process.execPath, ["--max-old-space-size=256", ...flags, require.resolve("./helpers/formula-child.js")], { input: JSON.stringify(job), timeout: seconds * 1000, encoding: "utf8" });
   assert.equal(r.signal, null, `the formulas did not end in ${seconds} s (${r.signal})`);
   assert.equal(r.status, 0, r.stderr);
   return JSON.parse(r.stdout);
@@ -269,4 +269,113 @@ test("REPT with a huge count makes no text: it is #VALUE! at once, in 64 MB", ()
   assert.equal(r.status, 0, r.stderr.slice(-300));
   assert.ok(r.stdout.length < 1000, `${r.stdout.length} characters written`);
   assert.deepEqual(JSON.parse(r.stdout).shown, ["#VALUE!", "#VALUE!"]);
+});
+
+// ------------------------------------------------------------------ deep chains
+
+test("cells set aside for depth give what a stack deep enough gives: 400 generated workbooks, cycles, errors and stored results", () => {
+  // In a child process: a mistake in the setting aside can loop for ever.
+  const { spawnSync } = require("child_process");
+  const r = spawnSync(process.execPath, ["--max-old-space-size=256", require.resolve("./helpers/formula-child.js")], { input: JSON.stringify({ generated: 7, rounds: 400 }), timeout: 60_000, encoding: "utf8" });
+  assert.equal(r.signal, null, "the comparison did not end in 60 s");
+  assert.equal(r.status, 0, r.stderr.slice(-300));
+  const { fails, rounds } = JSON.parse(r.stdout);
+  assert.equal(rounds, 400);
+  assert.deepEqual(fails, []);
+});
+
+test("a cycle longer than the depth bound is #CIRC! in every cell, from either end", () => {
+  const n = 5000;
+  const cells = Array.from({ length: n }, (_, r) => [r === 0 ? `=A${n}+1` : `=A${r}+1`]);
+  for (const rows of [[...Array(n).keys()], [...Array(n).keys()].reverse()]) {
+    const { shown } = inChild({ sheets: [{ name: "S", cells }], read: rows.map((r) => [0, r, 0]) });
+    assert.deepEqual([...new Set(shown)], ["#CIRC!"]);
+  }
+});
+
+test("a run of operators is worked out left to right, the first error met first", () => {
+  const forms = ["=1<2=TRUE", "=1&2&3&4", "=1/0+NA()", "=NA()+1/0", "=10-2-3-4", "=2^3^2", '="a"&1/0&NA()'];
+  const e = Formula.createEngine([{ name: "S", cells: [forms] }]);
+  assert.deepEqual(forms.map((_, c) => Formula.display(e.value(0, 0, c))), ["TRUE", "1234", "#DIV/0!", "#N/A", "1", "64", "#DIV/0!"]);
+});
+
+test("a formula whose tree is deeper than the engine works out shows its stored result", () => {
+  // 500 percent signs: 500 levels, past the 400 a formula may have; 150 are worked out.
+  const e = Formula.createEngine([{ name: "S", cells: [["=1" + "%".repeat(500), "=1E+300" + "%".repeat(150)]] }], { fallback: () => 9 });
+  assert.deepEqual([Formula.display(e.value(0, 0, 0)), e.isStored(0, 0, 0), typeof e.value(0, 0, 1), e.isStored(0, 0, 1)], ["9", true, "number", false]);
+});
+
+test("a stack that runs out anyway (80 KB, a twelfth of VS Code's) never makes #REF!: the cell shows its stored result", () => {
+  const n = 3000;
+  const cells = Array.from({ length: n }, (_, r) => [r === 0 ? "1" : `=IFERROR(A${r},0)+1`]);
+  const stored = {};
+  for (let r = 1; r < n; r++) stored[`=IFERROR(A${r},0)+1`] = -1;
+  const rows = [...Array(n).keys()].reverse();
+  const { shown, marks } = inChild({ sheets: [{ name: "S", cells }], stored, read: rows.map((r) => [0, r, 0]) }, 60, ["--stack-size=80"]);
+  assert.equal(shown.filter((t) => t === "#REF!").length, 0);
+  assert.ok(marks.some(Boolean), "some cell ran out of stack and shows its stored result");
+});
+
+test("a chain set aside for depth keeps a cell the engine cannot work out as it was: its stored result, marked", () => {
+  // Row 3,000 is a name the file stores 7 for; the rows below add 1 each, the rows above read them.
+  const n = 6000;
+  const cells = Array.from({ length: n }, (_, r) => [r === 0 ? "1" : r === 3000 ? "=Rate*2" : `=A${r}+1`]);
+  const fallback = (si, r, c, raw) => (raw === "=Rate*2" ? 7 : undefined);
+  const e = Formula.createEngine([{ name: "S", cells }], { fallback });
+  // The stored result reads as a value: the rows below add up from 7.
+  assert.deepEqual([Formula.display(e.value(0, n - 1, 0)), e.isStored(0, n - 1, 0), Formula.display(e.value(0, 3000, 0)), e.isStored(0, 3000, 0), Formula.display(e.value(0, 2999, 0))], [String(7 + n - 1 - 3000), false, "7", true, "3000"]);
+  // Without a stored result the name is #NAME? to itself, and each cell reading it, down the chain, is
+  // one the engine cannot work out either: #NAME? too, as none has a stored result.
+  const u = Formula.createEngine([{ name: "S", cells }]);
+  assert.deepEqual([Formula.display(u.value(0, n - 1, 0)), Formula.display(u.value(0, 3000, 0)), Formula.display(u.value(0, 2999, 0))], ["#NAME?", "#NAME?", "3000"]);
+});
+
+test("a formula nested 100,000 deep is not worked out: its stored result shows, at once", () => {
+  const deep = ["=" + "(".repeat(100000) + "1" + ")".repeat(100000), "=" + "-".repeat(100000) + "1", "=1" + "%".repeat(100000), "=" + "ABS(".repeat(100000) + "1" + ")".repeat(100000)];
+  const e = Formula.createEngine([{ name: "S", cells: [deep] }], { fallback: () => 42 });
+  const t = Date.now();
+  assert.deepEqual(deep.map((_, c) => [Formula.display(e.value(0, 0, c)), e.isStored(0, 0, c)]), deep.map(() => ["42", true]));
+  assert.ok(Date.now() - t < 2000, `${Date.now() - t} ms`);
+  // 128 levels are worked out (the sign is a level too).
+  const ok = Formula.createEngine([{ name: "S", cells: [["=" + "(".repeat(128) + "1" + ")".repeat(128), "=" + "ABS(".repeat(127) + "-1" + ")".repeat(127)]] }]);
+  assert.deepEqual([ok.value(0, 0, 0), ok.value(0, 0, 1)], [1, 1]);
+});
+
+test("a sum of 100,000 terms is worked out", () => {
+  const e = Formula.createEngine([{ name: "S", cells: [["2", "=A1" + "+A1".repeat(99999), "=1" + "&1".repeat(1000)]] }]);
+  assert.deepEqual([e.value(0, 0, 1), e.value(0, 0, 2).length], [200000, 1001]);
+});
+
+test("TEXT with more than 100 decimals shows the stored result, as a formula the engine cannot work out", () => {
+  const e = Formula.createEngine([{ name: "S", cells: [['=TEXT(1,"0."&REPT("0",101))', '=LEN(TEXT(1,"0."&REPT("0",100)))']] }], { fallback: () => "kept" });
+  assert.deepEqual([Formula.display(e.value(0, 0, 0)), e.isStored(0, 0, 0), e.value(0, 0, 1)], ["kept", true, 102]);
+});
+
+test("MAX and MIN of 200,000 numbers", () => {
+  const cells = Array.from({ length: 200000 }, (_, r) => [String(((r * 7919) % 100003) - 50000)]);
+  cells[0].push("=MAX(A1:A200000)", "=MIN(A:A)", "=MAX(A1:A200000,-0)");
+  const e = Formula.createEngine([{ name: "S", cells }]);
+  assert.deepEqual([e.value(0, 0, 1), e.value(0, 0, 2), e.value(0, 0, 3)], [50002, -50000, 50002]);
+  const z = Formula.createEngine([{ name: "S", cells: [["=MIN(0,-0)", "=MAX(-0,0)", "=1/MIN(0,-0)", "=1/MAX(-0,0)"]] }]);
+  assert.deepEqual([0, 1, 2, 3].map((c) => Formula.display(z.value(0, 0, c))), ["0", "0", "#DIV/0!", "#DIV/0!"]);
+});
+
+test("deep chains, nested formulas and a long sum need a quarter of the stack: run with --stack-size=246", () => {
+  const n = 20000;
+  // Each row nested 120 deep, reading the row above: the parser's and the chain's share at once.
+  const nested = (r) => "=" + "ABS(".repeat(60) + "(".repeat(60) + `A${r}+1` + ")".repeat(120);
+  const sheets = [
+    { name: "S", cells: Array.from({ length: n }, (_, r) => [r === 0 ? "1" : `=A${r}+1`, r === 0 ? "1" : `=IFERROR(IF(B${r}>0,SUM(B${r}:B${r})+1,0),0)`]) },
+    { name: "N", cells: Array.from({ length: 3000 }, (_, r) => [r === 0 ? "1" : nested(r)]) },
+    { name: "L", cells: [["2", "=A1" + "+A1".repeat(99999)]] },
+  ];
+  const { shown } = inChild({ sheets, read: [[0, n - 1, 0], [0, n - 1, 1], [1, 2999, 0], [2, 0, 1]] }, 60, ["--stack-size=246"]);
+  assert.deepEqual(shown, [String(n), String(n), "3000", "200000"]);
+});
+
+test("a chain of formulas of nested functions is counted by its functions: exact in a sixth of the stack (--stack-size=160)", () => {
+  const n = 4000;
+  const f = (r) => "=" + "ABS(".repeat(20) + `A${r}` + ")".repeat(20) + "+1";
+  const { shown } = inChild({ sheets: [{ name: "S", cells: Array.from({ length: n }, (_, r) => [r === 0 ? "1" : f(r)]) }], read: [[0, n - 1, 0]] }, 60, ["--stack-size=160"]);
+  assert.deepEqual(shown, [String(n)]);
 });

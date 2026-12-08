@@ -101,6 +101,11 @@ function showNotice(text: string): void {
 
 const thumbs = el("div", { class: "pp-thumbs" });
 const side = el("aside", { class: "pp-side" }, thumbs);
+/** Make `nodes` the children of `parent`, one by one: a deck can have more slides than a call takes arguments. */
+function replaceAll(parent: HTMLElement, nodes: Node[]): void {
+  parent.replaceChildren();
+  for (const n of nodes) parent.appendChild(n);
+}
 let thumbEls: HTMLElement[] = [];
 
 const canvas = el("canvas", { class: "pp-slide", role: "img", "aria-label": "" });
@@ -339,7 +344,7 @@ function showSlideMedia(msg: any): void {
       );
     }
   }
-  mediaLayer.replaceChildren(...nodes);
+  replaceAll(mediaLayer, nodes);
   placeMediaLayer();
 }
 
@@ -565,7 +570,7 @@ function buildThumbs(): void {
       el("div", { class: "pp-thumb-label" }, String(i)),
     );
   });
-  thumbs.replaceChildren(...thumbEls);
+  replaceAll(thumbs, thumbEls);
 }
 
 function startDeck(msg: any): void {
@@ -647,7 +652,7 @@ function showOutline(msg: any): void {
     if (s.notes) card.append(el("div", { class: "pp-card-notes" }, `Notes: ${s.notes}`));
     return card;
   });
-  outlineView.replaceChildren(...(cardEls.length ? cardEls : [el("p", { class: "pp-empty" }, EMPTY_DECK)]));
+  replaceAll(outlineView, cardEls.length ? cardEls : [el("p", { class: "pp-empty" }, EMPTY_DECK)]);
   mount();
   refresh();
 }

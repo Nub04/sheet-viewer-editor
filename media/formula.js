@@ -99,8 +99,13 @@
   }
 
   // ------------------------------------------------------------------- parser
+  // The deepest nesting of brackets, functions and signs a formula may have: a deeper one is not worked
+  // out (its stored result shows). Excel allows 64 levels of functions. Each level takes the parser
+  // about 0.8 KB of stack, so this keeps it to a tenth of the stack.
+  const MAXNEST = 128;
   function parse(src) {
-    const tk = tokenize(src); let p = 0;
+    const tk = tokenize(src); let p = 0; let nest = 0;
+    const deeper = () => { if (++nest > MAXNEST) throw new ParseError('nested too deep'); };
     const isOp = (v) => tk[p] && tk[p].t === 'op' && tk[p].v === v;
     const bin = (ops, sub) => () => {
       let a = sub();
@@ -119,6 +124,7 @@
         case 'ref': return { k: 'ref', ...x };
         case 'fn': {
           p++; // (
+          deeper();
           const args = [];
           if (isOp(')')) { p++; return { k: 'fn', name: x.v, args }; }
           for (;;) {
@@ -129,17 +135,18 @@
             if (isOp(')')) { p++; break; }
             throw new ParseError('expected , or )');
           }
+          nest--;
           return { k: 'fn', name: x.v, args };
         }
         case 'op':
-          if (x.v === '(') { const e = cmp(); if (!isOp(')')) throw new ParseError('expected )'); p++; return e; }
+          if (x.v === '(') { deeper(); const e = cmp(); if (!isOp(')')) throw new ParseError('expected )'); p++; nest--; return e; }
       }
       throw new ParseError('unexpected token');
     }
     function post() { let a = primary(); while (isOp('%')) { p++; a = { k: 'pct', a }; } return a; }
     function unary() {
-      if (isOp('-')) { p++; return { k: 'neg', a: unary() }; }
-      if (isOp('+')) { p++; return unary(); }
+      if (isOp('-')) { p++; deeper(); const a = unary(); nest--; return { k: 'neg', a }; }
+      if (isOp('+')) { p++; deeper(); const a = unary(); nest--; return a; }
       return post();
     }
     const pow = bin(['^'], unary);
@@ -214,6 +221,8 @@
     const zeros = (intFmt.match(/0/g) || []).length;
     const pre = (/^[^0#]*/.exec(intFmt) || [''])[0].replace(/[,%]/g, '').replace(/"/g, '');
     const suf = pct ? '%' + ((fmt.split('%')[1] || '').replace(/[0#.,]/g, '').replace(/"/g, '')) : (/[^0#.,]*$/.exec(fmt) || [''])[0].replace(/"/g, '');
+    // toFixed() takes at most 100 decimals.
+    if (decPart.length > 100) throw UNSUPPORTED;
     let s = Math.abs(n).toFixed(decPart.length);
     let [ip, dp] = s.split('.');
     ip = ip.padStart(zeros, '0'); if (!zeros && ip === '0' && /#/.test(intFmt) && dp) ip = '';
@@ -252,10 +261,56 @@
     return i === pat.length;
   }
 
+  // ------------------------------------------------------------- depth bound
+  // A formula reads the cells it refers to, and each of those its own, one call inside the other: a
+  // chain of 3,000 running totals is 3,000 calls deep, more than a stack holds. The engine counts how
+  // deep it is, in levels: a formula costs FIXED levels and one more for each level of its tree that
+  // ev() goes down (a function FNLEVELS, for its helpers). Measured in Node, a level takes at most
+  // about 160 bytes of stack, so MAXDEPTH keeps a chain to about a tenth of the 984 KB a stack has in
+  // Node and in the webview; with the parser's share (MAXNEST) and a formula's own tree (MAXTREE), a
+  // quarter. A cell that would go past MAXDEPTH is worked out first, from the top (see top() below).
+  const MAXDEPTH = 600, MAXTREE = 400, FIXED = 2, FNLEVELS = 3;
+  // Most formulas are small, and count as LIGHT; a larger one has its own count (createEngine's heavy).
+  const LIGHT = 8;
+  const DEEPTREE = {};
+  // The levels ev() goes down to work out the tree n: a run of one level's operators (A1+A2+A3) is a
+  // single level, worked out in a loop (see ev). Past MAXTREE the count stops.
+  function treeLevels(n, d) {
+    if (d > MAXTREE) throw DEEPTREE;
+    switch (n.k) {
+      case 'neg': case 'pct': return 1 + treeLevels(n.a, d + 1);
+      case 'bin': {
+        let h = 0, x = n;
+        for (; x.k === 'bin'; x = x.a) h = Math.max(h, treeLevels(x.b, d + 1));
+        return 1 + Math.max(h, treeLevels(x, d + 1));
+      }
+      case 'fn': { let h = 0; for (const a of n.args) h = Math.max(h, treeLevels(a, d + FNLEVELS)); return FNLEVELS + h; }
+      default: return 1;
+    }
+  }
+  // A tree too deep to work out is a formula the engine cannot work out.
+  function levelsOf(ast) {
+    let h;
+    try { h = treeLevels(ast, 0); } catch (e) { if (e === DEEPTREE) h = MAXTREE + 1; else throw e; }
+    if (h > MAXTREE) throw new ParseError('too deep');
+    return FIXED + h;
+  }
+  // Thrown, all the way out, by a cell that would go past MAXDEPTH: the cell is in where.
+  class TooDeep {}
+
   // ------------------------------------------------------------------- engine
   function createEngine(sheets, opts) {
     opts = opts || {};
     const cache = new Map(); const busy = new Set(); const asts = new Map();
+    // The levels of the formulas heavier than LIGHT, by tree; depth: the levels of the cells in busy.
+    const heavy = new Map();
+    let depth = 0;
+    // Cells worked out in a part of the chain set aside (see top()): as busy as the cells in busy.
+    const held = new Set();
+    const TOODEEP = new TooDeep();
+    // opts.maxDepth: another MAXDEPTH, for tests (a small one sets cells aside every few calls).
+    const maxDepth = opts.maxDepth || MAXDEPTH;
+    const where = { si: 0, r: 0, c: 0, path: null };
 
     const sheetIndex = (name, cur) => {
       if (name == null) return cur;
@@ -345,21 +400,31 @@
       }
       // No formula is worked out, so none reads another: this runs for the cell asked for only.
       if (opts.storedOnly) { const s = storedResult(si, r, c, rw, key); cache.set(key, s); return s; }
-      if (busy.has(key)) return E(CIRC);
+      if (busy.has(key) || (held.size > 0 && held.has(key))) return E(CIRC);
+      let ast = asts.get(rw);
+      if (!ast) {
+        try { ast = parse(rw.slice(1)); const w = levelsOf(ast); if (w > LIGHT) heavy.set(ast, w); } catch (e) { if (e instanceof ParseError) ast = { k: 'unsup' }; else throw e; }
+        asts.set(rw, ast);
+      }
+      const w = heavy.size > 0 ? heavy.get(ast) || LIGHT : LIGHT;
+      if (busy.size > 0 && depth + w > maxDepth) {
+        where.si = si; where.r = r; where.c = c; where.path = Array.from(busy);
+        throw TOODEEP;
+      }
       busy.add(key);
+      depth += w;
       let v;
       let unsupported = false;
       try {
-        let ast = asts.get(rw);
-        if (!ast) { try { ast = parse(rw.slice(1)); } catch (e) { if (e instanceof ParseError) ast = { k: 'unsup' }; else throw e; } asts.set(rw, ast); }
         v = ev(ast, si);
         if (v && v.rng) v = scalar(v);
       } catch (e) {
         if (e instanceof XlErr) v = e;
-        else if (e instanceof RangeError) v = E(REF);
-        else if (e instanceof Unsupported) unsupported = true;
+        // A RangeError is a limit of JavaScript's, not of the formula: the engine cannot work it out,
+        // and the cell shows the file's result. The stack cannot run out (MAXDEPTH, MAXNEST, MAXTREE).
+        else if (e instanceof Unsupported || e instanceof RangeError) unsupported = true;
         else throw e;
-      } finally { busy.delete(key); }
+      } finally { busy.delete(key); depth -= w; }
       if (unsupported) v = storedResult(si, r, c, rw, key);
       if (v === null || v === undefined) v = 0;
       cache.set(key, v);
@@ -463,7 +528,25 @@
         case 'neg': return -num(ev(n.a, si));
         case 'pct': return num(ev(n.a, si)) / 100;
         case 'bin': {
-          const a = ev(n.a, si), b = ev(n.b, si);
+          if (n.a.k !== 'bin') return binOf(n, ev(n.a, si), ev(n.b, si));
+          // A run of one level's operators (=A1+A2+...+A9000) is a chain of nodes down the left: it is
+          // worked out in a loop, in the order the calls would take, so its length takes no stack.
+          const run = [];
+          let x = n;
+          for (; x.k === 'bin'; x = x.a) run.push(x);
+          let v = ev(x, si);
+          for (let i = run.length - 1; i >= 0; i--) v = binOf(run[i], v, ev(run[i].b, si));
+          return v;
+        }
+        case 'fn': {
+          const f = FN[n.name];
+          if (!f) throw UNSUPPORTED;
+          return f(n.args, si);
+        }
+      }
+      throw E(VALUE);
+    }
+    function binOf(n, a, b) {
           switch (n.op) {
             case '+': return num(a) + num(b);
             case '-': return num(a) - num(b);
@@ -476,14 +559,6 @@
               return n.op === '=' ? c === 0 : n.op === '<>' ? c !== 0 : n.op === '<' ? c < 0 : n.op === '>' ? c > 0 : n.op === '<=' ? c <= 0 : c >= 0;
             }
           }
-        }
-        case 'fn': {
-          const f = FN[n.name];
-          if (!f) throw UNSUPPORTED;
-          return f(n.args, si);
-        }
-      }
-      throw E(VALUE);
     }
 
     const argv = (a, si, i) => ev(a[i], si);
@@ -550,8 +625,9 @@
       SUM: stat((v) => v.reduce((x, y) => x + y, 0)),
       PRODUCT: stat((v) => v.reduce((x, y) => x * y, 1)),
       AVERAGE: stat((v) => { if (!v.length) throw E(DIV0); return mean(v); }),
-      MIN: stat((v) => (v.length ? Math.min(...v) : 0)),
-      MAX: stat((v) => (v.length ? Math.max(...v) : 0)),
+      // In a loop: Math.min(...v) passes each number as an argument, and fails past about 120,000.
+      MIN: stat((v) => { if (!v.length) return 0; let m = v[0]; for (let i = 1; i < v.length; i++) if (v[i] < m || (v[i] === 0 && m === 0 && Object.is(v[i], -0))) m = v[i]; return m; }),
+      MAX: stat((v) => { if (!v.length) return 0; let m = v[0]; for (let i = 1; i < v.length; i++) if (v[i] > m || (v[i] === 0 && m === 0 && Object.is(m, -0))) m = v[i]; return m; }),
       MEDIAN: stat((v) => { if (!v.length) throw E(NUM); const s = v.slice().sort((x, y) => x - y); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; }),
       STDEV: stat((v) => Math.sqrt(variance(v, false))), 'STDEV.S': stat((v) => Math.sqrt(variance(v, false))), 'STDEV.P': stat((v) => Math.sqrt(variance(v, true))), STDEVP: stat((v) => Math.sqrt(variance(v, true))),
       VAR: stat((v) => variance(v, false)), 'VAR.S': stat((v) => variance(v, false)), 'VAR.P': stat((v) => variance(v, true)), VARP: stat((v) => variance(v, true)),
@@ -748,11 +824,40 @@
       WEEKDAY: (a, si) => { need(a, 1, 2); return dateOf(num(ev(a[0], si)) + shift).getUTCDay() + 1; },
     };
 
+    // A cell asked for from outside. When a cell deep in its chain would go past MAXDEPTH, the work
+    // stops there (TOODEEP) and that cell is worked out first, from here, with the cells above it held
+    // busy, as they are while it is worked out inside them; then the work starts again, and finds it
+    // done. Each cell is worked out once, as in a stack deep enough, with the same cells busy, so the
+    // results are the same, #CIRC! included, and the time grows with the chain's length.
+    function top(si, r, c) {
+      if (busy.size > 0) return cellValue(si, r, c);
+      const aside = [];
+      try {
+        for (;;) {
+          let v;
+          try { v = cellValue(si, r, c); } catch (e) {
+            if (e !== TOODEEP) throw e;
+            const path = where.path;
+            where.path = null;
+            for (const k of path) held.add(k);
+            aside.push(si, r, c, path);
+            si = where.si; r = where.r; c = where.c;
+            continue;
+          }
+          if (aside.length === 0) return v;
+          for (const k of aside.pop()) held.delete(k);
+          c = aside.pop(); r = aside.pop(); si = aside.pop();
+        }
+      } finally {
+        for (let i = 3; i < aside.length; i += 4) for (const k of aside[i]) held.delete(k);
+      }
+    }
+
     return {
-      value: (si, r, c) => cellValue(si, r, c),
-      display: (si, r, c) => display(cellValue(si, r, c)),
+      value: (si, r, c) => top(si, r, c),
+      display: (si, r, c) => display(top(si, r, c)),
       // True when the cell shows the result the file stores, as it could not be worked out here.
-      isStored: (si, r, c) => { cellValue(si, r, c); return stored.size > 0 && stored.has(si + ':' + r + ':' + c); },
+      isStored: (si, r, c) => { top(si, r, c); return stored.size > 0 && stored.has(si + ':' + r + ':' + c); },
       isFormula,
     };
   }

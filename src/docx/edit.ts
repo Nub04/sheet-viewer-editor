@@ -443,7 +443,8 @@ function modelParagraph(xml: string, para: ParagraphNode, insideField: boolean):
     text += info.text;
   });
 
-  anchors.push(...rangeAnchors(marks));
+  // One by one: a paragraph can hold more marks than a call takes arguments.
+  for (const a of rangeAnchors(marks)) anchors.push(a);
 
   let lock: string | undefined;
   if (para.deleted) lock = "its text is a tracked deletion.";
@@ -845,7 +846,7 @@ function planParagraphEdit(xml: string, para: ParagraphNode, model: ParagraphMod
     }
     const inside = segments.find((s) => s.start < h.from && h.from < s.start + s.text.length);
     if (inside) editRun(inside, h.from, h.from, h.text);
-    else splices.push(...insertAt(xml, para, segments, h.from, h.text));
+    else for (const s of insertAt(xml, para, segments, h.from, h.text)) splices.push(s);
   }
   for (const [seg, edits] of runEdits) {
     let text = seg.text;
@@ -894,7 +895,7 @@ export function applyParagraphEdits(xml: string, edits: Record<string, unknown>,
     const next = normalizeNewText(value);
     if (next === model.text) continue;
     if (model.lock) throw new Error(`Paragraph ${index + 1} can't be edited because ${model.lock}`);
-    splices.push(...planParagraphEdit(xml, para, model, next, index + 1));
+    for (const s of planParagraphEdit(xml, para, model, next, index + 1)) splices.push(s);
   }
   return applySplices(xml, splices);
 }

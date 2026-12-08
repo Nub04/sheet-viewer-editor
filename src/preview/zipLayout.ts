@@ -91,7 +91,12 @@ function entryName(bytes: Uint8Array, flags: number): string | undefined {
     if (b < 0x20 || b === 0x7f) return undefined;
     if (b >= 0x80) ascii = false;
   }
-  if (ascii) return String.fromCharCode(...bytes);
+  if (ascii) {
+    // In pieces: a name can be 65,535 bytes, and each byte would be one argument on the stack.
+    let s = "";
+    for (let at = 0; at < bytes.length; at += 8192) s += String.fromCharCode(...bytes.subarray(at, at + 8192));
+    return s;
+  }
   if (!(flags & UTF8_FLAG)) return undefined;
   try {
     return utf8.decode(bytes);

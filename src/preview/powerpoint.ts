@@ -1898,14 +1898,15 @@ function readSlide(xml: string): { title: string; paragraphs: string[] } {
       titleFound = true;
       continue;
     }
-    paragraphs.push(...shape.paragraphs);
+    // One by one: a shape can hold more paragraphs than a call takes arguments.
+    for (const p of shape.paragraphs) paragraphs.push(p);
   }
   return { title, paragraphs };
 }
 
 function readNotes(xml: string): string {
   const parts: string[] = [];
-  for (const shape of readShapes(xml)) if (shape.type === "body") parts.push(...shape.paragraphs);
+  for (const shape of readShapes(xml)) if (shape.type === "body") for (const p of shape.paragraphs) parts.push(p);
   return parts.join("\n");
 }
 

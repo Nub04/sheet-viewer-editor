@@ -141,7 +141,9 @@ function measure(topic: Topic, depth: number): LayoutNode {
   const font = fontForDepth(depth);
   const lines = wrapText(topic.title, font);
   measureCtx.font = font;
-  const textWidth = Math.max(...lines.map((l) => measureCtx.measureText(l).width));
+  // In a loop: a long title wraps to more lines than a call takes arguments.
+  let textWidth = -Infinity;
+  for (const l of lines) textWidth = Math.max(textWidth, measureCtx.measureText(l).width);
   const labelHeight = topic.labels.length ? 16 : 0;
   const lineHeight = depth === 0 ? 22 : LINE_HEIGHT;
   const layout: LayoutNode = {
