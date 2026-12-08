@@ -215,6 +215,36 @@
     return (n < 0 && +s !== 0 ? '-' : '') + pre + ip + (dp ? '.' + dp : '') + suf;
   }
 
+  // ------------------------------------------------------------- wildcards
+  const STAR = -1, ONE = -2;
+  // A code unit as a JavaScript /i regular expression (no u flag) compares it: its upper case, when
+  // that is one code unit and does not take a non-ASCII character to an ASCII one (so "ſ" is not "S").
+  const folded = new Map();
+  function foldCase(ch) {
+    if (ch < 128) return ch >= 97 && ch <= 122 ? ch - 32 : ch;
+    let f = folded.get(ch);
+    if (f === undefined) {
+      const u = String.fromCharCode(ch).toUpperCase();
+      f = u.length === 1 && u.charCodeAt(0) >= 128 ? u.charCodeAt(0) : ch;
+      folded.set(ch, f);
+    }
+    return f;
+  }
+  // True when all of `s` matches the pattern `pat` (globOf): on a mismatch after a *, the * takes one
+  // more character and the match goes on from there.
+  function globTest(pat, s) {
+    let i = 0, j = 0, star = -1, from = 0;
+    while (j < s.length) {
+      const p = i < pat.length ? pat[i] : undefined;
+      if (p === ONE || (p !== undefined && p >= 0 && p === foldCase(s.charCodeAt(j)))) { i++; j++; }
+      else if (p === STAR) { star = i++; from = j; }
+      else if (star >= 0) { i = star + 1; j = ++from; }
+      else return false;
+    }
+    while (i < pat.length && pat[i] === STAR) i++;
+    return i === pat.length;
+  }
+
   // ------------------------------------------------------------------- engine
   function createEngine(sheets, opts) {
     opts = opts || {};
@@ -440,10 +470,24 @@
           return op === '=' ? x === n : op === '<>' ? x !== n : op === '>' ? x > n : op === '<' ? x < n : op === '>=' ? x >= n : x <= n;
         };
       }
-      const re = new RegExp('^' + rest.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/~?\*/g, (t) => (t[0] === '~' ? '\\*' : '[\\s\\S]*')).replace(/~?\?/g, (t) => (t[0] === '~' ? '\\?' : '[\\s\\S]')) + '$', 'i');
+      const re = globOf(rest);
       if (op === '=') return (v) => (rest === '' ? v === null || v === '' : typeof v === 'string' ? re.test(v) : v !== null && re.test(display(v)));
       if (op === '<>') return (v) => (typeof v === 'string' ? !re.test(v) : v === null ? rest !== '' : !re.test(display(v)));
       return (v) => typeof v === 'string' && (op === '>' ? v.toLowerCase() > rest.toLowerCase() : op === '<' ? v.toLowerCase() < rest.toLowerCase() : op === '>=' ? v.toLowerCase() >= rest.toLowerCase() : v.toLowerCase() <= rest.toLowerCase());
+    }
+    // A criterion's text as a wildcard pattern: * any run, ? any one character (one UTF-16 code unit),
+    // ~* and ~? those characters themselves; every other character is itself, compared without case
+    // as a JavaScript /i regular expression compares (see foldCase). test() is a two-pointer match
+    // that goes back only to the last *, so its time is at most the pattern's length times the
+    // text's: a regular expression could take exponential time ("*a*a*a*a*a*a*a*b").
+    function globOf(text) {
+      const pat = [];
+      for (let i = 0; i < text.length; i++) {
+        const ch = text.charCodeAt(i);
+        if (ch === 126 && (text[i + 1] === '*' || text[i + 1] === '?')) { pat.push(foldCase(text.charCodeAt(++i))); continue; }
+        pat.push(ch === 42 ? STAR : ch === 63 ? ONE : foldCase(ch));
+      }
+      return { test: (s) => globTest(pat, s) };
     }
     const need = (a, lo, hi) => { if (a.length < lo || (hi !== undefined && a.length > hi)) throw E(VALUE); };
     const rangeOf = (n, si) => { const g = ev(n, si); if (!g || !g.rng) throw E(VALUE); return g; };
