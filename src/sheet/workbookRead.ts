@@ -55,8 +55,8 @@ export interface ReadBounds {
   postChars: number;
 }
 
-/** For tests: the grids the reader has built since it was loaded, and their cells. */
-export const readCounts = { grids: 0, cells: 0 };
+/** For tests: the grids the reader has built since it was loaded, their cells, and the rows formulasPassAt has visited. */
+export const readCounts = { grids: 0, cells: 0, formulaRows: 0 };
 
 export const READ_BOUNDS: Readonly<ReadBounds> = {
   cells: MAX_WORKBOOK_CELLS,
@@ -77,12 +77,18 @@ function rowsCap(left: number, bounds: ReadBounds): RowCap {
   };
 }
 
+/** Which of the bounds formulas count against a row passed first (see formulasPassAt). */
+type FormulaBound = "formulas" | "chars" | "cells";
+
+/** How a cut sheet's notice names `bound`; readOnlyReason reads it back from the notice. */
+const FORMULA_BOUND_WORDS: Record<FormulaBound, string> = { formulas: "formulas", chars: "characters of formula text", cells: "cells" };
+
 /**
- * The bound of a sheet whose formulas pass what is left of the formula bounds at row `rows`.
- * `alone`: the sheet is cut at its first row, and that row passes the bounds alone, whatever the
- * sheets before take.
+ * The bound of a sheet whose formulas pass what is left of the formula bounds at row `rows`,
+ * `bound` being the one passed. `alone`: the sheet is cut at its first row, and that row passes
+ * the bounds alone, whatever the sheets before take.
  */
-function formulasCap(rows: number, bounds: ReadBounds, alone: boolean): RowCap {
+function formulasCap(rows: number, bounds: ReadBounds, alone: boolean, bound: FormulaBound): RowCap {
   const most =
     `its formulas pass what the grid holds for all the sheets of a workbook: at most ${countText(bounds.formulas)} formulas, ` +
     `${countText(bounds.formulaChars)} characters of formula text, and ${countText(bounds.cells)} cells with each formula cell counted as ${FORMULA_CELL_WEIGHT}`;
@@ -92,7 +98,7 @@ function formulasCap(rows: number, bounds: ReadBounds, alone: boolean): RowCap {
     none: () =>
       alone
         ? `the formulas of its first row alone pass what the grid holds for all the sheets of a workbook${most.slice(most.indexOf(":"))}`
-        : `${most}, which the sheets before this one take`,
+        : `${most}, and its first row does not fit in the ${FORMULA_BOUND_WORDS[bound]} the sheets before this one leave`,
   };
 }
 
@@ -118,21 +124,23 @@ function formulasPassAt(
   width: number,
   room: FormulaRoom,
   whole: FormulaRoom,
-): { at: number; alone: boolean; formulas: number; chars: number } {
-  let count: Float64Array | undefined;
-  let length: Float64Array | undefined;
+): { at: number; alone: boolean; bound: FormulaBound; formulas: number; chars: number } {
+  // The rows that hold a formula, with their count and characters. Keys, not indexes: the rows
+  // are sparse arrays, and a walk over every index would take as long as the range claims.
+  const count = new Map<number, number>();
+  const length = new Map<number, number>();
   const add = (r: number, n: number) => {
-    count ??= new Float64Array(rows);
-    length ??= new Float64Array(rows);
-    count[r]++;
-    length[r] += n;
+    count.set(r, (count.get(r) ?? 0) + 1);
+    length.set(r, (length.get(r) ?? 0) + n);
   };
-  const end = Math.min(data.length, rows);
-  for (let r = 0; r < end; r++) {
+  for (const rk in data) {
+    const r = Number(rk);
+    if (!(r < rows)) continue;
+    readCounts.formulaRows++;
     const row = data[r];
-    if (!row) continue;
-    const cols = Math.min(row.length, width);
-    for (let c = 0; c < cols; c++) {
+    for (const ck in row) {
+      const c = Number(ck);
+      if (!(c < width)) continue;
       const f = row[c]?.f;
       if (f == null || f === "" || shared?.has(`${r}:${c}`)) continue;
       add(r, String(f).length);
@@ -144,19 +152,32 @@ function formulasPassAt(
     const c = Number(key.slice(at + 1));
     if (r < rows && c < width) add(r, text.length);
   }
-  if (!count || !length) return { at: -1, alone: false, formulas: 0, chars: 0 };
+  if (count.size === 0) return { at: -1, alone: false, bound: "formulas", formulas: 0, chars: 0 };
   let n = 0;
   let chars = 0;
-  for (let r = 0; r < rows; r++) {
-    if (n + count[r] > room.formulas || chars + length[r] > room.chars || (r + 1) * width + (n + count[r]) * (FORMULA_CELL_WEIGHT - 1) > room.cells) {
+  // The first row, from `from` on, at which the rows alone pass the cells left with `n` formulas
+  // taken: (r + 1) * width + n * (weight - 1) > room.cells. Rows with no formula only add width.
+  const cellsPassFrom = (from: number): number => (width > 0 ? Math.max(from, Math.floor((room.cells - n * (FORMULA_CELL_WEIGHT - 1)) / width)) : Infinity);
+  let next = 0;
+  for (const r of [...count.keys()].sort((x, y) => x - y)) {
+    const between = cellsPassFrom(next);
+    if (between < r) return { at: between, alone: false, bound: "cells", formulas: n, chars };
+    const k = count.get(r)!;
+    const len = length.get(r)!;
+    const bound: FormulaBound | undefined =
+      n + k > room.formulas ? "formulas" : chars + len > room.chars ? "chars" : (r + 1) * width + (n + k) * (FORMULA_CELL_WEIGHT - 1) > room.cells ? "cells" : undefined;
+    if (bound) {
       // Whether the row passes the bounds alone, with nothing taken before it.
-      const alone = count[r] > whole.formulas || length[r] > whole.chars || width + count[r] * (FORMULA_CELL_WEIGHT - 1) > whole.cells;
-      return { at: r, alone, formulas: n, chars };
+      const alone = k > whole.formulas || len > whole.chars || width + k * (FORMULA_CELL_WEIGHT - 1) > whole.cells;
+      return { at: r, alone, bound, formulas: n, chars };
     }
-    n += count[r];
-    chars += length[r];
+    n += k;
+    chars += len;
+    next = r + 1;
   }
-  return { at: -1, alone: false, formulas: n, chars };
+  const after = cellsPassFrom(next);
+  if (after < rows) return { at: after, alone: false, bound: "cells", formulas: n, chars };
+  return { at: -1, alone: false, bound: "formulas", formulas: n, chars };
 }
 
 /**
@@ -340,7 +361,7 @@ function read(bytes: Uint8Array, fileType: LibraryFileType, bounds: ReadBounds):
       { cells: Math.min(MAX_SHEET_CELLS, left), formulas: formulasLeft, chars: charsLeft },
       { cells: Math.min(MAX_SHEET_CELLS, bounds.cells), formulas: bounds.formulas, chars: bounds.formulaChars },
     );
-    const { sheet, rawFormulas } = sheetOf(name, si, ws, data, pass.at >= 0 ? formulasCap(pass.at, bounds, pass.at === 0 && pass.alone) : byRows);
+    const { sheet, rawFormulas } = sheetOf(name, si, ws, data, pass.at >= 0 ? formulasCap(pass.at, bounds, pass.at === 0 && pass.alone, pass.bound) : byRows);
     readCounts.grids++;
     readCounts.cells += sheet.cells.length * (sheet.cells[0]?.length ?? 0);
     left -= sheet.cells.length * (sheet.cells[0]?.length ?? 0) + rawFormulas.size * (FORMULA_CELL_WEIGHT - 1);

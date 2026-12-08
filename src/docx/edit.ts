@@ -1228,7 +1228,16 @@ export class EditSession {
   restore(ticket: SaveTicket): Promise<"restored" | "changed" | "superseded" | "closed"> {
     return this.serial(async () => {
       if (this.latest?.id !== ticket.id) return this.closed ? "closed" : "superseded";
-      const result = await restoreVersion(this.file, this.latest.version);
+      const latest = this.latest;
+      let result: "restored" | "changed";
+      try {
+        result = await restoreVersion(this.file, latest.version);
+      } catch (err) {
+        // The write of the previous bytes failed, perhaps partway: the file may now be incomplete,
+        // so they are kept as a failed save's are, past dispose(), until a restore succeeds.
+        latest.failed = true;
+        throw err;
+      }
       if (result === "restored") this.latest = undefined;
       return result;
     });

@@ -555,7 +555,13 @@ export function readOnlyReason(model: Model): string | undefined {
     if (/ of its first row alone pass /.test(cut.truncated!)) {
       return `This workbook is read-only: its sheet "${cut.name}" is not shown, because its first row alone passes what the grid holds, and a save would drop it.${also}${COMPUTED_NOTE}`;
     }
-    const what = /at most [\d,]+ rows /.test(cut.truncated!) ? "rows" : / formulas /.test(cut.truncated!) ? "formulas" : "cells";
+    // Cut by its formulas: the reader names the bound its first row passed (formulas, characters
+    // of formula text, or cells with each formula cell weighted).
+    const fits = / its first row does not fit in the (.+?) the sheets before this one leave/.exec(cut.truncated!);
+    if (fits) {
+      return `This workbook is read-only: its sheet "${cut.name}" is not shown, because its first row does not fit in the ${fits[1]} the sheets before it leave of what the grid holds, and a save would drop it.${also}${COMPUTED_NOTE}`;
+    }
+    const what = /at most [\d,]+ rows /.test(cut.truncated!) ? "rows" : "cells";
     return `This workbook is read-only: its sheet "${cut.name}" is not shown, because the sheets before it take all the ${what} the grid holds, and a save would drop it.${also}${COMPUTED_NOTE}`;
   }
   return `This workbook is read-only: its sheet "${cut.name}" is too large to edit here. Only part of it is shown, and a save would drop the rest.${also}${COMPUTED_NOTE}`;
@@ -1278,6 +1284,22 @@ export function backupParts(bytes: Uint8Array, fileType: FileType): { saved: unk
  * than the read shows (a backup from before the bound, or from a build with a higher one). The
  * defined names likewise: no more than MAX_DEFINED_NAMES, and the count the backup records.
  */
+/**
+ * A backup that cannot be restored without dropping part of it: its unsaved changes were made
+ * under other limits than this version's (see restoredBackup). The open fails, so VS Code keeps
+ * the backup, and the editor tells the user (see provider.ts).
+ */
+export class BackupRefused extends Error {
+  constructor(sheet: string, rows: number, width: number, why: string) {
+    super(
+      `Sheet Editor cannot restore the unsaved changes to this workbook: they were made under other limits than this version's, which show ` +
+        `${countText(rows)} row${rows === 1 ? "" : "s"} by ${countText(width)} column${width === 1 ? "" : "s"} of the sheet "${shownText(sheet, 80)}", and ${why}. ` +
+        "The changes are still in VS Code's backup, and the version of Sheet Editor they were made with can open them.",
+    );
+    this.name = "BackupRefused";
+  }
+}
+
 export function restoredBackup(model: Model, saved: unknown): Model {
   const savedSheets = (saved as { sheets?: unknown })?.sheets;
   if (!Array.isArray(savedSheets) || savedSheets.length !== model.sheets.length) {
@@ -1287,11 +1309,24 @@ export function restoredBackup(model: Model, saved: unknown): Model {
     if (!isGrid(entry?.cells)) throw new Error("This Sheet Editor backup is damaged and cannot be restored.");
     const sheet = model.sheets[i];
     const recorded = typeof entry.truncated === "string" ? entry.truncated : undefined;
-    let cells = entry.cells;
-    if (sheet.truncated !== undefined && recorded === undefined) {
+    const cells = entry.cells;
+    if (sheet.truncated !== undefined) {
+      // The read cuts this sheet. The backup is taken only when it fits in what the read shows,
+      // and when the notice above the grid describes what it holds: else it is refused, and VS
+      // Code keeps it (see BackupRefused).
       const rows = sheet.cells.length;
       const width = sheet.cells[0]?.length ?? 0;
-      if (cells.length > rows || cells.some((row) => row.length > width)) cells = cells.slice(0, rows).map((row) => row.slice(0, width));
+      const moved = (typeof entry.shifts === "number" && entry.shifts > 0) || (Array.isArray(entry.moves) && entry.moves.length > 0);
+      if (cells.length > rows || cells.some((row) => row.length > width)) {
+        throw new BackupRefused(sheet.name, rows, width, "it holds rows or columns this version does not show, which would be dropped");
+      }
+      if (recorded === undefined && (moved || cells.length !== rows)) {
+        // A backup of the sheet whole: its rows moved, or fewer than the read shows, are not the
+        // first rows of the file the notice says are shown.
+        throw new BackupRefused(sheet.name, rows, width, "its rows were moved or deleted, so they are not the rows the notice above the grid would say are shown");
+      }
+      // A backup of the sheet cut with fewer rows than the read shows: its own notice says what it holds.
+      if (recorded !== undefined && cells.length !== rows) sheet.truncated = recorded;
     }
     if (recorded !== undefined && sheet.truncated === undefined) sheet.truncated = recorded;
     if (sheet.truncated !== undefined && cells.length !== sheet.cells.length) {

@@ -342,7 +342,12 @@ export class SheetDocument implements vscode.CustomDocument {
       // A backup that is not read fails the open, as before: VS Code then keeps the backup,
       // where an editor of nothing that is closed or saved could let it go.
       // Cancelled in its notification: a cancelled open, as for any other cancel.
-      if (restored) throw err instanceof CancelledInNotification ? new vscode.CancellationError() : err;
+      if (restored) {
+        if (err instanceof CancelledInNotification) throw new vscode.CancellationError();
+        // VS Code shows only its own error page for a failed open: the reason is said here too.
+        if ((err as Error)?.name === "BackupRefused") void vscode.window.showErrorMessage(`"${shownName(uri.path)}": ${(err as Error).message}`);
+        throw err;
+      }
       model = undefined;
       unread = notRead(uri, err);
     } finally {

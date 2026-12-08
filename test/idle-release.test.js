@@ -64,11 +64,12 @@ function useFakeTimers() {
 /** True once nothing holds `ref`'s target (a released module's exports). */
 async function collected(ref) {
   // deref() keeps its target alive until the current job ends, so each check waits a turn before
-  // the collection that follows it.
-  for (let i = 0; i < 10; i++) {
+  // the collection that follows it. Timers too: what a close lets go of can be held for a few
+  // milliseconds after it (up to 200 ms are waited, with the real timers).
+  for (let i = 0; i < 20; i++) {
     await new Promise((r) => setImmediate(r));
     gc();
-    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setTimeout(r, 10));
     if (ref.deref() === undefined) return true;
   }
   return false;
@@ -326,9 +327,10 @@ test("docxedit.js: kept while a save is in flight after its preview closed; the 
   assert.ok(documentOf(savedOnce).includes("Edited"));
 });
 
-test("docxedit.js: an \"Undo save\" offer still up holds no copy of the Word editor after a release; answered, it says the preview was closed", async () => {
+test("docxedit.js: an \"Undo save\" offer still up holds no copy of the Word editor after a release; answered, it says the preview was closed", async (t) => {
   const timers = useFakeTimers();
   sp.resetFake();
+  t.after(() => sp.resetFake());
   // Notifications stay up, their replies pending, as in VS Code.
   sp.fake.replies = [];
   const classes = [];
@@ -356,9 +358,10 @@ test("docxedit.js: an \"Undo save\" offer still up holds no copy of the Word edi
   sp.resetFake();
 });
 
-test("an \"Undo save\" offer still up holds nothing of its closed preview: not its panel, not the file's bytes", async () => {
+test("an \"Undo save\" offer still up holds nothing of its closed preview: not its panel, and not its editing session (which keeps the file's previous bytes) while the closed panel is still referenced", async (t) => {
   const timers = useFakeTimers();
   sp.resetFake();
+  t.after(() => sp.resetFake());
   sp.fake.replies = [];
   const panels = [];
   for (let cycle = 0; cycle < 3; cycle++) {
@@ -377,12 +380,24 @@ test("an \"Undo save\" offer still up holds nothing of its closed preview: not i
   sp.fake.replies[2].answer("Undo save");
   for (let i = 0; i < 20 && sp.fake.infos.length === 0; i++) await new Promise((r) => setImmediate(r));
   assert.deepEqual(sp.fake.infos, ["The preview of held2.docx was closed, so its save can no longer be undone here."]);
+  // A closed panel still referenced (VS Code may hold one a while): its session goes at close, so
+  // the Word editor it was made by, released, is collected while the offer is up.
+  const kept = await sp.openPreview(docxCopy("held-kept.docx"));
+  const list = await listParagraphs(kept);
+  await kept.send({ type: "docxSave", edits: { 0: "Edit kept" }, digest: list.digest });
+  const editor = definedRef(docxFile, "EditSession");
+  kept.close();
+  timers.run(2);
+  assert.equal(previewIdle().docxLoaded(), false, "released");
+  assert.ok(await collected(editor), "the session and the Word editor are collected while the closed panel is referenced");
+  assert.ok(kept.panel, "the panel is still referenced here");
   sp.resetFake();
 });
 
-test("docxedit.js: kept while the offer to restore a failed save is up, after its preview closed; released once it is answered", async () => {
+test("docxedit.js: kept while the offer to restore a failed save is up, after its preview closed; released once it is answered", async (t) => {
   const timers = useFakeTimers();
   sp.resetFake();
+  t.after(() => sp.resetFake());
   sp.fake.replies = [];
   const file = docxCopy("failing.docx");
   const before = fs.readFileSync(file);
@@ -459,7 +474,7 @@ test("pptx.js: kept while the startup sweep runs, given back after it", { skip: 
   sp.setPptxHost();
 });
 
-test("pptx.js: a deck whose controller cannot start does not keep it loaded", async () => {
+test("pptx.js: a deck whose controller cannot start does not keep it loaded", async (t) => {
   const timers = useFakeTimers();
   timers.run(2);
   assert.equal(previewIdle().pptxLoaded(), false, "no earlier test holds the controller");
@@ -467,7 +482,7 @@ test("pptx.js: a deck whose controller cannot start does not keep it loaded", as
   fs.writeFileSync(deck, PLAIN_DECK);
   // A controller whose preview throws as it starts (the bundle is put in the module cache in its place).
   sp.preview();
-  require.cache[pptxFile] = {
+  const stub = {
     id: pptxFile,
     filename: pptxFile,
     loaded: true,
@@ -481,6 +496,11 @@ test("pptx.js: a deck whose controller cannot start does not keep it loaded", as
       slideCachesAlive: () => 0,
     },
   };
+  require.cache[pptxFile] = stub;
+  // Taken out even when the test fails, so later tests load the real controller.
+  t.after(() => {
+    if (require.cache[pptxFile] === stub) delete require.cache[pptxFile];
+  });
   const context = { globalStorageUri: sp.Uri.file(path.join(sp.tmp, "gs-broken")), extensionUri: sp.Uri.file(path.join(__dirname, "..")) };
   await assert.rejects(sp.openPreview(deck, context), /cannot start/);
   assert.equal(previewIdle().pptxLoaded(), true);
@@ -535,4 +555,21 @@ test("pptx.js: kept while a slide cache exists (PowerPoint exported a deck this 
   assert.equal(previewIdle().pptxLoaded(), true, "the slide cache keeps the controller");
   await p.provider.shutdown();
   sp.setPptxHost();
+});
+
+test("the stand-in VS Code: a warning left up takes no queued answer; the next warning answered at once does", async (t) => {
+  sp.resetFake();
+  t.after(() => sp.resetFake());
+  const vscode = require.cache.vscode.exports;
+  sp.fake.toastAnswers.push("Reload");
+  sp.fake.replies = [];
+  const pending = vscode.window.showWarningMessage("left up", "Reload", "Keep");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(sp.fake.replies.length, 1, "the warning is up, its reply pending");
+  assert.deepEqual(sp.fake.toastAnswers, ["Reload"], "the queued answer is still there");
+  sp.fake.replies[0].answer("Keep");
+  assert.equal(await pending, "Keep");
+  sp.fake.replies = undefined;
+  assert.equal(await vscode.window.showWarningMessage("answered", "Reload", "Keep"), "Reload");
+  assert.deepEqual(sp.fake.toastAnswers, []);
 });

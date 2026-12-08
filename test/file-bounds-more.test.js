@@ -104,6 +104,48 @@ test("once the formulas are spent, each later sheet with a formula is built once
   assert.equal(reader.readCounts.cells - before.cells, 201 * 10, "no cells built for the sheets not shown");
 });
 
+test("the formulas of a tall, sparse sheet are counted over the rows it holds, not over every row its range declares", () => {
+  // Each later sheet: a formula in A1 and a value in the last row, 1,048,576 rows declared, two held.
+  const later = `<row r="1"><c r="A1"><f>1+1</f><v>2</v></c></row><row r="1048576"><c r="A1048576"><v>1</v></c></row>`;
+  const bytes = book([["First", `<row r="1"><c r="A1"><f>1+1</f><v>2</v></c></row>`], ...Array.from({ length: 20 }, (_, i) => [`L${i}`, later])]);
+  const before = reader.readCounts.formulaRows;
+  const model = reader.readWorkbook(bytes, "xlsx", { formulas: 1 });
+  const walked = reader.readCounts.formulaRows - before;
+  assert.ok(Number.isFinite(walked), "the reader counts the rows it visits for formulas");
+  assert.ok(walked <= 1 + 20 * 2, `rows visited: ${walked}, for 41 rows held`);
+  assert.deepEqual(
+    model.sheets.map((s) => s.cells.length),
+    [1, ...Array(20).fill(0)],
+  );
+});
+
+test("formulas cut where a tall sheet's empty rows pass the weighted cells: at the same row as a walk over every row", () => {
+  // A formula in each of rows 1 to 10, three columns wide, then a value at row 100. The empty rows
+  // after row 10 reach the cells left at a row the reader works out, as a walk over them would.
+  const rows = Array.from({ length: 10 }, (_, i) => `<row r="${i + 1}"><c r="A${i + 1}"><v>1</v></c><c r="B${i + 1}"><f>A${i + 1}*2</f><v>2</v></c><c r="C${i + 1}"><v>3</v></c></row>`).join("");
+  const bytes = book([["S", `${rows}<row r="100"><c r="A100"><v>9</v></c></row>`]]);
+  // Each row is 3 cells, each formula 11 more: after 10 rows, 30 + 110 = 140 taken. With 200 cells,
+  // the empty rows reach 200 at row index floor((200 - 110) / 3) = 30: rows 1 to 30 are shown.
+  const model = reader.readWorkbook(bytes, "xlsx", { cells: 200 });
+  assert.equal(model.sheets[0].cells.length, 30);
+  assert.match(model.sheets[0].truncated, /only the first 30 of 100 rows are shown/);
+});
+
+test("a later sheet cut at its first row by the weighted cells says cells, not formulas", () => {
+  const plain = Array.from({ length: 5 }, (_, r) => `<row r="${r + 1}">${Array.from({ length: 5 }, (_, c) => `<c r="${String.fromCharCode(65 + c)}${r + 1}"><v>${c}</v></c>`).join("")}</row>`).join("");
+  const bytes = book([
+    ["Plain", plain],
+    ["Calc", `<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1*2</f><v>2</v></c></row>`],
+  ]);
+  const model = reader.readWorkbook(bytes, "xlsx", { cells: 30 });
+  assert.deepEqual(model.sheets[1].cells, []);
+  assert.match(model.sheets[1].truncated, /, and its first row does not fit in the cells the sheets before this one leave\./);
+  assert.equal(
+    wb.readOnlyReason(model),
+    `This workbook is read-only: its sheet "Calc" is not shown, because its first row does not fit in the cells the sheets before it leave of what the grid holds, and a save would drop it.${NOTE}`,
+  );
+});
+
 test("the read bounds are the numbers of limits.ts, each wired to its own constant", () => {
   const limits = loadTs("src/sheet/limits.ts");
   assert.deepEqual(
@@ -208,16 +250,82 @@ test("a backup records what was cut: restored under bounds that would not cut it
   });
 });
 
-test("a backup that holds a sheet whole (an older build), restored onto a read that cuts it, takes no more of the backup's grid than the read shows", () => {
-  const bytes = book([["Data", formulaRows(5, (r) => `A${r}*2`)]]);
-  const whole = opened(reader.readWorkbook(bytes, "xlsx"));
-  whole.sheets[0].cells[4][0] = "edited";
-  const parts = wb.backupParts(wb.backupBytes(whole), "xlsx");
-  const restored = wb.restoredBackup(opened(reader.readWorkbook(parts.packageBytes, "xlsx", { formulas: 3 })), parts.saved);
+/** Restores the backup of `model` onto a read of its package under `bounds`. */
+function restoreUnder(model, bounds) {
+  const parts = wb.backupParts(wb.backupBytes(model), "xlsx");
+  return wb.restoredBackup(opened(reader.readWorkbook(parts.packageBytes, "xlsx", bounds)), parts.saved);
+}
+const REFUSED = { name: "BackupRefused", message: /^Sheet Editor cannot restore the unsaved changes to this workbook: they were made under other limits than this version's, which show 3 rows by 2 columns of the sheet "Data", and .+ The changes are still in VS Code's backup, and the version of Sheet Editor they were made with can open them\.$/ };
+
+test("a backup of a sheet whole (an older build) with an edit in a row a read that cuts it does not show: refused, not cut down", () => {
+  const whole = opened(reader.readWorkbook(book([["Data", formulaRows(5, (r) => `A${r}*2`)]]), "xlsx"));
+  whole.sheets[0].cells[0][0] = "shown edit";
+  whole.sheets[0].cells[4][0] = "edit not shown";
+  assert.throws(() => restoreUnder(whole, { formulas: 3 }), { ...REFUSED, message: /and it holds rows or columns this version does not show, which would be dropped\./ });
+  assert.throws(() => restoreUnder(whole, { formulas: 3 }), REFUSED);
+});
+
+test("a backup of a sheet whole with a column inserted, or a row inserted at the top: refused, so no column or row of the file is lost", () => {
+  const col = opened(reader.readWorkbook(book([["Data", formulaRows(5, (r) => `A${r}*2`)]]), "xlsx"));
+  for (const row of col.sheets[0].cells) row.splice(0, 0, "");
+  col.sheets[0].moves = [{ axis: "col", at: 0, insert: true }];
+  col.sheets[0].shifts = 1;
+  assert.throws(() => restoreUnder(col, { formulas: 3 }), { name: "BackupRefused" });
+  const top = opened(reader.readWorkbook(book([["Data", formulaRows(5, (r) => `A${r}*2`)]]), "xlsx"));
+  top.sheets[0].cells.splice(0, 0, ["top", ""]);
+  top.sheets[0].moves = [{ axis: "row", at: 0, insert: true }];
+  top.sheets[0].shifts = 1;
+  assert.throws(() => restoreUnder(top, { formulas: 3 }), { name: "BackupRefused" });
+});
+
+test("a backup of a sheet whole whose rows were deleted down to what a read that cuts it shows: refused, as its rows are not the file's first rows", () => {
+  const m = opened(reader.readWorkbook(book([["Data", formulaRows(5, (r) => `A${r}*2`)]]), "xlsx"));
+  m.sheets[0].cells.splice(0, 2);
+  m.sheets[0].moves = [
+    { axis: "row", at: 0, insert: false },
+    { axis: "row", at: 0, insert: false },
+  ];
+  m.sheets[0].shifts = 2;
+  assert.throws(() => restoreUnder(m, { formulas: 3 }), { ...REFUSED, message: /and its rows were moved or deleted, so they are not the rows the notice above the grid would say are shown\./ });
+});
+
+test("a backup that recorded a cut of 3 rows, restored where the read cuts more (2 rows): refused, not shown under a notice of 2 rows", () => {
+  const cut = opened(reader.readWorkbook(book([["Data", formulaRows(5, (r) => `A${r}*2`)]]), "xlsx", { formulas: 3 }));
+  assert.equal(cut.sheets[0].cells.length, 3);
+  assert.throws(() => restoreUnder(cut, { formulas: 2 }), { name: "BackupRefused", message: /which show 2 rows by 2 columns of the sheet "Data", and it holds rows or columns this version does not show/ });
+});
+
+test("a backup that recorded a cut of 3 rows, restored where the read cuts fewer (4 rows): its 3 rows under its own notice, with no formula result or kept cell of the read's 4th row", () => {
+  // Row 4 holds a text cell the read keeps (see KeptCells) and a formula with its cached result.
+  const rows = formulaRows(5, (r) => `A${r}*2`).replace('<c r="A4"><v>4</v></c>', '<c r="A4" t="inlineStr"><is><t>007</t></is></c>');
+  const bytes = book([["Data", rows]]);
+  const cut = opened(reader.readWorkbook(bytes, "xlsx", { formulas: 3 }));
+  const more = opened(reader.readWorkbook(bytes, "xlsx", { formulas: 4 }));
+  assert.ok(more.sheets[0].kept, "the read under the higher bound keeps the text in row 4");
+  assert.ok(Object.keys(more.sheets[0].fc).some((k) => k.startsWith("3:")), "and has the formula result of row 4");
+  const restored = restoreUnder(cut, { formulas: 4 });
   assert.equal(restored.sheets[0].cells.length, 3);
-  assert.ok(restored.sheets[0].truncated);
-  assert.ok(wb.readOnlyReason(restored));
-  assert.ok(Object.keys(restored.sheets[0].fc).every((k) => Number(k.split(":")[0]) < 3));
+  assert.equal(restored.sheets[0].truncated, cut.sheets[0].truncated);
+  assert.equal(restored.sheets[0].kept, undefined);
+  assert.deepEqual(Object.keys(restored.sheets[0].fc).sort(), ["0:1", "1:1", "2:1"]);
+});
+
+test("a backup that fits in what a read that cuts the sheet shows, with nothing moved, restores as it is", () => {
+  const cut = opened(reader.readWorkbook(book([["Data", formulaRows(5, (r) => `A${r}*2`)]]), "xlsx", { formulas: 3 }));
+  const restored = restoreUnder(cut, { formulas: 3 });
+  assert.deepEqual(restored.sheets[0].cells, cut.sheets[0].cells);
+  assert.equal(restored.sheets[0].truncated, cut.sheets[0].truncated);
+});
+
+test("a backup whose names pass the names bound keeps the first 100,000 of them and records how many it had", () => {
+  const model = opened(reader.readWorkbook(book([["S", `<row r="1"><c r="A1"><v>1</v></c></row>`]]), "xlsx"));
+  const parts = wb.backupParts(wb.backupBytes(model), "xlsx");
+  const saved = { ...parts.saved, names: Array.from({ length: 100_001 }, (_, i) => ({ Name: `n${i}`, Ref: "S!$A$1" })) };
+  const restored = wb.restoredBackup(opened(reader.readWorkbook(parts.packageBytes, "xlsx")), saved);
+  assert.equal(restored.names.length, 100_000);
+  assert.equal(restored.names[99_999].Name, "n99999");
+  assert.equal(restored.namesCut, 100_001);
+  assert.match(wb.readOnlyReason(restored) ?? "(editable)", /it has 100,001 defined names, more than the 100,000 the editor keeps/);
 });
 
 test("a backup records cut names: restored onto a read that keeps them all, the workbook stays read-only and keeps the backup's names", () => {

@@ -98,9 +98,12 @@ const fake = {
   onWrite: undefined,
 };
 
-/** The reply to a notification with buttons `items`: pending when fake.replies is set, else `otherwise`. */
+/**
+ * The reply to a notification with buttons `items`: pending when fake.replies is set, else
+ * `otherwise()`, called only then (so a queued answer is taken only by a reply given at once).
+ */
 function replyTo(message, items, otherwise) {
-  if (!fake.replies || items.length === 0) return otherwise;
+  if (!fake.replies || items.length === 0) return otherwise();
   return new Promise((resolve) => fake.replies.push({ message, items, answer: resolve }));
 }
 
@@ -188,18 +191,18 @@ const vscodeStub = {
       const modal = typeof rest[0] === "object" && rest[0] !== null && rest[0].modal === true;
       fake.warnings.push({ message, modal, items: rest.filter((x) => typeof x === "string") });
       // Modal questions are answered "yes" (the action button) unless a test queued another answer.
-      if (!modal) return replyTo(message, rest.filter((x) => typeof x === "string"), fake.toastAnswers.shift());
+      if (!modal) return replyTo(message, rest.filter((x) => typeof x === "string"), () => fake.toastAnswers.shift());
       if (fake.answers.length > 0) return fake.answers.shift();
       return rest.find((x) => typeof x === "string");
     },
     terminals: [],
     showErrorMessage: async (message, ...items) => {
       fake.errors.push(message);
-      return replyTo(message, items.filter((x) => typeof x === "string"), undefined);
+      return replyTo(message, items.filter((x) => typeof x === "string"), () => undefined);
     },
     showInformationMessage: async (message, ...items) => {
       fake.infos.push(message);
-      return replyTo(message, items.filter((x) => typeof x === "string"), undefined);
+      return replyTo(message, items.filter((x) => typeof x === "string"), () => undefined);
     },
     setStatusBarMessage: (text) => {
       fake.status.push(text);

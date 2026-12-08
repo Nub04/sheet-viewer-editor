@@ -47,7 +47,11 @@ const IDLE_MS = 50;
 const repo = path.join(__dirname, "..");
 const MB = 1024 * 1024;
 
-/** Measures, with the growth per round (over the second half) past which the verdict is "grows". */
+/**
+ * Measures, with the growth per round (over the second half) past which the verdict is "grows".
+ * The heap's is for runs under 100 rounds, whose slopes are noisier (clean 40-round runs give
+ * about 0.008); from 100 rounds on it is HEAP_LONG_RUN (clean 200-round runs: 0.0023 to 0.0036).
+ */
 const MEASURES = {
   heapUsedMb: 0.02,
   externalMb: 0.05,
@@ -62,6 +66,12 @@ const MEASURES = {
   modulesLoaded: 0.01,
   extensionModules: 0.01,
 };
+
+/** The heap's threshold for runs of 100 rounds or more: 0.02 let a 0.016 MB-a-round leak pass at 200. */
+const HEAP_LONG_RUN = 0.008;
+
+/** The threshold of measure `k` for a run of `rounds` rounds. */
+const limitOf = (k, rounds) => (k === "heapUsedMb" && rounds >= 100 ? HEAP_LONG_RUN : MEASURES[k]);
 
 function slope(values) {
   const half = values.slice(Math.floor(values.length / 2));
@@ -95,7 +105,7 @@ function report(sum, label) {
   console.log(`\n${label}`);
   console.log("measure".padEnd(18) + "first".padStart(10) + "median".padStart(10) + "last".padStart(10) + "slope/round".padStart(14) + "  verdict");
   for (const [k, s] of Object.entries(sum)) {
-    const limit = MEASURES[k];
+    const limit = limitOf(k, ROUNDS);
     const bad = s.slope > limit;
     grows ||= bad;
     const verdict = bad ? `grows by ${fmt(s.slope)} per round (threshold ${limit})` : "flat";

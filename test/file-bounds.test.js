@@ -100,7 +100,7 @@ test("formulas: the sheet whose formulas pass the bound shows the rows before th
   assert.deepEqual(more.cells, []);
   assert.equal(
     more.truncated,
-    "This sheet is not shown: its formulas pass what the grid holds for all the sheets of a workbook: at most 3 formulas, 100,000,000 characters of formula text, and 20,000,000 cells with each formula cell counted as 12, which the sheets before this one take. The workbook is read-only, so this sheet stays in the file as it is.",
+    "This sheet is not shown: its formulas pass what the grid holds for all the sheets of a workbook: at most 3 formulas, 100,000,000 characters of formula text, and 20,000,000 cells with each formula cell counted as 12, and its first row does not fit in the formulas the sheets before this one leave. The workbook is read-only, so this sheet stays in the file as it is.",
   );
   // A sheet with no formulas is not cut by them.
   assert.deepEqual(plain.cells, [["plain"]]);
@@ -119,7 +119,7 @@ test("formulas: the sheet whose formulas pass the bound shows the rows before th
   // A later sheet cut at its first row: the sheets before it took the formulas.
   assert.equal(
     wb.readOnlyReason(model.sheets[0].truncated && { ...model, sheets: [{ ...calc, truncated: undefined }, more, plain] }),
-    `This workbook is read-only: its sheet "More" is not shown, because the sheets before it take all the formulas the grid holds, and a save would drop it.${NOTE}`,
+    `This workbook is read-only: its sheet "More" is not shown, because its first row does not fit in the formulas the sheets before it leave of what the grid holds, and a save would drop it.${NOTE}`,
   );
   // At the bound exactly (five formulas and one more), nothing is cut.
   const exact = reader.readWorkbook(bytes, "xlsx", { formulas: 6 });

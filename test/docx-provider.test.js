@@ -178,6 +178,27 @@ test("an undo cut short by a full disk can be tried again and brings the file ba
   assert.equal(notices.at(-1), failure, "no further warning: the restore went through");
 });
 
+test("an undo cut short by a full disk, then the preview closed: \"Try again\" still brings the file back", async () => {
+  const original = buildDocx(para(run("Good original")));
+  const doc = await openDocx("d.docx", original);
+  const saved = await doc.save("Unwanted edit");
+  writeHook = (u, data) => {
+    fs.writeFileSync(u.fsPath, data.slice(0, 10));
+    throw new Error("ENOSPC: no space left on device");
+  };
+  saved.answer("Undo save");
+  await tick();
+  const failure = notices.at(-1);
+  assert.deepEqual(failure.items, ["Try again"]);
+  assert.equal(fs.statSync(doc.file).size, 10, "the file is left cut short");
+  writeHook = undefined;
+  doc.close();
+  failure.answer("Try again");
+  await tick();
+  assert.deepEqual(await doc.texts(), ["Good original"]);
+  assert.match(notices.at(-1).message, /^Restored the previous version of d\.docx\.$/);
+});
+
 test("after a save fails partway and the preview is closed, \"Restore previous version\" still restores the file", async () => {
   const original = buildDocx(para(run("Good original")));
   const doc = await openDocx("c.docx", original);
