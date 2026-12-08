@@ -269,10 +269,12 @@
     // opts.storedOnly: every formula shows its stored result and none is worked out (a workbook with a
     // cut sheet, whose formulas would be worked out over only the cells shown).
     // opts.refNames: the defined names spelled like a cell ("TAX2023", from an old .xls); a reference
-    // spelled so, with no $ or sheet, cannot be worked out, as the engine does not know which is meant.
-    // A name with a sheet too (S!TAX2023 can be a name local to S). Kept as the engine spells the
-    // reference back (numToCol, the row without leading zeros), so a reference holds no text of its own.
-    const refNames = opts.refNames ? new Set(Array.from(opts.refNames, (n) => String(n).toLowerCase().replace(/^([a-z]+)0+(?=\d)/, '$1'))) : null;
+    // spelled so, with no $, cannot be worked out, as the engine does not know which is meant. With a
+    // sheet too (S!TAX2023 can be a name local to S). A reference holds no text of its own, so each name
+    // is kept as the engine spells a reference back: read with parseAddr, as the tokenizer reads one, and
+    // written with numToCol and the row (no zeros before it; a row past 2^53 rounded the same way).
+    const refKey = (n) => { const s = String(n); if (!/^[A-Za-z]{1,3}\d+$/.test(s)) return s.toLowerCase(); const a = parseAddr(s); return (numToCol(a.c) + (a.r + 1)).toLowerCase(); };
+    const refNames = opts.refNames ? new Set(Array.from(opts.refNames, refKey)) : null;
     // True when the reference `n` may be a name spelled like a cell (see refNames): one cell, no $.
     const cellLikeName = (n) => refNames !== null && n.single === 2 && refNames.has((numToCol(n.c1) + (n.r1 + 1)).toLowerCase());
     // The cells, "si:r:c", that show the file's stored result because they could not be worked out.

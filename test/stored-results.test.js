@@ -101,6 +101,19 @@ test("a name spelled like a cell (TAX2023) is that cell without refNames, and ca
   // Written with a zero before the row, as the file's name has it: still the name.
   const e4 = engineOver([["=A01*2", "=a01*2"]], { "0:0": ["=A01*2", 0.4], "0:1": ["=a01*2", 0.4] }, { refNames: ["A01"] });
   assert.deepEqual([0, 1].map((c) => shown(e4, 0, c)), ["0.4", "0.4"]);
+  // A name A0 claims =A00*2 too: both are row 0, which no sheet has.
+  const e5 = engineOver([["=A00*2"]], { "0:0": ["=A00*2", 0.4] }, { refNames: ["A0"] });
+  assert.equal(shown(e5, 0, 0), "0.4");
+  // A row of 16 digits or more: the name and the reference are read the same way, so they still match.
+  const long = "=A9007199254740993*2";
+  const e6 = engineOver([[long]], { "0:0": [long, 0.4] }, { refNames: ["A9007199254740993"] });
+  assert.equal(shown(e6, 0, 0), "0.4");
+  assert.equal(e6.isStored(0, 0, 0), true);
+  // A range is always cells, even between two such names: =SUM(TAX2023:TAX2024) is worked out over the
+  // cells. Excel takes a name only alone, so a range of two cell-like names is a range of cells.
+  const e7 = engineOver([["=SUM(TAX2023:TAX2024)"]], { "0:0": ["=SUM(TAX2023:TAX2024)", 7] }, { refNames: ["TAX2023", "TAX2024"] });
+  assert.equal(shown(e7, 0, 0), "0");
+  assert.equal(e7.isStored(0, 0, 0), false);
 });
 
 test("a cell that reads a cell the engine cannot work out uses that cell's stored result, or cannot be worked out either", () => {
@@ -138,11 +151,12 @@ test("a stored error is an error value: IFERROR in a cell that reads it catches 
 });
 
 test("ROW and COLUMN of a name, or of a name spelled like a cell, cannot be worked out: no function catches them", () => {
-  const rows = [["10", "0.2", "=IFERROR(ROW(Data),0)", "=ISERROR(COLUMN(Rate))", "=ROW(TAX2023)", "=COLUMN(TAX2023)+0", "=ROW(Data)", "=IFERROR(ROW(),0)", "=ROW(A3)+COLUMN(C1)"]];
+  const rows = [["10", "0.2", "=IFERROR(ROW(Data),0)", "=ISERROR(COLUMN(Rate))", "=ROW(TAX2023)", "=COLUMN(TAX2023)+0", "=ROW(Data)", "=IFERROR(ROW(),0)", "=ROW(A3)+COLUMN(C1)", "=COLUMN()"]];
   const fc = {};
   [1, false, 1, 2, 1, 1].forEach((v, i) => (fc[`0:${i + 2}`] = [rows[0][i + 2], v]));
+  fc["0:9"] = ["=COLUMN()", 10];
   const e = engineOver(rows, fc, { refNames: ["TAX2023"] });
-  assert.deepEqual([2, 3, 4, 5, 6, 7, 8].map((c) => shown(e, 0, c)), ["1", "FALSE", "1", "2", "1", "1", "6"]);
+  assert.deepEqual([2, 3, 4, 5, 6, 7, 8, 9].map((c) => shown(e, 0, c)), ["1", "FALSE", "1", "2", "1", "1", "6", "10"]);
   // A reference is still worked out: ROW(A3)+COLUMN(C1) is 6.
   assert.equal(e.isStored(0, 0, 8), false);
 });
