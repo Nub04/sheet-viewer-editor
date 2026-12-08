@@ -1291,10 +1291,14 @@ export function backupParts(bytes: Uint8Array, fileType: FileType): { saved: unk
  */
 export class BackupRefused extends Error {
   constructor(sheet: string, rows: number, width: number, why: string) {
+    const shows =
+      rows === 0
+        ? `which do not show the sheet "${shownText(sheet, 80)}"`
+        : `which show ${countText(rows)} row${rows === 1 ? "" : "s"} by ${countText(width)} column${width === 1 ? "" : "s"} of the sheet "${shownText(sheet, 80)}"`;
     super(
-      `Sheet Editor cannot restore the unsaved changes to this workbook: they were made under other limits than this version's, which show ` +
-        `${countText(rows)} row${rows === 1 ? "" : "s"} by ${countText(width)} column${width === 1 ? "" : "s"} of the sheet "${shownText(sheet, 80)}", and ${why}. ` +
-        "The changes are still in VS Code's backup, and the version of Sheet Editor they were made with can open them.",
+      `Sheet Editor cannot restore the unsaved changes to this workbook: they were made under other limits than this version's, ${shows}, and ${why}. ` +
+        "The changes are still in VS Code's backup, and the version of Sheet Editor they were made with can open them. " +
+        "This version cannot open the file with them; opening it here without them means discarding that backup, which loses the changes.",
     );
     this.name = "BackupRefused";
   }
@@ -1320,19 +1324,27 @@ export function restoredBackup(model: Model, saved: unknown): Model {
       if (cells.length > rows || cells.some((row) => row.length > width)) {
         throw new BackupRefused(sheet.name, rows, width, "it holds rows or columns this version does not show, which would be dropped");
       }
-      if (recorded === undefined && (moved || cells.length !== rows)) {
-        // A backup of the sheet whole: its rows moved, or fewer than the read shows, are not the
-        // first rows of the file the notice says are shown.
-        throw new BackupRefused(sheet.name, rows, width, "its rows were moved or deleted, so they are not the rows the notice above the grid would say are shown");
+      if (moved || (recorded === undefined && cells.length !== rows)) {
+        // Rows or columns inserted, moved or deleted (logged, or counted as shifts), or a backup of
+        // the sheet whole with fewer rows than the read shows: the notice of a part shown would
+        // not describe what it holds.
+        throw new BackupRefused(sheet.name, rows, width, "rows or columns were inserted, moved or deleted in it, which this version cannot keep on a sheet it shows only in part");
       }
-      // A backup of the sheet cut with fewer rows than the read shows: its own notice says what it holds.
-      if (recorded !== undefined && cells.length !== rows) sheet.truncated = recorded;
     }
-    if (recorded !== undefined && sheet.truncated === undefined) sheet.truncated = recorded;
-    if (sheet.truncated !== undefined && cells.length !== sheet.cells.length) {
-      // The read's kept cells and formula caches are of another grid: none is taken past the backup's rows.
+    const backupWidth = cells.reduce((w, row) => Math.max(w, row.length), 0);
+    const sameGrid = cells.length === sheet.cells.length && backupWidth === (sheet.cells[0]?.length ?? 0);
+    // A backup of the sheet cut to another grid than the read's (fewer rows, or fewer columns): its
+    // own notice says what it holds.
+    if (recorded !== undefined && (sheet.truncated === undefined || !sameGrid)) sheet.truncated = recorded;
+    if (sheet.truncated !== undefined && !sameGrid) {
+      // The read's kept cells and formula caches are of another grid: none is taken outside the backup's.
       sheet.kept = undefined;
-      if (sheet.fc) for (const key of Object.keys(sheet.fc)) if (cellAt(key)[0] >= cells.length) delete sheet.fc[key];
+      if (sheet.fc) {
+        for (const key of Object.keys(sheet.fc)) {
+          const [r, c] = cellAt(key);
+          if (r >= cells.length || c >= backupWidth) delete sheet.fc[key];
+        }
+      }
     }
     sheet.cells = cells;
     if (typeof entry.shifts === "number" && entry.shifts > 0) sheet.shifts = entry.shifts;

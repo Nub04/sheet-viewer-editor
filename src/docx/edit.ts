@@ -1182,8 +1182,9 @@ export type SessionSaveResult =
  * one at a time, in order, so an undo cannot interleave with a save, and the
  * session keeps the previous bytes of the latest save only (the only one that
  * can be undone). Older saves answer "superseded"; after dispose(), "closed",
- * except a save that failed partway: the file may be incomplete, so its
- * previous bytes are kept until they are restored.
+ * except a save that failed partway, or one whose undo failed while writing:
+ * the file may be incomplete, so its previous bytes are kept until they are
+ * restored.
  */
 export class EditSession {
   private tail: Promise<unknown> = Promise.resolve();
@@ -1245,8 +1246,9 @@ export class EditSession {
 
   /**
    * The preview closed: release the bytes kept for undoing a save, so pending
-   * undo offers answer "closed". The bytes of a save that failed partway stay
-   * until restored, because the file may be incomplete without them.
+   * undo offers answer "closed". The bytes of a save that failed partway, or
+   * of one whose undo failed while writing, stay until restored, because the
+   * file may be incomplete without them.
    */
   dispose(): void {
     this.closed = true;

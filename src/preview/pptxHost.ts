@@ -71,6 +71,12 @@ export function pptxModule(): typeof PptxModule {
   return (loaded ??= require(path.join(__dirname, "pptx.js")));
 }
 
+/** Tests: forget the controller and its holds, as if none had been loaded (a test that put a stand-in in its place). */
+export function resetPptxForTesting(): void {
+  loaded = undefined;
+  pptxHolds = 0;
+}
+
 /** Whether the controller is loaded now. */
 export function pptxLoaded(): boolean {
   return loaded !== undefined;

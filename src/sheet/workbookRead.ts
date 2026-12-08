@@ -127,6 +127,8 @@ function formulasPassAt(
 ): { at: number; alone: boolean; bound: FormulaBound; formulas: number; chars: number } {
   // The rows that hold a formula, with their count and characters. Keys, not indexes: the rows
   // are sparse arrays, and a walk over every index would take as long as the range claims.
+  // SheetJS keeps a cell of row 0 ("A0", or <row r="0">) at key "-1": not a row of the grid,
+  // so not counted (a walk over indexes from 0 never met it).
   const count = new Map<number, number>();
   const length = new Map<number, number>();
   const add = (r: number, n: number) => {
@@ -135,12 +137,12 @@ function formulasPassAt(
   };
   for (const rk in data) {
     const r = Number(rk);
-    if (!(r < rows)) continue;
+    if (!(r >= 0 && r < rows)) continue;
     readCounts.formulaRows++;
     const row = data[r];
     for (const ck in row) {
       const c = Number(ck);
-      if (!(c < width)) continue;
+      if (!(c >= 0 && c < width)) continue;
       const f = row[c]?.f;
       if (f == null || f === "" || shared?.has(`${r}:${c}`)) continue;
       add(r, String(f).length);
@@ -150,7 +152,7 @@ function formulasPassAt(
     const at = key.indexOf(":");
     const r = Number(key.slice(0, at));
     const c = Number(key.slice(at + 1));
-    if (r < rows && c < width) add(r, text.length);
+    if (r >= 0 && r < rows && c >= 0 && c < width) add(r, text.length);
   }
   if (count.size === 0) return { at: -1, alone: false, bound: "formulas", formulas: 0, chars: 0 };
   let n = 0;

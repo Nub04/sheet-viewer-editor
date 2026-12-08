@@ -13,7 +13,8 @@
 // it exits with 1 when a measure grows by more than its noise threshold.
 //
 // Options:
-//   --rounds N      rounds (default 200)
+//   --rounds N      rounds (default 200). The heap's threshold is 0.008 MB a round from 80 rounds
+//                   on and 0.02 below: a shorter run can miss a leak of about 0.02 MB a round
 //   --idle          the idle variant: after each round every file is closed and the idle delays
 //                   pass (shortened, see IDLE_MS) before the measures are taken
 //   --repeat N      run the soak N times, each in its own process, and print the median of each
@@ -49,8 +50,9 @@ const MB = 1024 * 1024;
 
 /**
  * Measures, with the growth per round (over the second half) past which the verdict is "grows".
- * The heap's is for runs under 100 rounds, whose slopes are noisier (clean 40-round runs give
- * about 0.008); from 100 rounds on it is HEAP_LONG_RUN (clean 200-round runs: 0.0023 to 0.0036).
+ * The heap's is for runs under 80 rounds, whose slopes are noisier (clean 40-round runs give
+ * about 0.008); from 80 rounds on it is HEAP_LONG_RUN (clean 80-round runs: about 0.004; 200-round
+ * runs: 0.0022 to 0.0038).
  */
 const MEASURES = {
   heapUsedMb: 0.02,
@@ -67,11 +69,11 @@ const MEASURES = {
   extensionModules: 0.01,
 };
 
-/** The heap's threshold for runs of 100 rounds or more: 0.02 let a 0.016 MB-a-round leak pass at 200. */
+/** The heap's threshold for runs of 80 rounds or more: 0.02 let a 0.016 MB-a-round leak pass at 200, and a 0.017 one at 80. */
 const HEAP_LONG_RUN = 0.008;
 
 /** The threshold of measure `k` for a run of `rounds` rounds. */
-const limitOf = (k, rounds) => (k === "heapUsedMb" && rounds >= 100 ? HEAP_LONG_RUN : MEASURES[k]);
+const limitOf = (k, rounds) => (k === "heapUsedMb" && rounds >= 80 ? HEAP_LONG_RUN : MEASURES[k]);
 
 function slope(values) {
   const half = values.slice(Math.floor(values.length / 2));

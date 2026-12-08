@@ -11,7 +11,7 @@ import { MAX_POST_CHARS, countText } from "../sheet/limits";
 import { postWithin } from "../postSize";
 import { shownError, shownMember, shownName, shownPath, shownText } from "../shown";
 import type * as DocxEdit from "../docx/edit";
-import { holdPptx, pptxLoaded, pptxModule, pptxRelease, pptxResourceRoots, shutdownPptxSession, sweepPptxAtStartup } from "./pptxHost";
+import { holdPptx, pptxLoaded, pptxModule, pptxRelease, pptxResourceRoots, resetPptxForTesting, shutdownPptxSession, sweepPptxAtStartup } from "./pptxHost";
 import { IdleRelease, idleTimersForTesting, unloadFile } from "../idleRelease";
 import { isProcessAlive, sessionDir, sweepSessions } from "./sessionCache";
 
@@ -117,6 +117,7 @@ export const previewIdleForTesting = {
   docxHolds: (): number => docxHolds,
   pptx: pptxRelease,
   pptxLoaded: pptxLoaded,
+  resetPptx: resetPptxForTesting,
   timers: idleTimersForTesting,
 };
 

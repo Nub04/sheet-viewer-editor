@@ -497,9 +497,11 @@ test("pptx.js: a deck whose controller cannot start does not keep it loaded", as
     },
   };
   require.cache[pptxFile] = stub;
-  // Taken out even when the test fails, so later tests load the real controller.
+  // Taken out even when the test fails, so later tests load the real controller: from the module
+  // cache, and from pptxHost.ts, which keeps the module it loaded and the holds taken on it.
   t.after(() => {
     if (require.cache[pptxFile] === stub) delete require.cache[pptxFile];
+    previewIdle().resetPptx();
   });
   const context = { globalStorageUri: sp.Uri.file(path.join(sp.tmp, "gs-broken")), extensionUri: sp.Uri.file(path.join(__dirname, "..")) };
   await assert.rejects(sp.openPreview(deck, context), /cannot start/);
