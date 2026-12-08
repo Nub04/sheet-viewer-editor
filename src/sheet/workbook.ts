@@ -56,7 +56,10 @@ export interface KeptValues {
   texts: string[];
 }
 interface FormulaModule {
-  createEngine(sheets: Sheet[], opts: { fallback: Fallback; kept?: (sheet: number) => KeptValues | null; date1904?: boolean }): FormulaEngine;
+  createEngine(
+    sheets: Sheet[],
+    opts: { fallback: Fallback; kept?: (sheet: number) => KeptValues | null; date1904?: boolean; refNames?: readonly string[] },
+  ): FormulaEngine;
   display(v: unknown): string;
   isFormula(s: unknown): s is string;
   readsAsValue(s: unknown): boolean;
@@ -836,9 +839,26 @@ export function keptValues(sheet: Sheet | undefined): KeptValues | null {
 /** More than any sheet's columns: a cell's key in keptValues is row * KEY_COLUMNS + column, exact in a double. */
 const KEY_COLUMNS = 2 ** 26;
 
-/** A formula engine over the model's cells, with Excel's stored results for functions it does not know. */
-function engineOf(model: Model): FormulaEngine {
-  return Formula.createEngine(model.sheets, { fallback: storedFallback(model), kept: (si) => keptValues(model.sheets[si]), date1904: model.date1904 });
+/**
+ * A formula engine over the model's cells. A formula it cannot work out (a defined name, a
+ * function it does not have) shows the result the file stores. Exported for tests.
+ */
+export function engineOf(model: Model): FormulaEngine {
+  return Formula.createEngine(model.sheets, {
+    fallback: storedFallback(model),
+    kept: (si) => keptValues(model.sheets[si]),
+    date1904: model.date1904,
+    refNames: refNamesOf(model),
+  });
+}
+
+/**
+ * The workbook's defined names spelled like a cell ("TAX2023", which an old .xls may have), for
+ * the formula engine and the grid's (see the engine's refNames), or undefined for none.
+ */
+export function refNamesOf(model: Model): string[] | undefined {
+  const out = model.names?.filter((n) => /^[A-Za-z]{1,3}[0-9]+$/.test(n.Name)).map((n) => n.Name);
+  return out && out.length > 0 ? [...new Set(out)] : undefined;
 }
 
 /** "row:col" of the kept text cells of `sheet` that read like a formula ("=x") but are text, or null for none. */

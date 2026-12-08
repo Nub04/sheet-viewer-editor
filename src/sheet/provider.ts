@@ -107,6 +107,8 @@ function gridMessage(model: Model, uri: vscode.Uri) {
     fileName: uri.path.split("/").pop(),
     date1904: model.date1904,
     readOnly: workbook().readOnlyReason(model),
+    // Defined names spelled like a cell, for the grid's formula engine (see refNamesOf).
+    refNames: workbook().refNamesOf(model),
     sheets: model.sheets.map((s) => ({
       name: s.name,
       cells: s.cells,

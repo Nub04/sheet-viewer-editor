@@ -12,6 +12,11 @@
   const DIV0 = '#DIV/0!', VALUE = '#VALUE!', REF = '#REF!', NAME = '#NAME?', NUM = '#NUM!', NA = '#N/A', CIRC = '#CIRC!';
   const E = (c) => new XlErr(c);
   class ParseError extends Error {}
+  // Something the engine cannot work out: a defined name, a function it does not have, text it
+  // cannot parse. Not an Excel error, so IFERROR, ISERROR and the like never see it: it reaches the
+  // cell, which then shows the result the file stores, or #NAME? (an Unworked) when it stores none.
+  class Unsupported extends Error {}
+  class Unworked extends XlErr { constructor() { super(NAME); } }
 
   const colToNum = (s) => { let n = 0; for (const ch of s.toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64); return n - 1; };
   const numToCol = (n) => { let s = ''; for (n++; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
@@ -52,7 +57,7 @@
       REFRE.lastIndex = i; m = REFRE.exec(src);
       if (m) {
         const a = parseAddr(m[3]); const b = m[4] ? parseAddr(m[4]) : a;
-        t.push({ t: 'ref', sheet: m[1] != null ? m[1].replace(/''/g, "'") : m[2], r1: Math.min(a.r, b.r), c1: Math.min(a.c, b.c), r2: Math.max(a.r, b.r), c2: Math.max(a.c, b.c), single: !m[4] });
+        t.push({ t: 'ref', sheet: m[1] != null ? m[1].replace(/''/g, "'") : m[2], r1: Math.min(a.r, b.r), c1: Math.min(a.c, b.c), r2: Math.max(a.r, b.r), c2: Math.max(a.c, b.c), single: !m[4], bare: m[1] == null && m[2] == null && !m[4] && !m[3].includes('$') ? m[3] : undefined });
         i += m[0].length; continue;
       }
       COLRE.lastIndex = i; m = COLRE.exec(src);
@@ -254,9 +259,26 @@
       return undefined;
     }
 
+    // opts.fallback(si, r, c, text): the result the file stores for the formula `text` in that cell,
+    // or undefined (or null) for none. A formula the engine cannot work out shows it (see Unsupported).
+    // opts.refNames: the defined names spelled like a cell ("TAX2023", from an old .xls); a reference
+    // spelled so, with no $ or sheet, cannot be worked out, as the engine does not know which is meant.
+    const refNames = opts.refNames ? new Set(Array.from(opts.refNames, (n) => String(n).toLowerCase())) : null;
+    function storedResult(si, r, c, rw) {
+      const fb = opts.fallback ? opts.fallback(si, r, c, rw) : undefined;
+      if (fb === undefined || fb === null) return new Unworked();
+      // A stored error ("#N/A" as the file has it) is that error to the cells that read it.
+      return typeof fb === 'string' && Object.prototype.hasOwnProperty.call(ERRCODES, fb) ? E(fb) : fb;
+    }
+
     function cellValue(si, r, c) {
       const key = si + ':' + r + ':' + c;
-      if (cache.has(key)) return cache.get(key);
+      if (cache.has(key)) {
+        const hit = cache.get(key);
+        // Read by another formula, a cell that cannot be worked out makes it one too.
+        if (hit instanceof Unworked && busy.size > 0) throw new Unsupported();
+        return hit;
+      }
       const rw = rawAt(si, r, c);
       if (!isFormula(rw) || opts.formulas === false) {
         if (opts.kept && typeof rw === 'string' && rw !== '') {
@@ -268,22 +290,22 @@
       if (busy.has(key)) return E(CIRC);
       busy.add(key);
       let v;
+      let unsupported = false;
       try {
         let ast = asts.get(rw);
-        if (!ast) { try { ast = parse(rw.slice(1)); } catch (e) { if (e instanceof ParseError) ast = { k: 'err', v: NAME }; else throw e; } asts.set(rw, ast); }
+        if (!ast) { try { ast = parse(rw.slice(1)); } catch (e) { if (e instanceof ParseError) ast = { k: 'unsup' }; else throw e; } asts.set(rw, ast); }
         v = ev(ast, si);
         if (v && v.rng) v = scalar(v);
       } catch (e) {
         if (e instanceof XlErr) v = e;
         else if (e instanceof RangeError) v = E(REF);
+        else if (e instanceof Unsupported) unsupported = true;
         else throw e;
       } finally { busy.delete(key); }
-      if (v instanceof XlErr && v.code === NAME && opts.fallback) {
-        const fb = opts.fallback(si, r, c, rw);
-        if (fb !== undefined) v = fb;
-      }
+      if (unsupported) v = storedResult(si, r, c, rw);
       if (v === null || v === undefined) v = 0;
       cache.set(key, v);
+      if (v instanceof Unworked && busy.size > 0) throw new Unsupported();
       return v;
     }
 
@@ -331,8 +353,10 @@
         case 'lit': return n.v;
         case 'empty': return null;
         case 'err': throw E(n.v);
-        case 'name': throw E(NAME);
+        case 'name': throw new Unsupported();
+        case 'unsup': throw new Unsupported();
         case 'ref': {
+          if (n.bare && refNames && refNames.has(n.bare.toLowerCase())) throw new Unsupported();
           const ti = sheetIndex(n.sheet, si);
           if (ti < 0) throw E(REF);
           const g = { rng: true, si: ti, r1: n.r1, c1: n.c1, r2: n.r2 === -1 ? Math.max(0, usedRows(ti) - 1) : n.r2, c2: n.c2 };
@@ -358,7 +382,7 @@
         }
         case 'fn': {
           const f = FN[n.name];
-          if (!f) throw E(NAME);
+          if (!f) throw new Unsupported();
           return f(n.args, si);
         }
       }

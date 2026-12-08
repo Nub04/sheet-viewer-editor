@@ -39,6 +39,7 @@ interface SheetFormulaGlobal {
       fallback: (si: number, r: number, c: number, raw: string) => unknown;
       kept: (si: number) => { kv: number[]; texts: string[] } | null;
       date1904: boolean;
+      refNames?: string[];
     },
   ): FormulaEngine;
   display(v: unknown): string;
@@ -79,6 +80,8 @@ let fileName = "";
 let fileType = "";
 /** Workbook dates count days from 1904-01-01, not 1900. */
 let date1904 = false;
+/** The workbook's defined names spelled like a cell (see the engine's refNames). */
+let refNames: string[] | undefined;
 /** Selection anchor and active cell; the range spans both. */
 let anchor: Pos = { r: 0, c: 0 };
 let cursor: Pos = { r: 0, c: 0 };
@@ -130,6 +133,7 @@ function displayValue(r: number, c: number, raw: string): string {
         return s?.kv && s.kvTexts ? { kv: s.kv, texts: s.kvTexts } : null;
       },
       date1904,
+      refNames,
     });
   }
   const v = engine.value(active, r, c);
@@ -1047,6 +1051,7 @@ window.addEventListener("message", (ev) => {
   fileName = msg.fileName || "";
   fileType = msg.fileType || "";
   date1904 = msg.date1904 === true;
+  refNames = Array.isArray(msg.refNames) ? msg.refNames.filter((n: unknown) => typeof n === "string") : undefined;
   readOnly = typeof msg.readOnly === "string" ? msg.readOnly : undefined;
   // CSV, TSV and .mat keep "=" as plain text.
   formulas = !["csv", "tsv", "mat"].includes(fileType) && !!window.SheetFormula;
