@@ -204,7 +204,9 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
 - **Formula results:** the grid works out formulas itself, with the functions
   it has. It cannot work out a formula that uses a defined name or a table
   reference (`=Rate*A1`, `=SUM(Table1[Amount])`), one with a function it does
-  not have, or one it cannot read. Such a cell shows the result the file
+  not have, or one it cannot read. Nor can it work out `ROW()` or `COLUMN()`
+  with no reference, or `ROW` and `COLUMN` of anything but a reference (such
+  as `ROW(INDIRECT("A5"))`). Such a cell shows the result the file
   stores, in italics, with the tooltip "Stored result from the file; not
   recalculated here". It keeps that result when the cells it reads change,
   until you edit its formula. A function that catches errors, such as
