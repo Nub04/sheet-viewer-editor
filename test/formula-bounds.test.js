@@ -222,3 +222,51 @@ test("MATCH counts every position of the range, the empty ones past the used are
   // Rows of four positions: x is the second of the second row, 4 + 2.
   assert.deepEqual(forms.map((_, c) => Formula.display(e.value(1, 0, c))), ["6", "5", "6", "1"]);
 });
+
+// ------------------------------------------------------------------ long texts
+
+test("a text a formula makes longer than 32,767 characters is #VALUE!, at every function that makes one", () => {
+  const forms = [
+    ['=LEN(REPT("a",32767))', "32767"], ['=REPT("ab",16384)', "#VALUE!"], ['=LEN(REPT("ab",16383.9))', "32766"],
+    ["=LEN(B1&REPT(\"x\",12767))", "32767"], ["=B1&B1", "#VALUE!"], ["=C1&C1", "#VALUE!"], ["=LEN(C1&REPT(\"x\",7767))", "32767"],
+    ["=CONCAT(C1,C1)", "#VALUE!"], ["=CONCATENATE(C1,C1)", "#VALUE!"], ["=LEN(CONCAT(C1,REPT(\"x\",7767)))", "32767"],
+    ['=TEXTJOIN(",",TRUE,C1,C1)', "#VALUE!"], ['=LEN(TEXTJOIN(",",TRUE,C1,REPT("x",7766)))', "32767"],
+    // 39,999 separators between the empty cells of a range on a one-row sheet.
+    ['=TEXTJOIN(",",FALSE,D1:D40000)', "#VALUE!"], ['=LEN(TEXTJOIN(",",FALSE,D1:D32768))', "32767"],
+    ['=SUBSTITUTE(REPT("a",20000),"a","bb")', "#VALUE!"], ['=LEN(SUBSTITUTE(REPT("a",16383),"a","bb"))', "32766"],
+    ['=LEN(SUBSTITUTE(C1,"x",C1,1))', "#VALUE!"],
+    ['=UPPER(REPT("ß",20000))', "#VALUE!"], ['=LEN(UPPER(REPT("ß",16383)))', "32766"],
+    // İ lowers to two characters.
+    ['=LOWER(REPT("İ",20000))', "#VALUE!"], ['=PROPER(REPT("İ",20000))', "#VALUE!"], ['=LEN(LOWER(REPT("İ",16383)))', "32766"],
+    ['=TEXT(1,REPT("0",40000))', "#VALUE!"],
+    // A format that fits makes a longer text: a month's name for each mmmm, a separator for each three digits.
+    ['=TEXT(0,REPT("mmmm ",6000))', "#VALUE!"], ['=LEN(TEXT(0,REPT("mmmm ",2000)))', String(2000 * 9)],
+    ['=TEXT(1,"#,"&REPT("0",30000))', "#VALUE!"],
+    ['=REPT("",1E+300)', ""], ['=REPT("",1E+400)', ""], ['=REPT("a",1E+400)', "#VALUE!"], ['=IFERROR(REPT("ab",100000000),"too long")', "too long"],
+  ];
+  const rows = [["", "x".repeat(20000), "x".repeat(25000), ""]];
+  forms.forEach(([f], i) => rows.push([f]));
+  const e = engineOver(rows);
+  // A long text is compared by its length, never as itself.
+  const brief = (t) => (t.length > 100 ? `a text of ${t.length} characters` : t);
+  assert.deepEqual(forms.map((_, i) => brief(shown(e, i + 1, 0))), forms.map(([, want]) => want));
+});
+
+test("a long text from the file is not a formula's text: it reads as it is", () => {
+  const e = engineOver([["x".repeat(40000), "=A1", "=LEN(A1)", "=A1&\"\""]]);
+  assert.equal(e.value(0, 0, 1).length, 40000);
+  assert.deepEqual([shown(e, 0, 2), shown(e, 0, 3).slice(0, 100)], ["40000", "#VALUE!"]);
+});
+
+test("REPT with a huge count makes no text: it is #VALUE! at once, in 64 MB", () => {
+  const { spawnSync } = require("child_process");
+  const r = spawnSync(process.execPath, ["--max-old-space-size=64", require.resolve("./helpers/formula-child.js")], {
+    input: JSON.stringify({ sheets: [{ name: "S", cells: [['=REPT("ab",100000000)', '=REPT(B2,1E+15)'], ["", "abc"]] }], read: [[0, 0, 0], [0, 0, 1]] }),
+    timeout: 20_000,
+    encoding: "utf8",
+  });
+  assert.equal(r.signal, null);
+  assert.equal(r.status, 0, r.stderr.slice(-300));
+  assert.ok(r.stdout.length < 1000, `${r.stdout.length} characters written`);
+  assert.deepEqual(JSON.parse(r.stdout).shown, ["#VALUE!", "#VALUE!"]);
+});

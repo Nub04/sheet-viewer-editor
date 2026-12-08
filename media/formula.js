@@ -20,6 +20,11 @@
   class Unsupported {}
   const UNSUPPORTED = new Unsupported();
   class Unworked extends XlErr { constructor() { super(NAME); } }
+  // The longest text a formula makes, as in Excel: a longer result is #VALUE!. Each function that makes
+  // a text longer than its arguments checks the length before it builds the text, where it can.
+  const MAXTEXT = 32767;
+  const fits = (n) => { if (n > MAXTEXT) throw E(VALUE); };
+  const capped = (t) => { fits(t.length); return t; };
   // A run of n empty cells past the used area, in a TEXTJOIN.
   class Blanks { constructor(n) { this.n = n; } }
 
@@ -465,7 +470,7 @@
             case '*': return num(a) * num(b);
             case '/': { const d = num(b); if (d === 0) throw E(DIV0); return num(a) / d; }
             case '^': { const r = Math.pow(num(a), num(b)); if (!isFinite(r)) throw E(NUM); return r; }
-            case '&': return str(a) + str(b);
+            case '&': { const x = str(a), y = str(b); fits(x.length + y.length); return x + y; }
             default: {
               const c = cmpVals(scalar(a), scalar(b));
               return n.op === '=' ? c === 0 : n.op === '<>' ? c !== 0 : n.op === '<' ? c < 0 : n.op === '>' ? c > 0 : n.op === '<=' ? c <= 0 : c >= 0;
@@ -496,6 +501,8 @@
       for (const a of args) { const x = ev(a, si); if (x && x.rng) for (const v of cellsOf(x)) out.push(v); else out.push(x); }
       return out;
     };
+    // The texts joined with d, if the result fits.
+    const joined = (texts, d) => { let n = 0; for (const t of texts) n += t.length; fits(n + Math.max(0, texts.length - 1) * d.length); return texts.join(d); };
     const opt = (a, i, d) => (a.length > i && a[i].k !== 'empty' ? true : false);
 
     function critPred(c) {
@@ -624,8 +631,8 @@
       FACT: (a, si) => { need(a, 1, 1); const n = Math.trunc(num(ev(a[0], si))); if (n < 0 || n > 170) throw E(NUM); let r = 1; for (let i = 2; i <= n; i++) r *= i; return r; },
       RAND: () => Math.random(),
       RANDBETWEEN: (a, si) => { need(a, 2, 2); const lo = Math.ceil(num(ev(a[0], si))), hi = Math.floor(num(ev(a[1], si))); return lo + Math.floor(Math.random() * (hi - lo + 1)); },
-      CONCATENATE: (a, si) => items(a, si).map((v) => str(v)).join(''),
-      CONCAT: (a, si) => items(a, si).map((v) => str(v)).join(''),
+      CONCATENATE: (a, si) => joined(items(a, si).map((v) => str(v)), ''),
+      CONCAT: (a, si) => joined(items(a, si).map((v) => str(v)), ''),
       TEXTJOIN: (a, si) => {
         need(a, 3); const d = str(ev(a[0], si)); const skip = bool(ev(a[1], si));
         // Each empty cell past the used area is an empty text, so without skip it adds one more d; a
@@ -641,35 +648,49 @@
           for (let r = 0; r < h; r++) { for (let c = 0; c < w; c++) parts.push(cellValue(v.si, v.r1 + r, v.c1 + c)); blanks(cols - w); }
           blanks((rows - h) * cols);
         }
-        let out = '', first = true;
+        const texts = [];
+        let count = 0, len = 0;
         for (const p of parts) {
-          if (p instanceof Blanks) { out += d.repeat(first ? p.n - 1 : p.n); first = false; continue; }
+          if (p instanceof Blanks) { texts.push(p); count += p.n; continue; }
           const t = str(p);
           if (skip && t === '') continue;
-          out += (first ? '' : d) + t; first = false;
+          texts.push(t); count++; len += t.length;
+        }
+        fits(len + Math.max(0, count - 1) * d.length);
+        let out = '', first = true;
+        for (const p of texts) {
+          if (p instanceof Blanks) { out += d.repeat(first ? p.n - 1 : p.n); first = false; continue; }
+          out += (first ? '' : d) + p; first = false;
         }
         return out;
       },
       LEN: (a, si) => { need(a, 1, 1); return str(ev(a[0], si)).length; },
-      UPPER: (a, si) => { need(a, 1, 1); return str(ev(a[0], si)).toUpperCase(); },
-      LOWER: (a, si) => { need(a, 1, 1); return str(ev(a[0], si)).toLowerCase(); },
-      PROPER: (a, si) => { need(a, 1, 1); return str(ev(a[0], si)).toLowerCase().replace(/(^|[^a-z])([a-z])/g, (m, p, c) => p + c.toUpperCase()); },
+      // A change of case can make a text longer (ß is SS), by at most three times.
+      UPPER: (a, si) => { need(a, 1, 1); return capped(str(ev(a[0], si)).toUpperCase()); },
+      LOWER: (a, si) => { need(a, 1, 1); return capped(str(ev(a[0], si)).toLowerCase()); },
+      PROPER: (a, si) => { need(a, 1, 1); return capped(str(ev(a[0], si)).toLowerCase().replace(/(^|[^a-z])([a-z])/g, (m, p, c) => p + c.toUpperCase())); },
       TRIM: (a, si) => { need(a, 1, 1); return str(ev(a[0], si)).trim().replace(/ +/g, ' '); },
       LEFT: (a, si) => { need(a, 1, 2); const s = str(ev(a[0], si)); const n = a.length > 1 ? num(ev(a[1], si)) : 1; if (n < 0) throw E(VALUE); return s.slice(0, n); },
       RIGHT: (a, si) => { need(a, 1, 2); const s = str(ev(a[0], si)); const n = a.length > 1 ? num(ev(a[1], si)) : 1; if (n < 0) throw E(VALUE); return n === 0 ? '' : s.slice(-n); },
       MID: (a, si) => { need(a, 3, 3); const s = str(ev(a[0], si)); const st = num(ev(a[1], si)), n = num(ev(a[2], si)); if (st < 1 || n < 0) throw E(VALUE); return s.substr(st - 1, n); },
-      REPT: (a, si) => { need(a, 2, 2); const s = str(ev(a[0], si)); const n = num(ev(a[1], si)); if (n < 0) throw E(VALUE); return s.repeat(n); },
+      // The count is cut to a whole number, as repeat() cuts it; an empty text repeats to an empty text,
+      // however large the count (repeat() refused an infinite one with a RangeError).
+      REPT: (a, si) => { need(a, 2, 2); const s = str(ev(a[0], si)); const n = num(ev(a[1], si)); if (n < 0) throw E(VALUE); if (s === '') return ''; fits(s.length * Math.trunc(n)); return s.repeat(n); },
       EXACT: (a, si) => { need(a, 2, 2); return str(ev(a[0], si)) === str(ev(a[1], si)); },
       SUBSTITUTE: (a, si) => {
         need(a, 3, 4); const s = str(ev(a[0], si)), o = str(ev(a[1], si)), n = str(ev(a[2], si));
         if (o === '') return s;
-        if (a.length > 3) { let k = num(ev(a[3], si)), i = -1; while (k-- > 0) { i = s.indexOf(o, i + 1); if (i < 0) return s; } return s.slice(0, i) + n + s.slice(i + o.length); }
+        if (a.length > 3) { let k = num(ev(a[3], si)), i = -1; while (k-- > 0) { i = s.indexOf(o, i + 1); if (i < 0) return s; } fits(s.length - o.length + n.length); return s.slice(0, i) + n + s.slice(i + o.length); }
+        // As split() finds them: from the left, without overlap.
+        let count = 0;
+        for (let i = s.indexOf(o); i >= 0; i = s.indexOf(o, i + o.length)) count++;
+        fits(s.length + count * (n.length - o.length));
         return s.split(o).join(n);
       },
       FIND: (a, si) => { need(a, 2, 3); const t = str(ev(a[0], si)); const i = str(ev(a[1], si)).indexOf(t, a.length > 2 ? num(ev(a[2], si)) - 1 : 0); if (i < 0) throw E(VALUE); return i + 1; },
       SEARCH: (a, si) => { need(a, 2, 3); const t = str(ev(a[0], si)).toLowerCase(); const i = str(ev(a[1], si)).toLowerCase().indexOf(t, a.length > 2 ? num(ev(a[2], si)) - 1 : 0); if (i < 0) throw E(VALUE); return i + 1; },
       VALUE: (a, si) => { need(a, 1, 1); const v = scalar(ev(a[0], si)); if (typeof v === 'number') return v; const s = String(v === null ? '' : v).trim().replace(/,/g, ''); if (s.endsWith('%') && NUMLIT.test(s.slice(0, -1))) return parseFloat(s) / 100; if (!NUMLIT.test(s)) throw E(VALUE); return parseFloat(s); },
-      TEXT: (a, si) => { need(a, 2, 2); return textFmt(scalar(ev(a[0], si)), str(ev(a[1], si)), shift); },
+      TEXT: (a, si) => { need(a, 2, 2); return capped(textFmt(scalar(ev(a[0], si)), str(ev(a[1], si)), shift)); },
       ISNUMBER: (a, si) => { need(a, 1, 1); try { return typeof scalar(ev(a[0], si)) === 'number'; } catch (e) { if (e instanceof XlErr) return false; throw e; } },
       ISTEXT: (a, si) => { need(a, 1, 1); try { return typeof scalar(ev(a[0], si)) === 'string'; } catch (e) { if (e instanceof XlErr) return false; throw e; } },
       ISLOGICAL: (a, si) => { need(a, 1, 1); try { return typeof scalar(ev(a[0], si)) === 'boolean'; } catch (e) { if (e instanceof XlErr) return false; throw e; } },
