@@ -1,0 +1,315 @@
+// More of the bounds on what a workbook file can make the reader send (0.5.6, review round 1):
+// the weight of a formula cell against the cells, one build per sheet, the bounds wired to
+// limits.ts, other workbook types, every bound named, the kept values in the grid's count,
+// backups of a cut workbook, and Save As .csv from a cut workbook. Small bounds are passed in.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const path = require("path");
+const { zipSync, strToU8 } = require("fflate");
+const { loadTs } = require("./helpers/bundle");
+
+const repo = path.join(__dirname, "..");
+const wb = require(path.join(repo, "dist", "workbook.js"));
+const reader = require(path.join(repo, "dist", "workbookReadThread.js"));
+
+const NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+const NOTE = " Formulas that read cells not shown show results worked out from the cells shown, which may differ from the file's.";
+
+/** An .xlsx of `sheets` (each [name, sheetData XML]) and `names` (definedName XML). */
+function book(sheets, names = "") {
+  const files = {
+    "[Content_Types].xml": strToU8(
+      '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+        sheets
+          .map(
+            (_, i) =>
+              `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`,
+          )
+          .join("") +
+        "</Types>",
+    ),
+    "_rels/.rels": strToU8(
+      '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+    ),
+    "xl/_rels/workbook.xml.rels": strToU8(
+      '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        sheets
+          .map(
+            (_, i) =>
+              `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`,
+          )
+          .join("") +
+        "</Relationships>",
+    ),
+    "xl/workbook.xml": strToU8(
+      `<?xml version="1.0" encoding="UTF-8"?><workbook ${NS}><sheets>${sheets.map(([name], i) => `<sheet name="${name}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets>` +
+        (names ? `<definedNames>${names}</definedNames>` : "") +
+        "</workbook>",
+    ),
+  };
+  sheets.forEach(
+    ([, data], i) =>
+      (files[`xl/worksheets/sheet${i + 1}.xml`] = strToU8(`<?xml version="1.0" encoding="UTF-8"?><worksheet ${NS}><sheetData>${data}</sheetData></worksheet>`)),
+  );
+  return zipSync(files);
+}
+
+const text = (ref, t) => `<c r="${ref}" t="inlineStr"><is><t>${t}</t></is></c>`;
+/** Rows 1 to `n`, each a number in A and the formula `formula(r)` in B. */
+const formulaRows = (n, formula) =>
+  Array.from(
+    { length: n },
+    (_, i) => `<row r="${i + 1}"><c r="A${i + 1}"><v>${i + 1}</v></c><c r="B${i + 1}"><f>${formula(i + 1)}</f><v>${2 * (i + 1)}</v></c></row>`,
+  ).join("");
+
+test("formula weight: each formula cell counts 12 cells against the workbook's cells, so formulas and short cells together stay within the cell bound", () => {
+  const bytes = book([
+    ["Calc", formulaRows(5, (r) => `A${r}*2`)],
+    ["After", `<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c><c r="C1"><v>3</v></c><c r="D1"><v>4</v></c><c r="E1"><v>5</v></c></row>`],
+  ]);
+  // A row of a number and a formula counts 2 + 11 = 13 cells: two rows fit in 30, the third passes.
+  const model = reader.readWorkbook(bytes, "xlsx", { cells: 30 });
+  const [calc, after] = model.sheets;
+  assert.equal(calc.cells.length, 2);
+  assert.equal(
+    calc.truncated,
+    "This sheet is too large to edit here: only the first 2 of 5 rows are shown, because its formulas pass what the grid holds for all the sheets of a workbook: at most 1,048,576 formulas, 100,000,000 characters of formula text, and 30 cells with each formula cell counted as 12. The workbook is read-only, so the rows not shown stay in the file.",
+  );
+  // 26 of the 30 are taken: the next sheet gets 4 cells, and says the formula cells counted as 12.
+  assert.equal(after.cells.length, 1);
+  assert.equal(after.cells[0].length, 4);
+  assert.match(after.truncated, /counting each formula cell as 12\./);
+  // Within the bound nothing is cut: five rows count 65, the next sheet 5.
+  assert.deepEqual(
+    reader.readWorkbook(bytes, "xlsx", { cells: 70 }).sheets.map((s) => s.truncated),
+    [undefined, undefined],
+  );
+});
+
+test("once the formulas are spent, each later sheet with a formula is built once, with no rows, not built whole and then again", () => {
+  const filler = Array.from(
+    { length: 200 },
+    (_, i) => `<row r="${i + 2}">${Array.from({ length: 10 }, (_, c) => `<c r="${String.fromCharCode(65 + c)}${i + 2}"><v>${c}</v></c>`).join("")}</row>`,
+  ).join("");
+  const bytes = book(Array.from({ length: 30 }, (_, i) => [`S${i}`, `<row r="1"><c r="A1"><f>1+1</f><v>2</v></c></row>${filler}`]));
+  const before = { ...reader.readCounts };
+  const model = reader.readWorkbook(bytes, "xlsx", { formulas: 1 });
+  assert.equal(reader.readCounts.grids - before.grids, 30, "one grid built for each sheet");
+  // The first sheet shows all 201 rows (only its first row holds a formula); every later one shows none and builds none.
+  assert.equal(model.sheets[0].cells.length, 201);
+  assert.deepEqual(
+    model.sheets.slice(1).map((s) => s.cells.length),
+    Array(29).fill(0),
+  );
+  assert.equal(reader.readCounts.cells - before.cells, 201 * 10, "no cells built for the sheets not shown");
+});
+
+test("the read bounds are the numbers of limits.ts, each wired to its own constant", () => {
+  const limits = loadTs("src/sheet/limits.ts");
+  assert.deepEqual(
+    { ...reader.READ_BOUNDS },
+    {
+      cells: limits.MAX_WORKBOOK_CELLS,
+      rows: limits.MAX_WORKBOOK_ROWS,
+      formulas: limits.MAX_WORKBOOK_FORMULAS,
+      formulaChars: limits.MAX_FORMULA_CHARS,
+      names: limits.MAX_DEFINED_NAMES,
+      postChars: limits.MAX_POST_CHARS,
+    },
+  );
+  assert.equal(limits.FORMULA_CELL_WEIGHT, 12);
+});
+
+test("formulas are cut the same way in an .ods, an .xls and an .xlsb", () => {
+  const XLSX = require("xlsx");
+  const ws = { "!ref": "A1:B5" };
+  for (let r = 1; r <= 5; r++) {
+    ws[`A${r}`] = { t: "n", v: r };
+    ws[`B${r}`] = { t: "n", v: r * 2, f: `A${r}*2` };
+  }
+  const ods = new Uint8Array(XLSX.write({ SheetNames: ["S"], Sheets: { S: ws } }, { type: "buffer", bookType: "ods" }));
+  const books = require("./helpers/hostile-books");
+  for (const [type, bytes] of [
+    ["ods", ods],
+    ["xls", books.xlsShared(4)],
+    ["xlsb", books.xlsbShared(4)],
+  ]) {
+    const model = reader.readWorkbook(bytes, type, { formulas: 3 });
+    assert.equal(model.sheets[0].cells.length, 3, type);
+    assert.match(model.sheets[0].truncated, /^This sheet is too large to edit here: only the first 3 of 5 rows are shown, because its formulas pass/, type);
+    assert.equal(Object.keys(model.sheets[0].fc).length, 3, type);
+  }
+});
+
+test("every bound passed is named: a cut sheet and cut names together", () => {
+  const names = Array.from({ length: 4 }, (_, i) => `<definedName name="n${i}">Calc!$A$${i + 1}</definedName>`).join("");
+  const model = reader.readWorkbook(book([["Calc", formulaRows(5, (r) => `A${r}*2`)]], names), "xlsx", { formulas: 3, names: 2 });
+  assert.equal(
+    wb.readOnlyReason(model),
+    `This workbook is read-only: its sheet "Calc" is too large to edit here. Only part of it is shown, and a save would drop the rest. It also has 4 defined names, more than the 2 the editor keeps, and a save would drop the rest.${NOTE}`,
+  );
+});
+
+test("the reader's count of the grid's message includes the kept values the editor sends with the cells (kv)", () => {
+  // 200 text cells that read like numbers: the editor sends each also in kv, as row, column and null.
+  const cells = Array.from({ length: 200 }, (_, i) => `<row r="${i + 1}">${text(`A${i + 1}`, "007")}</row>`).join("");
+  const bytes = book([["S", cells]]);
+  const model = reader.readWorkbook(bytes, "xlsx");
+  const withoutKept = JSON.stringify({
+    sheets: model.sheets.map((s) => ({
+      name: s.name,
+      cells: s.cells,
+      editable: s.editable,
+      fc: s.fc,
+    })),
+  }).length;
+  const kv = wb.keptValues(model.sheets[0]).kv;
+  assert.equal(kv.length, 600);
+  // Over the bound only with kv counted.
+  assert.deepEqual(
+    wb.readerAnswer(
+      {
+        reply: reader.replyFor(bytes, "xlsx", 256, {
+          postChars: withoutKept + 50,
+        }),
+      },
+      256,
+    ),
+    { limit: "grid" },
+  );
+  assert.ok(
+    wb.readerAnswer(
+      {
+        reply: reader.replyFor(bytes, "xlsx", 256, {
+          postChars: withoutKept + JSON.stringify(kv).length + 50,
+        }),
+      },
+      256,
+    ).sent,
+  );
+});
+
+/** `model` as the host holds it after a read, with its opened copy for a save. */
+function opened(model) {
+  if (model.xlsx) model.xlsx.snapshot = wb.snapshotOf(model.sheets);
+  return model;
+}
+
+test("a backup records what was cut: restored under bounds that would not cut it, the workbook stays read-only with what the backup holds", () => {
+  const bytes = book([["Data", formulaRows(5, (r) => `A${r}*2`)]]);
+  const cut = opened(reader.readWorkbook(bytes, "xlsx", { formulas: 3 }));
+  const parts = wb.backupParts(wb.backupBytes(cut), "xlsx");
+  const restored = wb.restoredBackup(opened(reader.readWorkbook(parts.packageBytes, "xlsx")), parts.saved);
+  assert.equal(restored.sheets[0].cells.length, 3);
+  assert.equal(restored.sheets[0].truncated, cut.sheets[0].truncated);
+  assert.match(wb.readOnlyReason(restored) ?? "(editable)", /^This workbook is read-only: its sheet "Data" is too large to edit here\./);
+  assert.throws(() => wb.serializeModel(restored), {
+    message: /^Sheet Editor cannot save this workbook: the sheet "Data" is larger than the grid holds/,
+  });
+});
+
+test("a backup that holds a sheet whole (an older build), restored onto a read that cuts it, takes no more of the backup's grid than the read shows", () => {
+  const bytes = book([["Data", formulaRows(5, (r) => `A${r}*2`)]]);
+  const whole = opened(reader.readWorkbook(bytes, "xlsx"));
+  whole.sheets[0].cells[4][0] = "edited";
+  const parts = wb.backupParts(wb.backupBytes(whole), "xlsx");
+  const restored = wb.restoredBackup(opened(reader.readWorkbook(parts.packageBytes, "xlsx", { formulas: 3 })), parts.saved);
+  assert.equal(restored.sheets[0].cells.length, 3);
+  assert.ok(restored.sheets[0].truncated);
+  assert.ok(wb.readOnlyReason(restored));
+  assert.ok(Object.keys(restored.sheets[0].fc).every((k) => Number(k.split(":")[0]) < 3));
+});
+
+test("a backup records cut names: restored onto a read that keeps them all, the workbook stays read-only and keeps the backup's names", () => {
+  const names = Array.from({ length: 4 }, (_, i) => `<definedName name="n${i}">S!$A$${i + 1}</definedName>`).join("");
+  const bytes = book([["S", `<row r="1"><c r="A1"><v>1</v></c></row>`]], names);
+  const cut = opened(reader.readWorkbook(bytes, "xlsx", { names: 2 }));
+  const parts = wb.backupParts(wb.backupBytes(cut), "xlsx");
+  const restored = wb.restoredBackup(opened(reader.readWorkbook(parts.packageBytes, "xlsx")), parts.saved);
+  assert.deepEqual(
+    restored.names.map((n) => n.Name),
+    ["n0", "n1"],
+  );
+  assert.equal(restored.namesCut, 4);
+  assert.match(wb.readOnlyReason(restored) ?? "(editable)", /it has 4 defined names, more than the 2 the editor keeps/);
+});
+
+test("Save As .csv of a sheet shown whole, in a workbook with a cut sheet, writes the results the file stores, not ones worked out from the rows shown", () => {
+  const data = Array.from({ length: 5 }, (_, i) => `<row r="${i + 1}"><c r="A${i + 1}"><v>${i + 1}</v></c></row>`).join("");
+  const sum = (v) => `<row r="1"><c r="A1"><f>SUM(Data!A1:A5)</f>${v}</c></row>`;
+  // The rows bound cuts Data (the second sheet) to its first 3 rows.
+  const model = reader.readWorkbook(
+    book([
+      ["Sum", sum("<v>15</v>")],
+      ["Data", data],
+    ]),
+    "xlsx",
+    { rows: 4 },
+  );
+  assert.equal(model.sheets[1].cells.length, 3);
+  const csv = Buffer.from(wb.serializeModel(wb.retarget(model, "csv", 0)).bytes).toString("utf8");
+  assert.equal(csv.trim(), "15");
+  // A formula with no stored result (here one changed from the file's, as an undo of an earlier
+  // edit can leave it; the reader keeps no formula the file stores no value for) cannot be
+  // written truthfully: refused.
+  const unstored = reader.readWorkbook(
+    book([
+      ["Sum", sum("<v>15</v>")],
+      ["Data", data],
+    ]),
+    "xlsx",
+    { rows: 4 },
+  );
+  unstored.sheets[0].cells[0][0] = "=SUM(Data!A1:A3)";
+  assert.throws(() => wb.serializeModel(wb.retarget(unstored, "csv", 0)), {
+    message:
+      'Sheet Editor cannot save the sheet "Sum" as .csv: another sheet of this workbook is too large and only part of it is shown, so formulas cannot be worked out here, and the file stores no result for the formula in A1.',
+  });
+  // The grid says the results it shows may differ from the file's.
+  assert.ok(wb.readOnlyReason(model).endsWith(NOTE));
+});
+
+test("a sheet whose first row alone passes the formulas bound says so, even when a sheet without formulas comes before it", () => {
+  const bytes = book([
+    ["Plain", `<row r="1"><c r="A1"><v>1</v></c></row>`],
+    ["Calc", formulaRows(5, (r) => `A${r}*2`)],
+  ]);
+  const model = reader.readWorkbook(bytes, "xlsx", { formulas: 0 });
+  assert.equal(model.sheets[1].cells.length, 0);
+  assert.match(model.sheets[1].truncated, /^This sheet is not shown: the formulas of its first row alone pass what the grid holds/);
+  assert.equal(
+    wb.readOnlyReason(model),
+    `This workbook is read-only: its sheet "Calc" is not shown, because its first row alone passes what the grid holds, and a save would drop it.${NOTE}`,
+  );
+});
+
+test("in the editor, at the real bounds: a workbook with a cut sheet and more names than the editor keeps says both when it opens", async () => {
+  const sheetEditor = require("./helpers/sheet-provider.js");
+  sheetEditor.resetFake();
+  const names = Array.from({ length: 100001 }, (_, i) => `<definedName name="n${i}">A!$A$${(i % 1000) + 1}</definedName>`).join("");
+  // Two sheets of 1,048,576 rows take the 2,097,152 rows the grid holds: the third is cut.
+  const last = `<row r="1048576"><c r="A1048576"><v>1</v></c></row>`;
+  const s = await sheetEditor.open(
+    book(
+      [
+        ["A", last],
+        ["B", last],
+        ["C", `<row r="1"><c r="A1"><v>1</v></c></row>`],
+      ],
+      names,
+    ),
+    "both.xlsx",
+  );
+  // The helper's file name has a prefix: the message is read after it.
+  const warnings = sheetEditor.fake.warnings.map((w) => w.message.replace(/^"[^"]*"/, '"both.xlsx"'));
+  assert.equal(warnings.length, 2, warnings.join("\n"));
+  assert.match(warnings[0], /^"both\.xlsx", sheet "C": This sheet is not shown/);
+  assert.equal(warnings[1], '"both.xlsx": It has 100,001 defined names, more than the 100,000 the editor keeps, so a save would drop the rest as well.');
+  await s.send({ type: "ready" });
+  const init = s.posts.filter((m) => m.type === "init").pop();
+  assert.match(
+    init.readOnly,
+    /^This workbook is read-only: its sheet "C" is not shown, .* It also has 100,001 defined names, more than the 100,000 the editor keeps, and a save would drop the rest\./,
+  );
+  s.close();
+});

@@ -7,12 +7,12 @@
 import { isMainThread, parentPort, workerData } from "worker_threads";
 import { serialize } from "v8";
 import type { LibraryFileType, Model } from "./workbook";
-import { sentModel } from "./workbook";
-import { READ_BOUNDS, ReadBounds, readWorkbook } from "./workbookRead";
+import { keptFormulaKinds, keptValues, sentModel } from "./workbook";
+import { READ_BOUNDS, ReadBounds, readCounts, readWorkbook } from "./workbookRead";
 import { jsonChars } from "../postSize";
 
 // Tests load this file as a module to read a workbook in their own process and compare.
-export { readWorkbook };
+export { readWorkbook, READ_BOUNDS, readCounts };
 
 /**
  * The reader's answer for `bytes`, serialized: the model as sentModel packs it, the message of
@@ -40,13 +40,22 @@ export function replyFor(bytes: Uint8Array, fileType: LibraryFileType, replyMb: 
 }
 
 /**
- * The characters of JSON of the part of the grid's message the model gives as it is: each
- * sheet's name, cells, notice and formula cache. The editor's message (see provider.ts's
- * gridMessage) holds these and more, so a model over `limit` here could not be shown, and is
- * not sent. Stops counting past `limit`.
+ * The characters of JSON of the part of the grid's message the model gives: each sheet's name,
+ * cells, notice, formula cache, and the kept dates and formula kinds the editor sends with it
+ * (`kv` and `kf`, see provider.ts's gridMessage). The editor's message holds these and a few
+ * fields more, so a model over `limit` here could not be shown, and is not sent. Stops counting
+ * past `limit`.
  */
 function gridChars(model: Model, limit: number): number {
-  return jsonChars({ sheets: model.sheets.map((s) => ({ name: s.name, cells: s.cells, editable: s.editable, truncated: s.truncated, fc: s.fc })) }, limit);
+  // Sheet by sheet, so each sheet's kept values are let go before the next: '{"sheets":[' and
+  // ']}', and a comma between sheets.
+  let total = 13 + Math.max(0, model.sheets.length - 1);
+  for (const s of model.sheets) {
+    if (total > limit) return Infinity;
+    const sheet = { name: s.name, cells: s.cells, editable: s.editable, truncated: s.truncated, fc: s.fc, kv: keptValues(s)?.kv, kf: keptFormulaKinds(s) ?? undefined };
+    total += jsonChars(sheet, limit - total);
+  }
+  return total;
 }
 
 const job = (workerData as { readerJob?: { bytes: Uint8Array; fileType: LibraryFileType; replyMb: number } } | undefined)?.readerJob;

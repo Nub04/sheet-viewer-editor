@@ -695,7 +695,10 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       );
     }
     // More defined names than the editor keeps (see Model.namesCut): said once here, and above the grid.
-    if (cut.length === 0 && doc.model.namesCut !== undefined) void vscode.window.showWarningMessage(`"${fileName}": ${workbook().readOnlyReason(doc.model)}`);
+    if (doc.model.namesCut !== undefined) {
+      const why = `it has ${countText(doc.model.namesCut)} defined names, more than the ${countText(doc.model.names?.length ?? 0)} the editor keeps`;
+      void vscode.window.showWarningMessage(`"${fileName}": ${cut.length === 0 ? `This workbook is read-only: ${why}, and a save would drop the rest.` : `${why[0].toUpperCase()}${why.slice(1)}, so a save would drop the rest as well.`}`);
+    }
     const stray = workbook().strayByteCount(doc.model);
     if (stray > 0) {
       // Not awaited: the editor should open while the message is up.

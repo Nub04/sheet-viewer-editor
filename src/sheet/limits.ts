@@ -49,6 +49,15 @@ export const MAX_WORKBOOK_FORMULAS = 1_048_576;
 export const MAX_FORMULA_CHARS = 100_000_000;
 
 /**
+ * What one formula cell counts against MAX_SHEET_CELLS and MAX_WORKBOOK_CELLS: its place in the
+ * grid and this many more less one. A formula cell costs the host about as much as twelve short
+ * cells (its text, its cached value and its formula text), so formulas and short cells together
+ * cost no more than the worst file of short cells. 1,000,000 rows of a number and a formula
+ * count 13,000,000 cells and open in full.
+ */
+export const FORMULA_CELL_WEIGHT = 12;
+
+/**
  * Most defined names a workbook opens with. Past it the first ones are kept and the workbook is
  * read-only, since a save would drop the rest. The largest real workbook of the test corpus
  * has 5,529.

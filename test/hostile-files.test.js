@@ -728,7 +728,7 @@ const wholeSheet = (rows = []) => `<dimension ref="A1:XFD1048576"/><sheetData>${
 const cornerCells = () => xlsxWith(wholeSheet([[1, inline("A1", "first")], [1048576, inline("XFD1048576", "last")]]));
 const SHOWN_ROWS = Math.floor(MAX_SHEET_CELLS / 16384);
 const NOTICE = /^This sheet is too large to edit here: only the first 1,220 of 1,048,576 rows are shown, because the grid holds at most 20,000,000 cells\. The workbook is read-only, so the rows not shown stay in the file\.$/;
-const READ_ONLY = /^This workbook is read-only: its sheet "S" is too large to edit here\. Only part of it is shown, and a save would drop the rest\.$/;
+const READ_ONLY = /^This workbook is read-only: its sheet "S" is too large to edit here\. Only part of it is shown, and a save would drop the rest\. Formulas that read cells not shown show results worked out from the cells shown, which may differ from the file's\.$/;
 const REFUSED = /^Sheet Editor cannot save this workbook: the sheet "S" is larger than the grid holds and only part of it is shown, so a save would drop the rest\. The file was left unchanged\.$/;
 
 test("2a: the review's .xlsx, 1.4 KB that claims all 17 billion cells and holds none, opens at once as an empty sheet", () => {
@@ -892,11 +892,11 @@ test("a workbook whose first cut sheet shows nothing says that sheet is not show
   const last = { name: "Last", cells: [], editable: true, truncated: "This sheet is not shown: it holds 1 row by 1 column." };
   assert.equal(
     wb.readOnlyReason({ fileType: "xlsx", sheets: [full, last] }),
-    'This workbook is read-only: its sheet "Last" is not shown, because the sheets before it take all the cells the grid holds, and a save would drop it.',
+    "This workbook is read-only: its sheet \"Last\" is not shown, because the sheets before it take all the cells the grid holds, and a save would drop it. Formulas that read cells not shown show results worked out from the cells shown, which may differ from the file's.",
   );
   // A sheet that shows its first rows still says part of it is shown.
   const part = { name: "Part", cells: [["a"]], editable: true, truncated: "This sheet is too large to edit here: only the first 1 of 2 rows are shown." };
-  assert.match(wb.readOnlyReason({ fileType: "xlsx", sheets: [part, last] }), /^This workbook is read-only: its sheet "Part" is too large to edit here\. Only part of it is shown, and a save would drop the rest\.$/);
+  assert.match(wb.readOnlyReason({ fileType: "xlsx", sheets: [part, last] }), /^This workbook is read-only: its sheet "Part" is too large to edit here\. Only part of it is shown, and a save would drop the rest\. Formulas that read cells not shown show results worked out from the cells shown, which may differ from the file's\.$/);
 });
 
 test("item 11: in the editor, the sheets that are cut are named in one message", async () => {

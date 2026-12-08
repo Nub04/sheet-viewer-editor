@@ -42,6 +42,7 @@ function book(sheets, names = "") {
   return zipSync(files);
 }
 
+const NOTE = " Formulas that read cells not shown show results worked out from the cells shown, which may differ from the file's.";
 const text = (ref, t) => `<c r="${ref}" t="inlineStr"><is><t>${t}</t></is></c>`;
 /** Rows 1 to `n`, each a number in A and the formula `formula(r)` in B. */
 const formulaRows = (n, formula) => Array.from({ length: n }, (_, i) => `<row r="${i + 1}"><c r="A${i + 1}"><v>${i + 1}</v></c><c r="B${i + 1}"><f>${formula(i + 1)}</f><v>0</v></c></row>`).join("");
@@ -73,7 +74,7 @@ test("rows: all the sheets of a workbook show at most the row bound together; th
   const none = reader.readWorkbook(bytes, "xlsx", { rows: 8 });
   assert.equal(
     wb.readOnlyReason(none),
-    'This workbook is read-only: its sheet "Second" is not shown, because the sheets before it take all the rows the grid holds, and a save would drop it.',
+    `This workbook is read-only: its sheet "Second" is not shown, because the sheets before it take all the rows the grid holds, and a save would drop it.${NOTE}`,
   );
   // At the bound exactly, nothing is cut.
   const exact = reader.readWorkbook(bytes, "xlsx", { rows: 14 });
@@ -94,21 +95,31 @@ test("formulas: the sheet whose formulas pass the bound shows the rows before th
   assert.equal(model.xlsx.formulas[0].size, 3);
   assert.equal(
     calc.truncated,
-    "This sheet is too large to edit here: only the first 3 of 5 rows are shown, because its formulas pass what the grid holds: at most 3 formulas and 100,000,000 characters of formula text for all the sheets of a workbook. The workbook is read-only, so the rows not shown stay in the file.",
+    "This sheet is too large to edit here: only the first 3 of 5 rows are shown, because its formulas pass what the grid holds for all the sheets of a workbook: at most 3 formulas, 100,000,000 characters of formula text, and 20,000,000 cells with each formula cell counted as 12. The workbook is read-only, so the rows not shown stay in the file.",
   );
   assert.deepEqual(more.cells, []);
   assert.equal(
     more.truncated,
-    "This sheet is not shown: its formulas pass what the grid holds: at most 3 formulas and 100,000,000 characters of formula text for all the sheets of a workbook, which the sheets before this one take. The workbook is read-only, so this sheet stays in the file as it is.",
+    "This sheet is not shown: its formulas pass what the grid holds for all the sheets of a workbook: at most 3 formulas, 100,000,000 characters of formula text, and 20,000,000 cells with each formula cell counted as 12, which the sheets before this one take. The workbook is read-only, so this sheet stays in the file as it is.",
   );
   // A sheet with no formulas is not cut by them.
   assert.deepEqual(plain.cells, [["plain"]]);
   assert.equal(plain.truncated, undefined);
   assert.match(wb.readOnlyReason(model), /^This workbook is read-only: its sheet "Calc" is too large to edit here\./);
+  // Cut at its first row, the first sheet says that row alone passes the bound: no sheet before it took any.
   const none = reader.readWorkbook(bytes, "xlsx", { formulas: 0 });
   assert.equal(
+    none.sheets[0].truncated,
+    "This sheet is not shown: the formulas of its first row alone pass what the grid holds for all the sheets of a workbook: at most 0 formulas, 100,000,000 characters of formula text, and 20,000,000 cells with each formula cell counted as 12. The workbook is read-only, so this sheet stays in the file as it is.",
+  );
+  assert.equal(
     wb.readOnlyReason(none),
-    'This workbook is read-only: its sheet "Calc" is not shown, because the sheets before it take all the formulas the grid holds, and a save would drop it.',
+    `This workbook is read-only: its sheet "Calc" is not shown, because its first row alone passes what the grid holds, and a save would drop it.${NOTE}`,
+  );
+  // A later sheet cut at its first row: the sheets before it took the formulas.
+  assert.equal(
+    wb.readOnlyReason(model.sheets[0].truncated && { ...model, sheets: [{ ...calc, truncated: undefined }, more, plain] }),
+    `This workbook is read-only: its sheet "More" is not shown, because the sheets before it take all the formulas the grid holds, and a save would drop it.${NOTE}`,
   );
   // At the bound exactly (five formulas and one more), nothing is cut.
   const exact = reader.readWorkbook(bytes, "xlsx", { formulas: 6 });
@@ -123,7 +134,7 @@ test("formula text: the characters of all the formulas count against their own b
   assert.equal(sheet.cells.length, 2);
   assert.equal(
     sheet.truncated,
-    "This sheet is too large to edit here: only the first 2 of 5 rows are shown, because its formulas pass what the grid holds: at most 1,048,576 formulas and 20 characters of formula text for all the sheets of a workbook. The workbook is read-only, so the rows not shown stay in the file.",
+    "This sheet is too large to edit here: only the first 2 of 5 rows are shown, because its formulas pass what the grid holds for all the sheets of a workbook: at most 1,048,576 formulas, 20 characters of formula text, and 20,000,000 cells with each formula cell counted as 12. The workbook is read-only, so the rows not shown stay in the file.",
   );
   assert.equal(reader.readWorkbook(bytes, "xlsx", { formulaChars: 40 }).sheets[0].truncated, undefined);
 });
@@ -165,7 +176,7 @@ test("the grid's message: the reader counts it, and a file whose grid would pass
 });
 
 test("the grid's message, at the real bound: 9,000 cells of one 32,000-character text are refused in the reader, and the host is told as for its own check", async () => {
-  // 288,000,000 characters of grid for a 60 KB file, past MAX_POST_CHARS (1 KB under 256 MB).
+  // 288,000,000 characters of grid for a 42 KB file, past MAX_POST_CHARS (1 KB under 256 MB).
   const sst = `<sst ${NS}><si><t>${"x".repeat(32000)}</t></si></sst>`;
   const rows = Array.from({ length: 9000 }, (_, i) => `<row r="${i + 1}"><c r="A${i + 1}" t="s"><v>0</v></c></row>`).join("");
   const plain = book([["S", rows]]);

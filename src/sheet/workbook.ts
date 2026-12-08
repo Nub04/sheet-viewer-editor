@@ -449,6 +449,8 @@ export interface RowCap {
   rows: number;
   why: string;
   none: (usedRows: number) => string;
+  /** Said after the cells the sheets before take, when they count formula cells as more than one (see FORMULA_CELL_WEIGHT). */
+  cellsNote?: string;
 }
 
 /**
@@ -524,7 +526,7 @@ function gridSize(
       ? `the first ${countText(shownRows)} rows and ${countText(shownCols)} columns of ${countText(usedRows)} by ${countText(usedCols)}`
       : `the first ${countText(shownRows)} of ${countText(usedRows)} rows`;
   const why = byWorkbook
-    ? `the grid holds at most ${countText(MAX_WORKBOOK_CELLS)} cells for all the sheets of a workbook, and the sheets before this one take ${countText(MAX_WORKBOOK_CELLS - left)}`
+    ? `the grid holds at most ${countText(MAX_WORKBOOK_CELLS)} cells for all the sheets of a workbook, and the sheets before this one take ${countText(MAX_WORKBOOK_CELLS - left)}${cap?.cellsNote ?? ""}`
     : `the grid holds at most ${countText(MAX_SHEET_CELLS)} cells`;
   return {
     rows: shownRows,
@@ -533,6 +535,9 @@ function gridSize(
   };
 }
 
+/** Said with a cut workbook's reason: the grid works formulas out from the rows it shows. */
+const COMPUTED_NOTE = " Formulas that read cells not shown show results worked out from the cells shown, which may differ from the file's.";
+
 /**
  * Why the editor shows `model` read-only, or undefined when it can be edited. A workbook
  * with a sheet that shows only part of itself (see Sheet.truncated) cannot be saved, so it
@@ -540,13 +545,20 @@ function gridSize(
  */
 export function readOnlyReason(model: Model): string | undefined {
   const cut = model.sheets.find((s) => s.truncated);
-  if (!cut) return model.namesCut === undefined ? undefined : `This workbook is read-only: ${namesCutText(model)}, and a save would drop the rest.`;
-  // A cut sheet with no rows shows nothing: the sheets before it took every cell, row or formula the grid holds.
+  const names = model.namesCut === undefined ? "" : `${namesCutText(model)}, and a save would drop the rest`;
+  if (!cut) return names ? `This workbook is read-only: ${names}.` : undefined;
+  // Every bound passed is named: the names too when they were cut.
+  const also = names ? ` It also ${names.replace(/^it has /, "has ")}.` : "";
+  // A cut sheet with no rows shows nothing: the sheets before it took every cell, row or formula
+  // the grid holds, or its first row alone passes a bound (the reader says which).
   if (cut.cells.length === 0) {
+    if (/ of its first row alone pass /.test(cut.truncated!)) {
+      return `This workbook is read-only: its sheet "${cut.name}" is not shown, because its first row alone passes what the grid holds, and a save would drop it.${also}${COMPUTED_NOTE}`;
+    }
     const what = /at most [\d,]+ rows /.test(cut.truncated!) ? "rows" : / formulas /.test(cut.truncated!) ? "formulas" : "cells";
-    return `This workbook is read-only: its sheet "${cut.name}" is not shown, because the sheets before it take all the ${what} the grid holds, and a save would drop it.`;
+    return `This workbook is read-only: its sheet "${cut.name}" is not shown, because the sheets before it take all the ${what} the grid holds, and a save would drop it.${also}${COMPUTED_NOTE}`;
   }
-  return `This workbook is read-only: its sheet "${cut.name}" is too large to edit here. Only part of it is shown, and a save would drop the rest.`;
+  return `This workbook is read-only: its sheet "${cut.name}" is too large to edit here. Only part of it is shown, and a save would drop the rest.${also}${COMPUTED_NOTE}`;
 }
 
 /** "it has 100,001 defined names, more than the 100,000 the editor keeps": why `model`, which keeps fewer names than its file (see Model.namesCut), is read-only. */
@@ -567,6 +579,15 @@ function refuseTruncated(sheets: readonly Sheet[]): void {
   throw new Error(
     `Sheet Editor cannot save this workbook: the sheet "${shownText(cut.name, 80)}" is larger than the grid holds and only part of it is shown, so a save would drop the rest. The file was left unchanged.`,
   );
+}
+
+/** The rows and columns gridOf gives a sheet within `left` cells and `cap` (see gridSize), without building it. */
+export function gridShape(ws: XLSX.WorkSheet, data: (XLSX.CellObject | undefined)[][], left: number, cap?: RowCap): { rows: number; width: number } {
+  const ref = ws["!ref"];
+  if (!ref) return { rows: 0, width: 1 };
+  const end = XLSX.utils.decode_range(ref).e;
+  const { rows, width } = gridSize(data, end.r + 1, Math.max(1, end.c + 1), left, cap);
+  return { rows, width };
 }
 
 /**
@@ -1162,7 +1183,12 @@ export function backupBytes(model: Model): Uint8Array {
   const json = new TextEncoder().encode(
     // Defined names are saved too: a row or column move adjusts them, and the package still holds the old ones.
     // The moves too: they say where each cell the rewrite keeps (see KeptCells) is now.
-    JSON.stringify({ sheets: model.sheets.map((s) => ({ cells: s.cells, shifts: s.shifts ?? 0, moves: s.moves ?? [] })), names: model.names }),
+    // And what was cut (see readOnlyReason), so a restore keeps the workbook read-only whatever a later read gives.
+    JSON.stringify({
+      sheets: model.sheets.map((s) => ({ cells: s.cells, shifts: s.shifts ?? 0, moves: s.moves ?? [], ...(s.truncated !== undefined && { truncated: s.truncated }) })),
+      names: model.names,
+      ...(model.namesCut !== undefined && { namesCut: model.namesCut }),
+    }),
   );
   const out = new Uint8Array(BACKUP_HEADER_BYTES + json.length + source.bytes.length);
   out.set(BACKUP_MAGIC, 0);
@@ -1189,16 +1215,35 @@ export function backupParts(bytes: Uint8Array, fileType: FileType): { saved: unk
   return { saved, packageBytes: bytes.subarray(jsonEnd) };
 }
 
-/** The model of a backup's package (see backupParts) with the backup's grid on it. */
+/**
+ * The model of a backup's package (see backupParts) with the backup's grid on it. What was cut
+ * stays cut: a sheet the backup records as cut (see Sheet.truncated) keeps its notice even when
+ * the new read shows it whole, and a sheet the new read cuts takes no more of the backup's grid
+ * than the read shows (a backup from before the bound, or from a build with a higher one). The
+ * defined names likewise: no more than MAX_DEFINED_NAMES, and the count the backup records.
+ */
 export function restoredBackup(model: Model, saved: unknown): Model {
   const savedSheets = (saved as { sheets?: unknown })?.sheets;
   if (!Array.isArray(savedSheets) || savedSheets.length !== model.sheets.length) {
     throw new Error("This Sheet Editor backup does not match its file and cannot be restored.");
   }
-  savedSheets.forEach((entry: { cells?: unknown; shifts?: unknown; moves?: unknown }, i) => {
+  savedSheets.forEach((entry: { cells?: unknown; shifts?: unknown; moves?: unknown; truncated?: unknown }, i) => {
     if (!isGrid(entry?.cells)) throw new Error("This Sheet Editor backup is damaged and cannot be restored.");
     const sheet = model.sheets[i];
-    sheet.cells = entry.cells;
+    const recorded = typeof entry.truncated === "string" ? entry.truncated : undefined;
+    let cells = entry.cells;
+    if (sheet.truncated !== undefined && recorded === undefined) {
+      const rows = sheet.cells.length;
+      const width = sheet.cells[0]?.length ?? 0;
+      if (cells.length > rows || cells.some((row) => row.length > width)) cells = cells.slice(0, rows).map((row) => row.slice(0, width));
+    }
+    if (recorded !== undefined && sheet.truncated === undefined) sheet.truncated = recorded;
+    if (sheet.truncated !== undefined && cells.length !== sheet.cells.length) {
+      // The read's kept cells and formula caches are of another grid: none is taken past the backup's rows.
+      sheet.kept = undefined;
+      if (sheet.fc) for (const key of Object.keys(sheet.fc)) if (cellAt(key)[0] >= cells.length) delete sheet.fc[key];
+    }
+    sheet.cells = cells;
     if (typeof entry.shifts === "number" && entry.shifts > 0) sheet.shifts = entry.shifts;
     // Each logged move is one shift; a backup whose moves do not account for its shifts lost track of them.
     if (isMoves(entry.moves) && entry.moves.length === (sheet.shifts ?? 0)) {
@@ -1211,13 +1256,17 @@ export function restoredBackup(model: Model, saved: unknown): Model {
   });
   const names = (saved as { names?: unknown }).names;
   if (Array.isArray(names) && names.every((n) => typeof n?.Name === "string" && typeof n?.Ref === "string")) {
-    model.names = names.map((n: DefinedName) => {
+    model.names = names.slice(0, MAX_DEFINED_NAMES).map((n: DefinedName) => {
       const name: DefinedName = { Name: n.Name, Ref: n.Ref };
       if (typeof n.Sheet === "number") name.Sheet = n.Sheet;
       if (typeof n.Comment === "string") name.Comment = n.Comment;
       return name;
     });
+    if (names.length > MAX_DEFINED_NAMES) model.namesCut = Math.max(names.length, model.namesCut ?? 0);
   }
+  const namesCut = (saved as { namesCut?: unknown }).namesCut;
+  if (Number.isSafeInteger(namesCut) && (namesCut as number) > (model.names?.length ?? 0)) model.namesCut = Math.max(namesCut as number, model.namesCut ?? 0);
+  if (model.namesCut !== undefined && model.namesCut <= (model.names?.length ?? 0)) model.namesCut = undefined;
   return model;
 }
 
@@ -2370,9 +2419,27 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
       }
       return Formula.display(v);
     };
+    // In a workbook with a cut sheet the engine reads only the rows shown, so a formula over the
+    // rest would be worked out wrong: each formula writes the result the file stores instead,
+    // and one with none is refused.
+    const cut = model.sheets.some((s) => s.truncated !== undefined);
+    const stored = cut ? storedFallback(model) : undefined;
+    const unstored: string[] = [];
+    const valueOf = (raw: string, ri: number, ci: number) => {
+      if (!stored) return engine().value(si, ri, ci);
+      const v = stored(si, ri, ci, raw);
+      if (v === undefined) unstored.push(XLSX.utils.encode_cell({ r: ri, c: ci }));
+      return v;
+    };
     const cells = chosen.cells.map((row, ri) =>
-      row.map((raw, ci) => (formulas && Formula.isFormula(raw) && !asText?.has(`${ri}:${ci}`) ? shown(engine().value(si, ri, ci), ri, ci) : raw)),
+      row.map((raw, ci) => (formulas && Formula.isFormula(raw) && !asText?.has(`${ri}:${ci}`) ? shown(valueOf(raw, ri, ci), ri, ci) : raw)),
     );
+    if (unstored.length > 0) {
+      throw new Error(
+        `Sheet Editor cannot save the ${noun} "${shownText(chosen.name, 80)}" as .${target}: another sheet of this workbook is too large and only part of it is shown, so formulas cannot be worked out here, ` +
+          `and the file stores no result for ${unstored.length === 1 ? "the formula in" : "the formulas in"} ${cellList(unstored)}.`,
+      );
+    }
     const others = model.sheets.filter((_, i) => i !== si).map((s) => s.name);
     const runnable: string[] = [];
     const booleans: string[] = [];
