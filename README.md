@@ -324,9 +324,15 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
       raised the peak by 2,590 MB, kept 1,366 MB and stopped the host for 18
       seconds. Now the formula limits above bound them: such a file opens
       with its first 1,048,576 rows, read-only. At that limit a file of one
-      shared formula raised the peak by 946 MB, kept 396 MB and stopped the
-      host for 6.6 seconds (see "Bounds on what a file can make the extension
-      host hold").
+      shared formula raised the peak by 821 MB, kept 396 MB and stopped the
+      host for 7.6 seconds, through the whole open path (see "Bounds on what
+      a file can make the extension host hold").
+    - Formulas mixed with short cells: each formula counts as 12 cells
+      against the 20,000,000. At that bound, 666,666 rows of one shared
+      formula and 18 numbers raised the peak by 1,357 MB, kept 685 MB and
+      stopped the host for 5.6 seconds. The reader itself peaked at
+      2,989 MB on this file, close to its 3,072 MB limit, so it may be
+      refused by that limit instead.
     - A file of 243,000,000 characters of long text (27,000 cells of a
       9,006-character formula) raised the peak by 633 MB and kept 241 MB, and
       later was refused after it was read, by the bound on what the grid is
@@ -334,8 +340,12 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
       limit on formula text: 154 MB, 99 MB and 0.2 seconds.
     - Sheets of 1,000,000 rows of one formula, of 1,000,000 rows of four
       columns and of 880,000 rows of 20 columns of numbers raised the peak by
-      865 MB, 1,044 MB and 1,190 MB, and stopped the host for 3.3, 3.4 and 1.4
-      seconds.
+      956 MB, 427 MB and 1,096 MB, and stopped the host for 7.4, 0.8 and 2.3
+      seconds, through the whole open path.
+    - Date cells cost the most for each cell, because the grid is also sent
+      each date's serial number. 6,000,000 date cells (a 22 MB file) raised
+      the peak by 1,914 MB, kept 830 MB and stopped the host for 3.3 seconds;
+      8,000,000 are refused at the reply limit.
   - Before the library reads a workbook, the workbook is refused when a part
     unpacks to more than 512 MB, when its parts together unpack to more than
     1,024 MB, when a part does not hold the size its zip entry declares, and
@@ -430,20 +440,23 @@ Most of the extra time on the large sheets is the copy of the opened sheet from 
 
 ### Bounds on what a file can make the extension host hold (0.5.6)
 
-Each bound is counted in the process that reads the workbook, so a file past it costs the host what a file at it costs. Measured on one WSL2 machine with Node 26: the real reader on a generated file, then the host's part (checking the answer and unpacking the model) in a new process. "Peak" is how far that process's peak rose, "kept" what the open model held in heap and outside it after garbage collection, "stop" the time the host's thread was held. The largest real values come from the 835 files of the Apache POI project's spreadsheet test data (790 open).
+Each bound is counted in the process that reads the workbook, so a file past it costs the host what a file at it costs. Measured on one WSL2 machine with Node 26: the real reader on a generated file, then the host's whole open path in a new process. That path is checking and unpacking the reader's answer, building the grid's message and counting its characters (as the open does), and building it again and turning it into JSON (as the post to the grid does). "Peak" is how far that process's peak rose, "kept" what the open model held in heap and outside it after garbage collection, "stop" the time of those steps together, for which the host's thread is held. The largest real values come from the 835 files of the Apache POI project's spreadsheet test data (790 open).
 
 | Shape | Bound | At the bound: peak / kept / stop | Just under | Just past | Largest real value | Bound / real |
 |------|------:|------:|------:|------:|------:|------:|
-| Empty rows (one cell at the last row of each sheet) | 2,097,152 rows | 433 MB / 256 MB / 1.2 s | 2,000,000 rows: 441 / 244 MB / 1.0 s | 3 sheets: third not shown, 474 / 256 MB / 1.2 s | 65,536 rows | 32 |
-| One short shared formula a row | 1,048,576 formulas | 946 MB / 396 MB / 6.6 s | 1,000,000 rows open in full: 786 / 381 MB / 5.5 s | 1,100,000 rows: cut at 1,048,576, 832 / 324 MB / 5.6 s | 16,702 formulas | 63 |
-| A cross-sheet and an array formula a row | 1,048,576 formulas | 524,288 rows (the cut file below) | 500,000 rows: 715 / 320 MB / 4.7 s | 540,000 rows: cut at 524,288, 725 / 292 MB / 4.6 s | 16,702 formulas | 63 |
-| Long unique formulas (about 215 characters) | 100,000,000 characters | 464,995 rows (the cut file below) | 400,000 rows: 422 / 241 MB / 1.9 s | 480,000 rows: cut at 464,995, 435 / 242 MB / 2.6 s | 1,962,586 characters | 51 |
-| Defined names | 100,000 names | 38 MB / 18 MB / 58 ms | 99,000: 37 / 17 MB / 65 ms | 100,001: first 100,000 kept, read-only, 43 / 18 MB / 70 ms | 5,529 names | 18 |
-| Grid message (one 32,000-character text in many cells) | 268,434,432 characters | | 8,300 cells open: 2 / 1 MB / 4 ms | 8,400 cells: refused in the reader, nothing sent | | |
+| Empty rows (one cell at the last row of each sheet) | 2,097,152 rows | 432 MB / 256 MB / 1.1 s | 2,000,000 rows: 443 / 244 MB / 0.9 s | 3 sheets: third not shown, 437 / 256 MB / 1.2 s | 65,536 rows | 32 |
+| One short shared formula a row | 1,048,576 formulas | 821 MB / 396 MB / 7.6 s | 1,000,000 rows open in full: 956 / 381 MB / 7.4 s | 1,100,000 rows: cut at 1,048,576, 989 / 324 MB / 6.2 s | 16,702 formulas | 63 |
+| A cross-sheet and an array formula a row | 1,048,576 formulas | 524,288 rows (the cut file below) | 500,000 rows: 919 / 320 MB / 5.4 s | 540,000 rows: cut at 524,288, 899 / 292 MB / 5.7 s | 16,702 formulas | 63 |
+| Long unique formulas (about 215 characters) | 100,000,000 characters | 464,995 rows (the cut file below) | 400,000 rows: 852 / 241 MB / 2.6 s | 480,000 rows: cut at 464,995, 886 / 242 MB / 2.8 s | 1,962,586 characters | 51 |
+| A shared formula and 18 numbers a row (a formula counts as 12 cells) | 20,000,000 cells | 666,666 rows: 1,357 MB / 685 MB / 5.6 s | 600,000 rows: 1,240 / 621 MB / 5.3 s | 700,000 rows: not measured, the reader passed the 3 GB the measurement allows | | |
+| Defined names | 100,000 names | 37 MB / 18 MB / 58 ms | 99,000: 37 / 17 MB / 63 ms | 100,001: first 100,000 kept, read-only, 38 / 18 MB / 61 ms | 5,529 names | 18 |
+| Grid message (one 32,000-character text in many cells) | 268,434,432 characters | | 8,300 cells open: 541 / 1 MB / 0.6 s | 8,400 cells: refused in the reader, nothing sent | | |
+
+1,000,000 rows of a shared formula and 8 numbers, also at the cell bound, cost 1,394 MB / 646 MB / 6.9 s. In the formula rows most of the stop is taking in the reader's answer: on the 1,048,576-formula file, V8's deserialize took about 2.2 s, the check of the answer's shape about 0.8 s and building the model about 1.5 s, against 0.8 s to count the grid's message and 1.1 s to build it again and turn it into JSON.
 
 None of the 835 files is cut by these bounds, and each opens with the same sheets, cells, names and read-only state as before them (compared by a hash of each).
 
-Shapes that needed no new bound, with their cost now (the same as before): a dimension of the whole sheet with two cells (the 20,000,000-cell cap) 324 to 329 MB peak, 305 MB kept, 1.1 s; 5,000 sheets 14 MB, 4 MB, 19 ms (65,535 sheets is the cap); 100,000 merged ranges, which are not sent, nothing; one long shared text in many cells, sent once, about 1 MB until the grid message bound. Before 0.5.6's bounds, the empty-row shape cost the host 128 MB kept for each full sheet, up to 20 sheets by the cell cap (about 2,560 MB, not run at that size; 4 sheets measured 1,015 MB peak and 512 MB kept), and formula cells were bounded only by the reader's memory (4,000,000 rows: 2,590 MB peak, 1,366 MB kept, 18 s). The worst short-cell case, 20,000,000 cells with long texts just under the reply limit, raised the peak by 1,466 MB and kept 1,012 MB; every formula case at its bound costs less.
+Shapes that needed no new bound, with their cost now (the same as before): a dimension of the whole sheet with two cells (the 20,000,000-cell cap) 324 to 329 MB peak, 305 MB kept, 1.1 s; 5,000 sheets 14 MB, 4 MB, 19 ms (65,535 sheets is the cap); 100,000 merged ranges, which are not sent, nothing; one long shared text in many cells, sent once, about 1 MB until the grid message bound. Before 0.5.6's bounds, the empty-row shape cost the host 128 MB kept for each full sheet, up to 20 sheets by the cell cap (about 2,560 MB, not run at that size; 4 sheets measured 1,015 MB peak and 512 MB kept), and formula cells were bounded only by the reader's memory (4,000,000 rows: 2,590 MB peak, 1,366 MB kept, 18 s). The worst short-cell case measured for 0.5.5, 20,000,000 cells with long texts just under the reply limit, raised the peak by 1,466 MB and kept 1,012 MB in the host's unpack alone; through the whole path, 880,000 rows of 20 numbers (17,600,000 cells) raised it by 1,096 MB and kept 762 MB. Each formula case at its bound keeps less than either and peaks below 1,466 MB. Date cells cost more, because the grid is also sent each date's value: 2,000,000 date cells 839 MB / 277 MB / 1.0 s, 6,000,000 1,914 MB / 830 MB / 3.3 s, and 8,000,000 are refused at the reply limit.
 
 ### Memory over a working day (0.5.6)
 
@@ -452,15 +465,16 @@ Shapes that needed no new bound, with their cost now (the same as before): a dim
 | | Before the idle release | With it |
 |------|------:|------:|
 | JS heap after activation | 5.0 MB | 5.1 MB |
-| JS heap after the first round | 10.9 MB | 10.9 MB |
-| JS heap after 200 rounds | 12.9 MB | 13.0 MB |
-| JS heap after 200 rounds, each followed by an idle gap | 12.9 MB | 10.8 MB |
+| JS heap after the first round | 10.9 MB | 11.0 MB |
+| JS heap after 200 rounds | 12.9 MB | 13.1 MB |
+| JS heap after 200 rounds, each followed by an idle gap | 12.9 MB | 10.9 MB |
+| JS heap after 200 rounds, notifications left up | | 13.3 MB |
 | External memory after the idle gap | 3.9 MB | 3.3 MB |
-| Opening the `.csv` (median of the rounds) | 2.0 ms | 2.0 ms, or 8.7 ms after a release |
+| Opening the `.csv` (median of the rounds) | 2.0 ms | 1.4 ms, or 9.1 ms after a release |
 
-No measure grew round after round: the heap's trend was 0.0025 MB a round, against a threshold of 0.02, and every count stayed flat (no reader process, watcher, listener or document left behind). In five further runs of 50 rounds with idle gaps, the heap at the end was 11.77 to 12.46 MB before the idle release and 10.49 to 10.50 MB with it, so its gain is larger than the spread between runs.
+The column before the idle release was measured with the first version of the soak, which made a provider for each file; the column with it, on the final code with the soak described here. No measure grew round after round: the heap's trend was 0.0027 MB a round, 0.0023 with idle gaps and 0.0036 with notifications left up, against a threshold of 0.02, and every count stayed flat (no reader process, watcher, listener or document left behind). With notifications left up, the soak first found each "Undo save" offer of a closed Word preview holding that preview, about 24 KB a save of the soak's small `.docx` (the heap reached 15.8 MB after 200 rounds, a trend of 0.016 a round); the offer now holds only the file's name and a handle the preview empties when it closes. In five further runs of 50 rounds with idle gaps, the heap at the end was 11.77 to 12.46 MB before the idle release and 10.49 to 10.50 MB with it, so its gain is larger than the spread between runs.
 
-The code loaded on first use (SheetJS in `workbook.js`, the Word editor and the PowerPoint controller) is now given back 5 to 10 minutes after the last file that needs it is closed, and loaded again by the next one: about 7 ms for `workbook.js`. It is kept while any sheet document lives (unsaved, saving, backing up or reloading), while a file is read, while a Word preview is open or a save of it runs, and while a deck preview is open. The PowerPoint controller is also kept once PowerPoint has exported a deck in the session, because its slide images are reused when a deck opens again. After a release its functions are collected, but about 2.35 MB of heap stays until V8 runs a collection that reduces memory; writing a heap snapshot runs one, so a snapshot shows none of it. Loading `workbook.js` again takes about 7 ms while that copy is there, about 16 ms once it is gone, and about 35 ms in a new process.
+The code loaded on first use (SheetJS in `workbook.js`, the Word editor and the PowerPoint controller) is now given back 5 to 10 minutes after the last file that needs it is closed, and loaded again by the next one: about 8 to 21 ms for `workbook.js` (see below). It is kept while any sheet document lives (unsaved, saving, backing up or reloading), while a file is read, while a Word preview is open or a save of it runs, and while a deck preview is open. The PowerPoint controller is also kept once PowerPoint has exported a deck in the session, because its slide images are reused when a deck opens again. After a release its functions are collected, but about 3.1 MB of heap stays until V8 runs a collection that reduces memory; writing a heap snapshot runs one, so a snapshot shows none of it. Loading `workbook.js` again takes about 8 ms while that copy is there, about 21 ms once it is gone, and about 35 ms in a new process.
 
 What the soak cannot see: the webviews, VS Code's own processes, the reader's child process (only counted), and the Windows-only paths (PowerShell and PowerPoint). Those are measured in real VS Code on Windows. Notifications are answered at once, or with `--pending-replies` left up for the whole run, but never answered late; a late answer after a release is covered by the tests. One provider of each kind runs the whole day, as in VS Code, but what VS Code's own objects hold of them (tabs, the extension's context) is not modelled. With `--plant-leak` the self-check plants 100 KB of heap and one file watcher with a listener a round, and requires all three to be found growing.
 

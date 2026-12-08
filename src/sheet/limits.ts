@@ -147,7 +147,10 @@ export const READ_TIME_MS = 120_000;
  * limit, 1,466 MB, 1,012 MB and 1.7 s (with 1,230 characters, refused here). Formula cells cost
  * more; MAX_WORKBOOK_FORMULAS and MAX_FORMULA_CHARS bound them. Before those, only the heap
  * limit did: 4,000,000 rows of a short shared formula (an 18 MB file) 2,590 MB, 1,366 MB and
- * 18 s; at MAX_WORKBOOK_FORMULAS, 1,048,576 rows of it 946 MB, 396 MB and 6.6 s.
+ * 18 s; at MAX_WORKBOOK_FORMULAS, 1,048,576 rows of it 821 MB, 396 MB and 7.6 s through the
+ * host's whole open path (taking in the answer, then building, counting and serializing the
+ * grid's message). Date cells cost the most for each cell (their values are sent too):
+ * 6,000,000 of them, under this limit, 1,914 MB, 830 MB and 3.3 s on that path.
  */
 export const READ_REPLY_MB = 256;
 
