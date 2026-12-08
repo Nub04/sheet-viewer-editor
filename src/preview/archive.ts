@@ -229,15 +229,28 @@ function cString(bytes: Uint8Array, off: number, len: number): string {
   return new TextDecoder("utf-8").decode(bytes.subarray(off, end));
 }
 
-/** Tar numeric field: octal text, or base-256 when the high bit is set. */
+/**
+ * Tar numeric field: octal digits, or base-256 when the high bit is set (GNU), 0 when empty.
+ * NaN for anything else: a sign or another character, a negative base-256 number, or a
+ * value past 2^53, which a number here cannot hold exactly.
+ */
 function tarNumber(bytes: Uint8Array, off: number, len: number): number {
   if (bytes[off] & 0x80) {
+    // 0x80 starts a positive number; 0xff a negative one, and any other leading byte one past 2^88.
+    if (bytes[off] !== 0x80) return NaN;
     let v = 0;
     for (let i = off + 1; i < off + len; i++) v = v * 256 + bytes[i];
-    return v;
+    return Number.isSafeInteger(v) ? v : NaN;
   }
   const s = cString(bytes, off, len).trim();
-  return (s && parseInt(s, 8)) || 0;
+  if (!s) return 0;
+  return /^[0-7]+$/.test(s) ? parseInt(s, 8) : NaN;
+}
+
+/** A PAX size: decimal digits only, as the format writes it; NaN for anything else. */
+function paxNumber(s: string): number {
+  const v = /^[0-9]+$/.test(s) ? Number(s) : NaN;
+  return Number.isSafeInteger(v) ? v : NaN;
 }
 
 /**
@@ -295,6 +308,10 @@ class TarArchive extends BaseArchive {
       const type = String.fromCharCode(b[off + 156] || 0x30);
       const dataStart = off + 512;
       const next = dataStart + Math.ceil(size / 512) * 512;
+      // A damaged header ends the listing, with the entries before it, as the end of the file does:
+      // a size tar does not write (next is NaN), a next header that is not past this one, or data
+      // that leaves the file. Without this a negative size read the same header for ever.
+      if (!(next > off) || dataStart + size > b.length) break;
       if (type === "L") {
         // GNU long name for the next entry
         longName = cString(b, dataStart, size);
@@ -318,10 +335,12 @@ class TarArchive extends BaseArchive {
       }
       if (longName !== undefined) name = longName;
       if (pax.path) name = pax.path;
-      const mtime = tarNumber(b, off + 136, 12) * 1000;
+      const mtime = (tarNumber(b, off + 136, 12) || 0) * 1000;
+      const paxSize = pax.size ? paxNumber(pax.size) : size;
+      if (Number.isNaN(paxSize)) break;
       const entry: ArchiveEntry = {
         path: name,
-        size: pax.size ? Number(pax.size) : size,
+        size: paxSize,
         mtime,
         dir: type === "5" || name.endsWith("/"),
       };

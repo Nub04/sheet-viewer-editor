@@ -89,6 +89,106 @@ test("parsePax reads every record and stops at a malformed one", () => {
   assert.deepEqual(parsePax(enc.encode("99 path=short\n")), {});
 });
 
+// ---------------------------------------------------------------- damaged tar headers
+
+/** A tar header whose size field holds `field` as it is: text, or bytes for base-256. */
+function rawHeader(name, field, type = "0") {
+  const h = tarHeader(name, 0, type);
+  h.fill(0, 124, 136);
+  h.set(typeof field === "string" ? enc.encode(field) : field, 124);
+  return h;
+}
+
+function joined(...parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+/** A good entry, `bad`, then another good entry and the end blocks. */
+const around = (...bad) => joined(tarHeader("a.txt", 2), padded(enc.encode("aa")), ...bad, tarHeader("c.txt", 2), padded(enc.encode("cc")), new Uint8Array(1024));
+
+/** Lists `bytes` in a child process held to 96 MB and 10 s: a reader that never returns is stopped. */
+function listInChild(bytes) {
+  const { spawnSync } = require("child_process");
+  const r = spawnSync(process.execPath, ["--max-old-space-size=96", require.resolve("./helpers/tar-list-child.js")], {
+    input: Buffer.from(bytes).toString("base64"),
+    timeout: 10_000,
+    encoding: "utf8",
+  });
+  assert.equal(r.signal, null, `the listing did not end (${r.signal})`);
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+
+test("a tar header with a negative size ends the listing at once (GNU long name, PAX header, file)", () => {
+  for (const type of ["L", "x", "0"]) {
+    // The scan's 1,024 bytes: one header whose size field is "-1000" (octal -512), then zeros.
+    const bytes = joined(rawHeader("evil.txt", "-1000      ", type), new Uint8Array(512));
+    assert.equal(bytes.length, 1024);
+    const { entries, ms } = listInChild(bytes);
+    assert.deepEqual(entries, [], type);
+    assert.ok(ms < 2000, `${type}: ${ms} ms`);
+  }
+});
+
+test("a GNU long name whose size leaves the file ends the listing at once", () => {
+  // No NUL after it either: the name would be read up to the size, past the end of the bytes.
+  const { entries, ms } = listInChild(joined(tarHeader("a.txt", 2), padded(enc.encode("aa")), rawHeader("././@LongLink", "77777777777", "L"), new Uint8Array(512).fill(0x78)));
+  assert.deepEqual(entries.map((e) => e.path), ["a.txt"]);
+  assert.ok(ms < 2000, `${ms} ms`);
+});
+
+test("a size field tar does not write ends the listing, with the entries before it", async () => {
+  const fields = {
+    sign: "+0000000002",
+    "other digit": "00000000009",
+    "trailing letter": "0000000002x",
+    "negative base-256": Uint8Array.of(0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe),
+    "base-256 past 2^88": Uint8Array.of(0x81, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2),
+    "base-256 past 2^53": Uint8Array.of(0x80, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 1),
+  };
+  for (const [what, field] of Object.entries(fields)) {
+    const a = await open("tar", around(rawHeader("b.txt", field), padded(enc.encode("bb"))));
+    assert.deepEqual((await a.list()).map((e) => e.path), ["a.txt"], what);
+  }
+});
+
+test("a modification time tar does not write is listed as none", async () => {
+  const h = tarHeader("b.txt", 2);
+  // Base-256 past 2^53, which a number here cannot hold exactly.
+  h.set(Uint8Array.of(0x80, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 1), 136);
+  const a = await open("tar", around(h, padded(enc.encode("bb"))));
+  assert.deepEqual((await a.list()).map((e) => [e.path, e.mtime]), [["a.txt", 1700000000000], ["b.txt", 0], ["c.txt", 1700000000000]]);
+});
+
+test("a base-256 size tar writes is read", async () => {
+  const a = await open("tar", around(rawHeader("b.txt", Uint8Array.of(0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2)), padded(enc.encode("bb"))));
+  assert.deepEqual((await a.list()).map((e) => [e.path, e.size]), [["a.txt", 2], ["b.txt", 2], ["c.txt", 2]]);
+  assert.equal(new TextDecoder().decode(await a.read("b.txt")), "bb");
+});
+
+test("a PAX size that is not a whole number of bytes ends the listing, with the entries before it", async () => {
+  for (const size of ["-5", "1e3", "abc", "Infinity", "2.5", "99999999999999999999"]) {
+    const pax = enc.encode(paxRecord("size", size));
+    const a = await open("tar", around(tarHeader("PaxHeader/b", pax.length, "x"), padded(pax), tarHeader("b.txt", 2), padded(enc.encode("bb"))));
+    assert.deepEqual((await a.list()).map((e) => e.path), ["a.txt"], size);
+  }
+  // A PAX size in digits still gives the entry's size.
+  const pax = enc.encode(paxRecord("size", "2"));
+  const a = await open("tar", around(tarHeader("PaxHeader/b", pax.length, "x"), padded(pax), tarHeader("b.txt", 2), padded(enc.encode("bb"))));
+  assert.deepEqual((await a.list()).map((e) => [e.path, e.size]), [["a.txt", 2], ["b.txt", 2], ["c.txt", 2]]);
+});
+
+test("an entry whose data leaves the file ends the listing, with the entries before it", async () => {
+  const a = await open("tar", joined(tarHeader("a.txt", 2), padded(enc.encode("aa")), tarHeader("b.txt", 4096), new Uint8Array(512)));
+  assert.deepEqual((await a.list()).map((e) => e.path), ["a.txt"]);
+});
+
 test("GNU long-link headers are not listed as entries", async () => {
   const bytes = tar([
     { name: "././@LongLink", type: "K", data: "a/very/long/link/target\0" },
