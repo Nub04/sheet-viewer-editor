@@ -257,17 +257,21 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     in the last row of 20 sheets made the extension host hold 20,000,000 empty
     rows.
   - All the sheets of a workbook together show at most 1,048,576 formulas and
-    100,000,000 characters of formula text. The sheet whose formulas pass
-    either shows the rows before the row that passes it and says so above the
-    grid, the sheets after it show nothing (a sheet without formulas still
-    shows), and the workbook is read-only, as above. A sheet of 1,000,000 rows
-    of one formula opens in full.
+    100,000,000 characters of formula text, and each formula cell counts as 12
+    cells against the 20,000,000 cells above (a formula cell costs the
+    extension host about as much as twelve short cells). The sheet whose
+    formulas pass one of these shows the rows before the row that passes it
+    and says so above the grid, each sheet after it shows what is left of the
+    bounds (one without formulas shows as long as cells and rows are left),
+    and the workbook is read-only, as above. A sheet of 1,000,000 rows of a
+    number and one formula opens in full.
   - A workbook opens with at most 100,000 defined names. One with more keeps
     the first 100,000, says so, and is read-only, since a save would drop the
     rest.
   - The process that reads a workbook counts these, and the size of the
     grid's message (below), before it sends anything back, so the extension
-    host never takes in more. What they cost the host at the bound is
+    host never takes in more of what they count. What they cost the host at
+    the bound is
     measured under "Bounds on what a file can make the extension host hold"
     below.
   - A `.mat` variable of more than 20,000,000 cells is shown read-only, and a
@@ -348,7 +352,8 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     own lower limits. A `.zip` that is only listed is not affected. Extract
     skips a file of a `.zip`, `.7z` or `.rar` that needs more than 512 MB to
     read, writes the rest, and its message names what it skipped (each name cut
-    to 80 characters, with control and direction characters shown as "?"). A
+    to 80 characters, with control and direction characters shown as "?", as
+    are the zero-width space and the tag characters some emoji flags use). A
     `.7z` or `.rar` file found larger than 512 MB as it is read, though listed
     smaller, is skipped the same way.
     Extract reads a `.zip` in batches of up to 64 MB of files (a file larger
@@ -381,7 +386,9 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     shown again, a reload); it then takes no edits, and comes back when an undo
     or redo makes it fit. A backup VS Code takes while a grid is hidden as too
     large cannot be restored here: it is refused as too large to show, and the
-    file on disk is unchanged. The previews of other files (archives, Word,
+    file on disk is unchanged. The process that reads the workbook counts the
+    message as the extension host would build it, so it can refuse a backup
+    the host itself would just have taken. The previews of other files (archives, Word,
     PowerPoint) are held to the same bound, with their bytes counted as VS Code
     sends them.
 - **Extract** skips any file that would be written through a symbolic link
@@ -453,9 +460,9 @@ Shapes that needed no new bound, with their cost now (the same as before): a dim
 
 No measure grew round after round: the heap's trend was 0.0025 MB a round, against a threshold of 0.02, and every count stayed flat (no reader process, watcher, listener or document left behind). In five further runs of 50 rounds with idle gaps, the heap at the end was 11.77 to 12.46 MB before the idle release and 10.49 to 10.50 MB with it, so its gain is larger than the spread between runs.
 
-The code loaded on first use (SheetJS in `workbook.js`, the Word editor and the PowerPoint controller) is now given back 5 to 10 minutes after the last file that needs it is closed, and loaded again by the next one: about 7 ms for `workbook.js`. It is kept while any sheet document lives (unsaved, saving, backing up or reloading), while a file is read, while a Word preview is open or a save of it runs, and while a deck preview is open. The PowerPoint controller is also kept once PowerPoint has exported a deck in the session, because its slide images are reused when a deck opens again. After a release and garbage collection, a heap snapshot holds none of SheetJS's functions or source: V8's compilation cache did not keep a copy here.
+The code loaded on first use (SheetJS in `workbook.js`, the Word editor and the PowerPoint controller) is now given back 5 to 10 minutes after the last file that needs it is closed, and loaded again by the next one: about 7 ms for `workbook.js`. It is kept while any sheet document lives (unsaved, saving, backing up or reloading), while a file is read, while a Word preview is open or a save of it runs, and while a deck preview is open. The PowerPoint controller is also kept once PowerPoint has exported a deck in the session, because its slide images are reused when a deck opens again. After a release its functions are collected, but about 2.35 MB of heap stays until V8 runs a collection that reduces memory; writing a heap snapshot runs one, so a snapshot shows none of it. Loading `workbook.js` again takes about 7 ms while that copy is there, about 16 ms once it is gone, and about 35 ms in a new process.
 
-What the soak cannot see: the webviews, VS Code's own processes, the reader's child process (only counted), and the Windows-only paths (PowerShell and PowerPoint). Those are measured in real VS Code on Windows.
+What the soak cannot see: the webviews, VS Code's own processes, the reader's child process (only counted), and the Windows-only paths (PowerShell and PowerPoint). Those are measured in real VS Code on Windows. Notifications are answered at once, or with `--pending-replies` left up for the whole run, but never answered late; a late answer after a release is covered by the tests. One provider of each kind runs the whole day, as in VS Code, but what VS Code's own objects hold of them (tabs, the extension's context) is not modelled. With `--plant-leak` the self-check plants 100 KB of heap and one file watcher with a listener a round, and requires all three to be found growing.
 
 ## Building from source
 

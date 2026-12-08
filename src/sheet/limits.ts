@@ -28,7 +28,7 @@ export const MAX_WORKBOOK_CELLS = 20_000_000;
  * the cells are, and filled the same way: the sheet that passes it shows its first rows, the
  * sheets after it none, and the workbook is read-only. The cell caps count a row as its width,
  * so before this a file of one cell at the last row of 20 sheets made the host hold 20,000,000
- * empty rows (about 2.4 GB). It is two of Excel's sheets of 1,048,576 rows; the largest real
+ * empty rows (about 2,560 MB, from the 128 MB measured for each full sheet). It is two of Excel's sheets of 1,048,576 rows; the largest real
  * workbook of the test corpus has 65,536 rows in all, 32 times fewer. Measured figures at the
  * bound are in the readme ("Bounds on what a file can make the extension host hold").
  */
@@ -36,9 +36,10 @@ export const MAX_WORKBOOK_ROWS = 2_097_152;
 
 /**
  * Most formula cells, and most characters of formula text, all the sheets of one workbook show
- * together, counted in the reader. The sheet whose formulas pass either shows the rows before
- * the row that passes it, the sheets after it show none (a sheet without formulas still shows),
- * and the workbook is read-only. A formula cell costs the host far more than a short cell: its
+ * together, counted in the reader; each formula cell also counts as FORMULA_CELL_WEIGHT cells
+ * against MAX_WORKBOOK_CELLS. The sheet whose formulas pass one of these shows the rows before
+ * the row that passes it, each sheet after it shows what is left of the bounds (one without
+ * formulas shows as long as cells and rows are left), and the workbook is read-only. A formula cell costs the host far more than a short cell: its
  * text, its cached value and its formula text are kept, so before this only the reader's heap
  * limit bounded them, and 4,000,000 rows of a short shared formula raised the host's peak by
  * 2,590 MB and stopped it for 18 s. The count bounds the host's cost per cell; the text bounds
