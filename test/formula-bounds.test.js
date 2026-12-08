@@ -114,3 +114,111 @@ test("every function that takes a wildcard criterion uses it: COUNTIF, SUMIF, AV
   const e = engineOver(rows);
   assert.deepEqual([2, 3, 4, 5, 6, 7, 8, 9].map((c) => shown(e, 0, c)), ["4", "3", "4", "3", "8", "3", "1", "1"]);
 });
+
+// ------------------------------------------------------------------ ranges past the used area
+
+/** The sheets as they are, or with `pad` every row filled out to pad cells with empty ones and, with
+ * `rows`, as many rows added: then every range lies inside the used area. A whole column (A:B) takes
+ * its rows from the sheet's row count, so a book with whole columns is padded in its rows' length only. */
+function bookOf(sheets, pad, rows) {
+  return sheets.map(({ name, cells }) => {
+    if (!pad) return { name, cells: cells.map((r) => r.slice()) };
+    const out = Array.from({ length: rows ? Math.max(pad, cells.length) : cells.length }, (_, r) => {
+      const row = (cells[r] || []).slice();
+      while (row.length < pad) row.push("");
+      return row;
+    });
+    return { name, cells: out };
+  });
+}
+
+test("a walk that skips the cells past the used area gives what a walk of every cell gives, over 3,000 generated formulas", () => {
+  const rand = seeded(42);
+  const int = (n) => Math.floor(rand() * n);
+  const any = (xs) => xs[int(xs.length)];
+  // Cells: numbers, texts, empty, TRUE, errors, a name with a stored result, one without.
+  const cell = () => any(["1", "2", "5", "-3", "0.5", "a", "apple", "b", "", "", "", "TRUE", "FALSE", "=1/0", "=NA()", "=Rate*2", "=Nope*2", "=1+1"]);
+  // In a round with whole columns, every sheet has 24 rows, most of them short or empty.
+  let whole = false;
+  const sheetOf = (name) => ({ name, cells: Array.from({ length: whole ? 24 : 1 + int(6) }, (_, r) => Array.from({ length: whole && r > 5 ? int(2) : int(6) }, cell)) });
+  const col = (c) => String.fromCharCode(65 + c);
+  const range = (sheet) => {
+    const r1 = int(8), c1 = int(6), r2 = r1 + int(9), c2 = c1 + int(4);
+    const p = sheet ? sheet + "!" : "";
+    return whole && rand() < 0.3 ? `${p}${col(c1)}:${col(c2)}` : `${p}${col(c1)}${r1 + 1}:${col(c2)}${r2 + 1}`;
+  };
+  // A range of the same shape as `g` ("A2:C5"), somewhere else.
+  const like = (g, sheet) => {
+    const m = /([A-Z])(\d+):([A-Z])(\d+)$/.exec(g);
+    if (!m) return g;
+    const r1 = int(8) + 1, c1 = int(6);
+    return `${sheet ? sheet + "!" : ""}${col(c1)}${r1}:${col(c1 + m[3].charCodeAt(0) - m[1].charCodeAt(0))}${r1 + Number(m[4]) - Number(m[2])}`;
+  };
+  const crit = () => any(['""', '"<>"', '"<>a"', '">1"', '"a*"', '"="', "0", "1", '"<>5"', "TRUE"]);
+  const sh = () => (rand() < 0.3 ? "T" : rand() < 0.5 ? "S" : "");
+  const forms = [
+    () => `=SUM(${range(sh())})`, () => `=COUNT(${range(sh())})`, () => `=COUNTA(${range(sh())})`,
+    () => `=COUNTBLANK(${range(sh())},${range(sh())})`, () => `=CONCAT(${range(sh())})`,
+    () => `=TEXTJOIN(",",${any(["TRUE", "FALSE"])},${range(sh())},"x",${range(sh())})`, () => `=TEXTJOIN("",FALSE,${range(sh())})`,
+    () => `=AND(${range(sh())})`, () => `=OR(${range(sh())})`, () => `=XOR(${range(sh())})`,
+    () => `=COUNTIF(${range(sh())},${crit()})`,
+    () => { const g = range(sh()); return `=SUMIF(${g},${crit()},${like(g, sh())})`; },
+    () => { const g = range(sh()); return `=AVERAGEIF(${g},${crit()},${like(g, sh())})`; },
+    () => { const g = range(sh()); return `=COUNTIFS(${g},${crit()},${like(g, sh())},${crit()})`; },
+    () => { const g = range(sh()); return `=SUMIFS(${g},${like(g, sh())},${crit()},${like(g, sh())},${crit()})`; },
+    () => { const g = range(sh()); return `=SUMPRODUCT(${g},${like(g, sh())})`; },
+    () => `=MATCH(${any(["1", "5", '"a"', '"a*"', "TRUE"])},${range(sh())},${any(["0", "1", "-1"])})`,
+    () => `=VLOOKUP(${any(["1", "5", '"a"', '"apple"'])},${range(sh())},${1 + int(3)},${any(["TRUE", "FALSE"])})`,
+    () => `=HLOOKUP(${any(["1", "5", '"a"'])},${range(sh())},${1 + int(3)},${any(["TRUE", "FALSE"])})`,
+    () => `=ROWS(${range(sh())})*100+COLUMNS(${range(sh())})`, () => `=INDEX(${range(sh())},${1 + int(4)},${1 + int(3)})`,
+    () => `=MAX(${range(sh())})-MIN(${range(sh())})`, () => `=LARGE(${range(sh())},1)`,
+  ];
+  const fails = [];
+  for (let round = 0; round < 30; round++) {
+    whole = round % 3 === 2;
+    const S = sheetOf("S"), T = sheetOf("T");
+    const F = { name: "F", cells: Array.from({ length: 100 }, () => [any(forms)()]) };
+    // Formulas on S too, which ranges read.
+    for (let i = 0; i < 4; i++) { const r = int(S.cells.length); S.cells[r][int(3)] = any(forms)(); }
+    const stored = (sheets) => (si, r, c, rw) => (rw === "=Rate*2" ? 0.4 : undefined);
+    const plain = bookOf([S, T, F]), padded = bookOf([S, T, F], 24, !whole);
+    const a = Formula.createEngine(plain, { fallback: stored(plain) }), b = Formula.createEngine(padded, { fallback: stored(padded) });
+    const see = (e, si, r, c) => { const v = e.value(si, r, c); return `${Formula.display(v)}:${v instanceof Formula.XlErr ? "err" : typeof v}:${e.isStored(si, r, c)}`; };
+    for (let r = 0; r < 100; r++) {
+      const x = see(a, 2, r, 0), y = see(b, 2, r, 0);
+      if (x !== y) fails.push(`${F.cells[r][0]}: ${x} (padded: ${y})`);
+    }
+  }
+  assert.deepEqual(fails, []);
+});
+
+/** Works out `read` in a child process held to 256 MB and `seconds`: a formula that never ends is stopped. */
+function inChild(job, seconds = 20) {
+  const { spawnSync } = require("child_process");
+  const r = spawnSync(process.execPath, ["--max-old-space-size=256", require.resolve("./helpers/formula-child.js")], { input: JSON.stringify(job), timeout: seconds * 1000, encoding: "utf8" });
+  assert.equal(r.signal, null, `the formulas did not end in ${seconds} s (${r.signal})`);
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+
+test("a range far past the used area is walked over the used area only", () => {
+  const forms = ["=SUM(S!A1:A20000000)", "=COUNTBLANK(S!A1:XFD1048576)", "=MATCH(1,S!A1:A20000000,0)", '=COUNTIF(S!B1:B20000000,"")', "=SUMPRODUCT(S!A1:A20000000,S!A1:A20000000)", '=TEXTJOIN(",",TRUE,S!A1:XFD1048576)', '=MATCH("a",S!A1:XFD1048576,0)', "=ROWS(S!A1:XFD1048576)"];
+  const { shown, ms } = inChild({ sheets: [{ name: "S", cells: [["1", "a"]] }, { name: "F", cells: [forms] }], read: forms.map((_, c) => [1, 0, c]) });
+  assert.deepEqual(shown, ["1", String(1048576 * 16384 - 2), "1", "19999999", "1", "1,a", "2", "1048576"]);
+  assert.ok(ms < 500, `${ms} ms`);
+});
+
+test("ranges on sheets of other shapes are walked over what each holds, not the box around both", () => {
+  // One row 16,384 wide and 100,000 rows of one column: about 116,000 positions, not 1,638,400,000.
+  const both = ['=SUMIF(W!A1:XFD100000,">0",L!A1:XFD100000)', "=SUMPRODUCT(W!A1:XFD100000,L!A1:XFD100000)", '=COUNTIFS(W!A1:XFD100000,"",L!A1:XFD100000,"")'];
+  const { shown, ms } = inChild({ sheets: [{ name: "W", fill: [1, 16384, "1"] }, { name: "L", fill: [100000, 1, "1"] }, { name: "F", cells: [both] }], read: both.map((_, c) => [2, 0, c]) });
+  assert.deepEqual(shown, ["1", "1", String(100000 * 16384 - 16384 - 99999)]);
+  assert.ok(ms < 2000, `${ms} ms`);
+});
+
+test("MATCH counts every position of the range, the empty ones past the used area too", () => {
+  const forms = ['=MATCH("x",S!A1:D3,0)', '=MATCH("c",S!A1:D3,0)', '=MATCH("x*",S!A1:D3,0)', '=MATCH("d",S!A2:D2,1)'];
+  const e = Formula.createEngine([{ name: "S", cells: [["a", "b"], ["c", "x"]] }, { name: "F", cells: [forms] }]);
+  // Rows of four positions: x is the second of the second row, 4 + 2.
+  assert.deepEqual(forms.map((_, c) => Formula.display(e.value(1, 0, c))), ["6", "5", "6", "1"]);
+});

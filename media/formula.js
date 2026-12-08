@@ -20,6 +20,8 @@
   class Unsupported {}
   const UNSUPPORTED = new Unsupported();
   class Unworked extends XlErr { constructor() { super(NAME); } }
+  // A run of n empty cells past the used area, in a TEXTJOIN.
+  class Blanks { constructor(n) { this.n = n; } }
 
   const colToNum = (s) => { let n = 0; for (const ch of s.toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64); return n - 1; };
   const numToCol = (n) => { let s = ''; for (n++; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
@@ -361,11 +363,50 @@
     }
 
     const usedRows = (si) => (sheets[si] ? sheets[si].cells.length : 0);
-    function* cellsOf(g) {
-      for (let r = g.r1; r <= g.r2; r++) for (let c = g.c1; c <= g.c2; c++) yield cellValue(g.si, r, c);
-    }
+    // The used area of a sheet: its rows, and the length of its longest row. A cell past either holds
+    // nothing, reads as empty and is never worked out, so a walk over a range visits only the part
+    // inside it, and counts the rest. A range keeps its size (ROWS, COLUMNS, INDEX, COUNTBLANK, MATCH's
+    // positions), and a walk the same order, so every result is what a walk of every cell gives.
+    const widths = [];
+    const usedCols = (si) => {
+      let w = widths[si];
+      if (w === undefined) {
+        w = 0;
+        const cells = sheets[si] ? sheets[si].cells : [];
+        for (let r = 0; r < cells.length; r++) { const row = cells[r]; if (row && row.length > w) w = row.length; }
+        widths[si] = w;
+      }
+      return w;
+    };
     const rowsOf = (g) => g.r2 - g.r1 + 1, colsOf = (g) => g.c2 - g.c1 + 1;
+    // Of a walk of rows x cols positions over the cells from (g.r1, g.c1) of g's sheet, the rows and
+    // columns from that corner that can hold anything: [rows, cols].
+    const boxOf = (g, rows, cols) => [Math.max(0, Math.min(rows, usedRows(g.si) - g.r1)), Math.max(0, Math.min(cols, usedCols(g.si) - g.c1))];
+    function* cellsOf(g) {
+      const [h, w] = boxOf(g, rowsOf(g), colsOf(g));
+      const si = g.si, r1 = g.r1, c1 = g.c1, rEnd = r1 + h, cEnd = c1 + w;
+      for (let r = r1; r < rEnd; r++) for (let c = c1; c < cEnd; c++) yield cellValue(si, r, c);
+    }
+    // The cells of g that cellsOf does not visit: all empty.
+    const unvisited = (g) => { const [h, w] = boxOf(g, rowsOf(g), colsOf(g)); return rowsOf(g) * colsOf(g) - h * w; };
     const at = (g, r, c) => cellValue(g.si, g.r1 + r, g.c1 + c);
+    // A walk of rows x cols positions over several ranges at once (each read at the same offset from
+    // its corner): calls visit(i, j), in row-major order, at each position where any of them can hold
+    // anything, and returns how many it visited. Elsewhere every one of them is empty. A position is
+    // visited for all ranges or none, so what each range's cells give is what a full walk gives.
+    function walkAll(gs, rows, cols, visit) {
+      const boxes = gs.map((g) => boxOf(g, rows, cols));
+      let h = 0;
+      for (const b of boxes) if (b[0] > h) h = b[0];
+      let seen = 0;
+      for (let i = 0; i < h; i++) {
+        let w = 0;
+        for (const b of boxes) if (b[0] > i && b[1] > w) w = b[1];
+        for (let j = 0; j < w; j++) visit(i, j);
+        seen += w;
+      }
+      return seen;
+    }
 
     function scalar(x) {
       if (x && x.rng) { if (x.r1 === x.r2 && x.c1 === x.c2) x = cellValue(x.si, x.r1, x.c1); else throw E(VALUE); }
@@ -509,7 +550,15 @@
       VAR: stat((v) => variance(v, false)), 'VAR.S': stat((v) => variance(v, false)), 'VAR.P': stat((v) => variance(v, true)), VARP: stat((v) => variance(v, true)),
       COUNT: (a, si) => { let n = 0; for (const v of items(a, si)) if (typeof v === 'number') n++; return n; },
       COUNTA: (a, si) => items(a, si).filter((v) => v !== null && v !== '').length,
-      COUNTBLANK: (a, si) => items(a, si).filter((v) => v === null || v === '').length,
+      COUNTBLANK: (a, si) => {
+        let n = 0;
+        for (const x of a) {
+          const v = ev(x, si);
+          if (v && v.rng) { for (const c of cellsOf(v)) if (c === null || c === '') n++; n += unvisited(v); }
+          else if (v === null || v === '') n++;
+        }
+        return n;
+      },
       LARGE: (a, si) => { need(a, 2, 2); const v = nums([a[0]], si).sort((x, y) => y - x); const k = num(ev(a[1], si)); if (k < 1 || k > v.length) throw E(NUM); return v[k - 1]; },
       SMALL: (a, si) => { need(a, 2, 2); const v = nums([a[0]], si).sort((x, y) => x - y); const k = num(ev(a[1], si)); if (k < 1 || k > v.length) throw E(NUM); return v[k - 1]; },
       SUMPRODUCT: (a, si) => {
@@ -517,31 +566,35 @@
         const r = rowsOf(gs[0]), c = colsOf(gs[0]);
         for (const g of gs) if (rowsOf(g) !== r || colsOf(g) !== c) throw E(VALUE);
         let s = 0;
-        for (let i = 0; i < r; i++) for (let j = 0; j < c; j++) { let p = 1; for (const g of gs) { const v = at(g, i, j); if (v instanceof XlErr) throw v; p *= typeof v === 'number' ? v : 0; } s += p; }
+        walkAll(gs, r, c, (i, j) => { let p = 1; for (const g of gs) { const v = at(g, i, j); if (v instanceof XlErr) throw v; p *= typeof v === 'number' ? v : 0; } s += p; });
         return s;
       },
-      COUNTIF: (a, si) => { need(a, 2, 2); const g = rangeOf(a[0], si); const p = critPred(ev(a[1], si)); let n = 0; for (const v of cellsOf(g)) if (p(v)) n++; return n; },
+      COUNTIF: (a, si) => { need(a, 2, 2); const g = rangeOf(a[0], si); const p = critPred(ev(a[1], si)); let n = 0; for (const v of cellsOf(g)) if (p(v)) n++; if (p(null)) n += unvisited(g); return n; },
       SUMIF: (a, si) => {
         need(a, 2, 3); const g = rangeOf(a[0], si); const p = critPred(ev(a[1], si)); const s = a.length > 2 ? rangeOf(a[2], si) : g; let t = 0;
-        for (let i = 0; i < rowsOf(g); i++) for (let j = 0; j < colsOf(g); j++) if (p(at(g, i, j))) { const v = at(s, i, j); if (typeof v === 'number') t += v; }
+        walkAll([g, s], rowsOf(g), colsOf(g), (i, j) => { if (p(at(g, i, j))) { const v = at(s, i, j); if (typeof v === 'number') t += v; } });
         return t;
       },
       AVERAGEIF: (a, si) => {
         need(a, 2, 3); const g = rangeOf(a[0], si); const p = critPred(ev(a[1], si)); const s = a.length > 2 ? rangeOf(a[2], si) : g; let t = 0, n = 0;
-        for (let i = 0; i < rowsOf(g); i++) for (let j = 0; j < colsOf(g); j++) if (p(at(g, i, j))) { const v = at(s, i, j); if (typeof v === 'number') { t += v; n++; } }
+        walkAll([g, s], rowsOf(g), colsOf(g), (i, j) => { if (p(at(g, i, j))) { const v = at(s, i, j); if (typeof v === 'number') { t += v; n++; } } });
         if (!n) throw E(DIV0); return t / n;
       },
       COUNTIFS: (a, si) => {
         need(a, 2); if (a.length % 2) throw E(VALUE);
         const gs = [], ps = []; for (let i = 0; i < a.length; i += 2) { gs.push(rangeOf(a[i], si)); ps.push(critPred(ev(a[i + 1], si))); }
-        let n = 0; for (let i = 0; i < rowsOf(gs[0]); i++) for (let j = 0; j < colsOf(gs[0]); j++) if (gs.every((g, k) => ps[k](at(g, i, j)))) n++;
+        const rows = rowsOf(gs[0]), cols = colsOf(gs[0]);
+        let n = 0;
+        const seen = walkAll(gs, rows, cols, (i, j) => { if (gs.every((g, k) => ps[k](at(g, i, j)))) n++; });
+        if (ps.every((p) => p(null))) n += rows * cols - seen;
         return n;
       },
       SUMIFS: (a, si) => {
         need(a, 3); if (!(a.length % 2)) throw E(VALUE);
         const s = rangeOf(a[0], si); const gs = [], ps = [];
         for (let i = 1; i < a.length; i += 2) { gs.push(rangeOf(a[i], si)); ps.push(critPred(ev(a[i + 1], si))); }
-        let t = 0; for (let i = 0; i < rowsOf(s); i++) for (let j = 0; j < colsOf(s); j++) if (gs.every((g, k) => ps[k](at(g, i, j)))) { const v = at(s, i, j); if (typeof v === 'number') t += v; }
+        let t = 0;
+        walkAll([s, ...gs], rowsOf(s), colsOf(s), (i, j) => { if (gs.every((g, k) => ps[k](at(g, i, j)))) { const v = at(s, i, j); if (typeof v === 'number') t += v; } });
         return t;
       },
       IF: (a, si) => { need(a, 2, 3); if (bool(ev(a[0], si))) return a[1].k === 'empty' ? 0 : ev(a[1], si); return a.length > 2 ? (a[2].k === 'empty' ? 0 : ev(a[2], si)) : false; },
@@ -573,7 +626,30 @@
       RANDBETWEEN: (a, si) => { need(a, 2, 2); const lo = Math.ceil(num(ev(a[0], si))), hi = Math.floor(num(ev(a[1], si))); return lo + Math.floor(Math.random() * (hi - lo + 1)); },
       CONCATENATE: (a, si) => items(a, si).map((v) => str(v)).join(''),
       CONCAT: (a, si) => items(a, si).map((v) => str(v)).join(''),
-      TEXTJOIN: (a, si) => { need(a, 3); const d = str(ev(a[0], si)); const skip = bool(ev(a[1], si)); return items(a.slice(2), si).map((v) => str(v)).filter((s) => !(skip && s === '')).join(d); },
+      TEXTJOIN: (a, si) => {
+        need(a, 3); const d = str(ev(a[0], si)); const skip = bool(ev(a[1], si));
+        // Each empty cell past the used area is an empty text, so without skip it adds one more d; a
+        // run of k of them is written as k of d, in its place in the range's order.
+        // Every value is read first, then each is made text, as before: an error is met only after
+        // every cell is read.
+        const parts = [];
+        const blanks = (k) => { if (!skip && k > 0) parts.push(new Blanks(k)); };
+        for (const x of a.slice(2)) {
+          const v = ev(x, si);
+          if (!(v && v.rng)) { parts.push(v); continue; }
+          const rows = rowsOf(v), cols = colsOf(v), [h, w] = boxOf(v, rows, cols);
+          for (let r = 0; r < h; r++) { for (let c = 0; c < w; c++) parts.push(cellValue(v.si, v.r1 + r, v.c1 + c)); blanks(cols - w); }
+          blanks((rows - h) * cols);
+        }
+        let out = '', first = true;
+        for (const p of parts) {
+          if (p instanceof Blanks) { out += d.repeat(first ? p.n - 1 : p.n); first = false; continue; }
+          const t = str(p);
+          if (skip && t === '') continue;
+          out += (first ? '' : d) + t; first = false;
+        }
+        return out;
+      },
       LEN: (a, si) => { need(a, 1, 1); return str(ev(a[0], si)).length; },
       UPPER: (a, si) => { need(a, 1, 1); return str(ev(a[0], si)).toUpperCase(); },
       LOWER: (a, si) => { need(a, 1, 1); return str(ev(a[0], si)).toLowerCase(); },
@@ -615,24 +691,31 @@
       },
       MATCH: (a, si) => {
         need(a, 2, 3); const x = scalar(ev(a[0], si)); const g = rangeOf(a[1], si); const t = a.length > 2 ? num(ev(a[2], si)) : 1;
+        // Every cell inside the used area is read first, as before; the empty ones past it match nothing.
+        // A position counts every cell of the range, row by row: vs[k] is at position pos(k).
         const vs = [...cellsOf(g)];
-        if (t === 0) { const i = vs.findIndex((v) => !(v instanceof XlErr) && v !== null && rank(v) === rank(x === null ? 0 : x) && (typeof x === 'string' && /[*?]/.test(x) ? critPred(x)(v) : looseEq(v, x))); if (i < 0) throw E(NA); return i + 1; }
+        const cols = colsOf(g), w = boxOf(g, rowsOf(g), cols)[1];
+        const pos = (k) => Math.floor(k / w) * cols + (k % w);
+        if (t === 0) { const i = vs.findIndex((v) => !(v instanceof XlErr) && v !== null && rank(v) === rank(x === null ? 0 : x) && (typeof x === 'string' && /[*?]/.test(x) ? critPred(x)(v) : looseEq(v, x))); if (i < 0) throw E(NA); return pos(i) + 1; }
         let best = -1;
         for (let i = 0; i < vs.length; i++) { const v = vs[i]; if (v === null || v instanceof XlErr || rank(v) !== rank(x)) continue; const c = cmpVals(v, x); if (t > 0 ? c <= 0 : c >= 0) best = i; else break; }
-        if (best < 0) throw E(NA); return best + 1;
+        if (best < 0) throw E(NA); return pos(best) + 1;
       },
       VLOOKUP: (a, si) => {
         need(a, 3, 4); const x = scalar(ev(a[0], si)); const g = rangeOf(a[1], si); const ci = num(ev(a[2], si)); const approx = a.length > 3 ? bool(ev(a[3], si)) : true;
         if (ci < 1 || ci > colsOf(g)) throw E(REF);
         let hit = -1;
-        for (let i = 0; i < rowsOf(g); i++) { const v = at(g, i, 0); if (v === null || v instanceof XlErr || rank(v) !== rank(x === null ? 0 : x)) continue; const c = cmpVals(v, x); if (approx) { if (c <= 0) hit = i; else break; } else if (c === 0) { hit = i; break; } }
+        // Past the used rows the first column is empty, and empty cells match nothing.
+        const hr = boxOf(g, rowsOf(g), 1)[0];
+        for (let i = 0; i < hr; i++) { const v = at(g, i, 0); if (v === null || v instanceof XlErr || rank(v) !== rank(x === null ? 0 : x)) continue; const c = cmpVals(v, x); if (approx) { if (c <= 0) hit = i; else break; } else if (c === 0) { hit = i; break; } }
         if (hit < 0) throw E(NA); const r = at(g, hit, ci - 1); if (r instanceof XlErr) throw r; return r;
       },
       HLOOKUP: (a, si) => {
         need(a, 3, 4); const x = scalar(ev(a[0], si)); const g = rangeOf(a[1], si); const ri = num(ev(a[2], si)); const approx = a.length > 3 ? bool(ev(a[3], si)) : true;
         if (ri < 1 || ri > rowsOf(g)) throw E(REF);
         let hit = -1;
-        for (let j = 0; j < colsOf(g); j++) { const v = at(g, 0, j); if (v === null || v instanceof XlErr || rank(v) !== rank(x === null ? 0 : x)) continue; const c = cmpVals(v, x); if (approx) { if (c <= 0) hit = j; else break; } else if (c === 0) { hit = j; break; } }
+        const hc = boxOf(g, 1, colsOf(g))[1];
+        for (let j = 0; j < hc; j++) { const v = at(g, 0, j); if (v === null || v instanceof XlErr || rank(v) !== rank(x === null ? 0 : x)) continue; const c = cmpVals(v, x); if (approx) { if (c <= 0) hit = j; else break; } else if (c === 0) { hit = j; break; } }
         if (hit < 0) throw E(NA); const r = at(g, ri - 1, hit); if (r instanceof XlErr) throw r; return r;
       },
       DATE: (a, si) => { need(a, 3, 3); return serialOf(num(ev(a[0], si)), num(ev(a[1], si)), num(ev(a[2], si))) - shift; },
