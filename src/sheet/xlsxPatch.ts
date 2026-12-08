@@ -1460,6 +1460,18 @@ function requestFullCalcOnLoad(xml: string): string {
 }
 
 /**
+ * `bytes`, a package SheetJS wrote (its workbook part is xl/workbook.xml), with fullCalcOnLoad
+ * set: Excel works out every formula again when it opens the file, as after a patch.
+ */
+export function withFullCalcOnLoad(bytes: Uint8Array): Uint8Array {
+  const parts = openParts(bytes);
+  const workbook = parts.read(WORKBOOK_PART);
+  if (!workbook) throw new XlsxPatchError("the workbook part is missing");
+  parts.set(WORKBOOK_PART, encodeXml(requestFullCalcOnLoad(decodeXml(workbook, WORKBOOK_PART))));
+  return parts.finish();
+}
+
+/**
  * Write the updates into a copy of the package. Parts that are not touched
  * keep their compressed bytes. Throws XlsxPatchError when a change cannot be
  * made safely.

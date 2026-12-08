@@ -274,6 +274,10 @@ table.sheet td.match {
 table.sheet td.err {
   color: var(--vscode-errorForeground, #f48771);
 }
+/* A formula that shows the result the file stores, not one worked out here (its title says so). */
+table.sheet td.stored {
+  font-style: italic;
+}
 
 /* The file was not read, or its grid could not be sent: the reason in place of the grid. */
 #unshown {

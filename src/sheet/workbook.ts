@@ -16,6 +16,7 @@ import {
   carriageReturnTexts,
   escapeFormulaText,
   storedFormula,
+  withFullCalcOnLoad,
 } from "./xlsxPatch";
 import { DATE_PART, ELAPSED, PLACES, SECONDS, TIME_PART, dateText } from "./dateText";
 import { MAX_DEFINED_NAMES, MAX_PART_NAME, MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_SHEETS, countText } from "./limits";
@@ -47,6 +48,8 @@ const Formula: FormulaModule = require("./formula.js");
 
 interface FormulaEngine {
   value(sheet: number, row: number, col: number): unknown;
+  /** True when the cell shows the result the file stores, as it could not be worked out here. */
+  isStored(sheet: number, row: number, col: number): boolean;
 }
 /** The cells of one sheet whose text is not what they hold, for the formula engine (see keptValues). */
 export interface KeptValues {
@@ -2450,8 +2453,10 @@ function rewriteWorkbook(
   // Kept date serials count from 1904 in such a workbook.
   if (model.date1904) props.WBProps = { date1904: true };
   if (props.Names || props.WBProps) wb.Workbook = props;
-  const out = XLSX.write(wb, { type: "array", bookType: model.fileType as XLSX.BookType });
-  return new Uint8Array(out);
+  const out = new Uint8Array(XLSX.write(wb, { type: "array", bookType: model.fileType as XLSX.BookType }));
+  // The results written are the engine's, and the stored ones of formulas it cannot work out:
+  // Excel works every formula out again when it opens the file, as after a patch.
+  return packaged ? withFullCalcOnLoad(out) : out;
 }
 
 /**

@@ -264,9 +264,12 @@
     // opts.refNames: the defined names spelled like a cell ("TAX2023", from an old .xls); a reference
     // spelled so, with no $ or sheet, cannot be worked out, as the engine does not know which is meant.
     const refNames = opts.refNames ? new Set(Array.from(opts.refNames, (n) => String(n).toLowerCase())) : null;
+    // The cells, "si:r:c", that show the file's stored result because they could not be worked out.
+    const stored = new Set();
     function storedResult(si, r, c, rw) {
       const fb = opts.fallback ? opts.fallback(si, r, c, rw) : undefined;
       if (fb === undefined || fb === null) return new Unworked();
+      stored.add(si + ':' + r + ':' + c);
       // A stored error ("#N/A" as the file has it) is that error to the cells that read it.
       return typeof fb === 'string' && Object.prototype.hasOwnProperty.call(ERRCODES, fb) ? E(fb) : fb;
     }
@@ -581,6 +584,8 @@
     return {
       value: (si, r, c) => cellValue(si, r, c),
       display: (si, r, c) => display(cellValue(si, r, c)),
+      // True when the cell shows the result the file stores, as it could not be worked out here.
+      isStored: (si, r, c) => { cellValue(si, r, c); return stored.has(si + ':' + r + ':' + c); },
       isFormula,
     };
   }

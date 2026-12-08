@@ -31,6 +31,7 @@ interface Pos {
 }
 interface FormulaEngine {
   value(sheet: number, row: number, col: number): unknown;
+  isStored(sheet: number, row: number, col: number): boolean;
 }
 interface SheetFormulaGlobal {
   createEngine(
@@ -139,6 +140,16 @@ function displayValue(r: number, c: number, raw: string): string {
   const v = engine.value(active, r, c);
   const kind = typeof v === "number" ? dateKindAt(sheet()?.kf, r, c) : 0;
   return kind ? dateText(v as number, kind, date1904) : window.SheetFormula!.display(v);
+}
+
+const STORED_TITLE = "Stored result from the file; not recalculated here";
+
+/** Marks a cell that shows the result the file stores, as the engine could not work it out (call after displayValue). */
+function markStored(td: HTMLElement, r: number, c: number, raw: string): void {
+  const stored = !!engine && formulas && typeof raw === "string" && raw[0] === "=" && engine.isStored(active, r, c);
+  td.classList.toggle("stored", stored);
+  if (stored) td.title = STORED_TITLE;
+  else if (td.title === STORED_TITLE) td.title = "";
 }
 
 /** The kind of date a formula cell shows (see Sheet.kf), or 0. */
@@ -382,6 +393,7 @@ function render(force = false): void {
       td.textContent = shown;
       if (looksNumeric(shown)) td.classList.add("num");
       if (formulas && shown[0] === "#" && typeof raw === "string" && raw[0] === "=") td.classList.add("err");
+      markStored(td, r, c, raw);
       if (r === cursor.r && c === cursor.c) td.classList.add("active");
       else if (isRange && r >= sr1 && r <= sr2 && c >= sc1 && c <= sc2) td.classList.add("in-range");
       if (c < matchWidth && matchSet.has(r * matchWidth + c)) td.classList.add("match");
@@ -587,6 +599,7 @@ function commitEdit(): void {
   if (td) {
     td.textContent = displayValue(r, c, value);
     td.classList.toggle("num", looksNumeric(displayValue(r, c, value)));
+    markStored(td, r, c, value);
   }
   if (before !== value) postEdit({ type: "editCell", sheet: active, row: r, col: c, value });
   // Other formula cells may depend on this one.
@@ -1142,6 +1155,7 @@ window.addEventListener("message", (ev) => {
       const shown = displayValue(r, c, raw);
       td.textContent = shown;
       td.classList.toggle("num", looksNumeric(shown));
+      markStored(td, r, c, raw);
     });
     // Rows and columns that are not drawn yet are laid out when the edit closes.
     const measure = pendingLayout === "measure" || applied.some(([, c]) => c >= colWidths.length);

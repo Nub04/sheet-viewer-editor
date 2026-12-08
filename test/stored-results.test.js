@@ -63,6 +63,7 @@ test("IFERROR, IFNA, ISNUMBER, ISERROR and ISTEXT over a name show the stored re
   const fc = { "0:1": [rows[0][1], 2], "0:2": [rows[0][2], 0.2], "0:3": [rows[0][3], 2], "0:4": [rows[0][4], false], "0:5": [rows[0][5], true] };
   const e = engineOver(rows, fc);
   assert.deepEqual([1, 2, 3, 4, 5].map((c) => shown(e, 0, c)), ["2", "0.2", "2", "FALSE", "TRUE"]);
+  for (const c of [1, 2, 3, 4, 5]) assert.equal(e.isStored(0, 0, c), true, `column ${c} is marked`);
 });
 
 test("an unknown function, text the engine cannot parse and a table reference: the stored result, also to the cells that read them", () => {
@@ -78,6 +79,9 @@ test("an unknown function, text the engine cannot parse and a table reference: t
   assert.equal(shown(e, 0, 3), "10");
   assert.equal(shown(e, 0, 4), "12");
   assert.equal(shown(e, 0, 5), "FALSE");
+  // No stored result: a visible #NAME?, not marked as stored.
+  assert.equal(e.isStored(0, 0, 1), false);
+  assert.equal(e.isStored(0, 0, 3), true);
 });
 
 test("a name spelled like a cell (TAX2023) is that cell without refNames, and cannot be worked out with them", () => {
@@ -101,6 +105,7 @@ test("a cell that reads a cell the engine cannot work out uses that cell's store
   const fc = { "0:1": [rows[0][1], 2], "0:4": [rows[0][4], 9] };
   const e = engineOver(rows, fc);
   assert.equal(shown(e, 0, 2), "4");
+  assert.equal(e.isStored(0, 0, 2), false, "C1 is worked out, from B1's stored result");
   assert.equal(shown(e, 0, 4), "9");
   assert.equal(shown(e, 0, 5), "#NAME?");
   // Read again in the other order (D1's value cached first): the same.
@@ -115,6 +120,7 @@ test("a formula typed over a name has no stored result: #NAME?, and an ordinary 
   // The cell's text changed since the file stored its result.
   const e = engineOver([["10", "=IFERROR(Rate*A1,0)+0", '=IFERROR(1/0,"caught")', "=ISERROR(1/0)", "=IFNA(NA(),5)"]], { "0:1": [stored, 2] });
   assert.deepEqual([1, 2, 3, 4].map((c) => shown(e, 0, c)), ["#NAME?", "caught", "TRUE", "5"]);
+  assert.equal(e.isStored(0, 0, 1), false);
 });
 
 test("a stored error is an error value: IFERROR in a cell that reads it catches it, as Excel would", () => {
@@ -211,12 +217,13 @@ test("Save (.xlsx patch): a new formula over a cell that uses a name works from 
   assert.match(workbookXml(out), /<calcPr fullCalcOnLoad="1"\/>/);
 });
 
-test("Save (full rewrite): each formula over a name keeps its stored result and type", () => {
+test("Save (full rewrite): each formula over a name keeps its stored result and type, and Excel is asked to recalculate", () => {
   const m = readNamed();
   m.sheets[0].cells[0][0] = "100";
   m.xlsx = undefined;
   const out = wb.serializeModel(m).bytes;
   assert.deepEqual(columnC(out), STORED);
+  assert.match(workbookXml(out), /<calcPr fullCalcOnLoad="1"\/><\/workbook>$/);
 });
 
 test("Save As .csv and .ods write the stored result of each formula over a name", () => {
@@ -244,13 +251,21 @@ function bootGrid() {
   const td = (r, c) => dom.document.getElementById("grid").querySelector(`td[data-row="${r}"][data-col="${c}"]`);
   return { dom, td };
 }
+const TITLE = "Stored result from the file; not recalculated here";
 
-test("grid: a cell shows its stored result; the cell-like names come with the init", async () => {
+test("grid: a cell that shows its stored result is marked and says so; the cell-like names come with the init", async () => {
   const { dom, td } = bootGrid();
   const cells = [["10", "=IFERROR(Rate*A1,0)", "=TAX2023*2", "=A1*2", "=Rate*2+0"]];
   const fc = { "0:1": [cells[0][1], 2], "0:2": [cells[0][2], 0.4], "0:3": [cells[0][3], 20] };
   await dom.message({ type: "init", fileType: "xlsx", fileName: "t.xlsx", refNames: ["TAX2023"], sheets: [{ name: "S", editable: true, fc, cells }] });
   assert.deepEqual([1, 2, 3, 4].map((c) => td(0, c).textContent), ["2", "0.4", "20", "#NAME?"]);
+  for (const c of [1, 2]) {
+    assert.ok(td(0, c).classList.contains("stored"), `B${c} is marked`);
+    assert.equal(td(0, c).title, TITLE);
+  }
+  // Worked out here, or nothing stored: no mark.
+  for (const c of [0, 3, 4]) assert.ok(!td(0, c).classList.contains("stored"));
+  assert.ok(!td(0, 3).title);
 });
 
 test("in the editor: the init carries the defined names spelled like a cell, and only those", async () => {
