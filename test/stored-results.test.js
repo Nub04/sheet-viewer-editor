@@ -98,6 +98,9 @@ test("a name spelled like a cell (TAX2023) is that cell without refNames, and ca
   assert.deepEqual([0, 1, 2, 3].map((c) => shown(e2, 0, c)), ["#NAME?", "1", "#NAME?", "1"]);
   const e3 = engineOver([["=S!TAX2023*2"]], { "0:0": ["=S!TAX2023*2", 0.4] }, { refNames: ["TAX2023"] });
   assert.equal(shown(e3, 0, 0), "0.4");
+  // Written with a zero before the row, as the file's name has it: still the name.
+  const e4 = engineOver([["=A01*2", "=a01*2"]], { "0:0": ["=A01*2", 0.4], "0:1": ["=a01*2", 0.4] }, { refNames: ["A01"] });
+  assert.deepEqual([0, 1].map((c) => shown(e4, 0, c)), ["0.4", "0.4"]);
 });
 
 test("a cell that reads a cell the engine cannot work out uses that cell's stored result, or cannot be worked out either", () => {

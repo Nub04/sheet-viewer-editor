@@ -15,7 +15,10 @@
   // Something the engine cannot work out: a defined name, a function it does not have, text it
   // cannot parse. Not an Excel error, so IFERROR, ISERROR and the like never see it: it reaches the
   // cell, which then shows the result the file stores, or #NAME? (an Unworked) when it stores none.
-  class Unsupported extends Error {}
+  // One shared object, not an Error: an Error records a stack trace each time it is made, which made
+  // a sheet of such formulas take about three times as long.
+  class Unsupported {}
+  const UNSUPPORTED = new Unsupported();
   class Unworked extends XlErr { constructor() { super(NAME); } }
 
   const colToNum = (s) => { let n = 0; for (const ch of s.toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64); return n - 1; };
@@ -57,13 +60,15 @@
       REFRE.lastIndex = i; m = REFRE.exec(src);
       if (m) {
         const a = parseAddr(m[3]); const b = m[4] ? parseAddr(m[4]) : a;
-        t.push({ t: 'ref', sheet: m[1] != null ? m[1].replace(/''/g, "'") : m[2], r1: Math.min(a.r, b.r), c1: Math.min(a.c, b.c), r2: Math.max(a.r, b.r), c2: Math.max(a.c, b.c), single: !m[4], bare: !m[4] && !m[3].includes('$') ? m[3] : undefined });
+        // single: 0 a range, 1 one cell with a $, 2 one cell without (it may be a name spelled like a
+        // cell, see refNames). A number, not another field: each reference node holds its token's fields.
+        t.push({ t: 'ref', sheet: m[1] != null ? m[1].replace(/''/g, "'") : m[2], r1: Math.min(a.r, b.r), c1: Math.min(a.c, b.c), r2: Math.max(a.r, b.r), c2: Math.max(a.c, b.c), single: m[4] ? 0 : m[3].includes('$') ? 1 : 2 });
         i += m[0].length; continue;
       }
       COLRE.lastIndex = i; m = COLRE.exec(src);
       if (m) {
         const a = colToNum(m[3]); const b = colToNum(m[4]);
-        t.push({ t: 'ref', sheet: m[1] != null ? m[1].replace(/''/g, "'") : m[2], r1: 0, c1: Math.min(a, b), r2: -1, c2: Math.max(a, b), single: false });
+        t.push({ t: 'ref', sheet: m[1] != null ? m[1].replace(/''/g, "'") : m[2], r1: 0, c1: Math.min(a, b), r2: -1, c2: Math.max(a, b), single: 0 });
         i += m[0].length; continue;
       }
       if (ch === "'") { // quoted sheet name that was not followed by a valid ref
@@ -265,16 +270,18 @@
     // cut sheet, whose formulas would be worked out over only the cells shown).
     // opts.refNames: the defined names spelled like a cell ("TAX2023", from an old .xls); a reference
     // spelled so, with no $ or sheet, cannot be worked out, as the engine does not know which is meant.
-    const refNames = opts.refNames ? new Set(Array.from(opts.refNames, (n) => String(n).toLowerCase())) : null;
-    // True when the reference `n` may be a name spelled like a cell (see refNames): one cell, no $,
-    // with or without a sheet (S!TAX2023 can be a name local to S).
-    const cellLikeName = (n) => n.bare !== undefined && refNames !== null && refNames.has(n.bare.toLowerCase());
+    // A name with a sheet too (S!TAX2023 can be a name local to S). Kept as the engine spells the
+    // reference back (numToCol, the row without leading zeros), so a reference holds no text of its own.
+    const refNames = opts.refNames ? new Set(Array.from(opts.refNames, (n) => String(n).toLowerCase().replace(/^([a-z]+)0+(?=\d)/, '$1'))) : null;
+    // True when the reference `n` may be a name spelled like a cell (see refNames): one cell, no $.
+    const cellLikeName = (n) => refNames !== null && n.single === 2 && refNames.has((numToCol(n.c1) + (n.r1 + 1)).toLowerCase());
     // The cells, "si:r:c", that show the file's stored result because they could not be worked out.
     const stored = new Set();
-    function storedResult(si, r, c, rw) {
+    // `key` is the cell's "si:r:c", shared with the cache.
+    function storedResult(si, r, c, rw, key) {
       const fb = opts.fallback ? opts.fallback(si, r, c, rw) : undefined;
       if (fb === undefined || fb === null) return new Unworked();
-      stored.add(si + ':' + r + ':' + c);
+      stored.add(key);
       // A stored error ("#N/A" as the file has it) is that error to the cells that read it. The reader
       // keeps an error result as its text (workbookRead.ts), so a text result spelled like an error,
       // such as ="#N/A", is taken as that error too: rare, and the reader does not say which it was.
@@ -286,7 +293,7 @@
       if (cache.has(key)) {
         const hit = cache.get(key);
         // Read by another formula, a cell that cannot be worked out makes it one too.
-        if (hit instanceof Unworked && busy.size > 0) throw new Unsupported();
+        if (hit instanceof Unworked && busy.size > 0) throw UNSUPPORTED;
         return hit;
       }
       const rw = rawAt(si, r, c);
@@ -298,7 +305,7 @@
         return coerceRaw(rw);
       }
       // No formula is worked out, so none reads another: this runs for the cell asked for only.
-      if (opts.storedOnly) { const s = storedResult(si, r, c, rw); cache.set(key, s); return s; }
+      if (opts.storedOnly) { const s = storedResult(si, r, c, rw, key); cache.set(key, s); return s; }
       if (busy.has(key)) return E(CIRC);
       busy.add(key);
       let v;
@@ -314,10 +321,10 @@
         else if (e instanceof Unsupported) unsupported = true;
         else throw e;
       } finally { busy.delete(key); }
-      if (unsupported) v = storedResult(si, r, c, rw);
+      if (unsupported) v = storedResult(si, r, c, rw, key);
       if (v === null || v === undefined) v = 0;
       cache.set(key, v);
-      if (v instanceof Unworked && busy.size > 0) throw new Unsupported();
+      if (v instanceof Unworked && busy.size > 0) throw UNSUPPORTED;
       return v;
     }
 
@@ -365,10 +372,10 @@
         case 'lit': return n.v;
         case 'empty': return null;
         case 'err': throw E(n.v);
-        case 'name': throw new Unsupported();
-        case 'unsup': throw new Unsupported();
+        case 'name': throw UNSUPPORTED;
+        case 'unsup': throw UNSUPPORTED;
         case 'ref': {
-          if (cellLikeName(n)) throw new Unsupported();
+          if (cellLikeName(n)) throw UNSUPPORTED;
           const ti = sheetIndex(n.sheet, si);
           if (ti < 0) throw E(REF);
           const g = { rng: true, si: ti, r1: n.r1, c1: n.c1, r2: n.r2 === -1 ? Math.max(0, usedRows(ti) - 1) : n.r2, c2: n.c2 };
@@ -394,7 +401,7 @@
         }
         case 'fn': {
           const f = FN[n.name];
-          if (!f) throw new Unsupported();
+          if (!f) throw UNSUPPORTED;
           return f(n.args, si);
         }
       }
@@ -550,8 +557,8 @@
       ISNA: (a, si) => { need(a, 1, 1); try { scalar(ev(a[0], si)); return false; } catch (e) { if (e instanceof XlErr) return e.code === NA; throw e; } },
       NA: () => { throw E(NA); },
       // These read where the argument is, not its value: a name (or none, the formula's own cell) cannot be worked out here.
-      ROW: (a, si) => { const n = a[0]; if (!n || n.k !== 'ref' || cellLikeName(n)) throw new Unsupported(); return n.r1 + 1; },
-      COLUMN: (a, si) => { const n = a[0]; if (!n || n.k !== 'ref' || cellLikeName(n)) throw new Unsupported(); return n.c1 + 1; },
+      ROW: (a, si) => { const n = a[0]; if (!n || n.k !== 'ref' || cellLikeName(n)) throw UNSUPPORTED; return n.r1 + 1; },
+      COLUMN: (a, si) => { const n = a[0]; if (!n || n.k !== 'ref' || cellLikeName(n)) throw UNSUPPORTED; return n.c1 + 1; },
       ROWS: (a, si) => { need(a, 1, 1); return rowsOf(rangeOf(a[0], si)); },
       COLUMNS: (a, si) => { need(a, 1, 1); return colsOf(rangeOf(a[0], si)); },
       INDEX: (a, si) => {
@@ -595,7 +602,7 @@
       value: (si, r, c) => cellValue(si, r, c),
       display: (si, r, c) => display(cellValue(si, r, c)),
       // True when the cell shows the result the file stores, as it could not be worked out here.
-      isStored: (si, r, c) => { cellValue(si, r, c); return stored.has(si + ':' + r + ':' + c); },
+      isStored: (si, r, c) => { cellValue(si, r, c); return stored.size > 0 && stored.has(si + ':' + r + ':' + c); },
       isFormula,
     };
   }
