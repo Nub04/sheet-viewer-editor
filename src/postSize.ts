@@ -23,7 +23,7 @@ export function jsonChars(value: unknown, limit: number): number {
         add(stringChars(v));
         return;
       case "number":
-        add(Number.isFinite(v) ? String(v).length : 4);
+        add(numberChars(v));
         return;
       case "boolean":
         add(v ? 4 : 5);
@@ -78,6 +78,15 @@ const REFERENCE_CHARS = 160;
 const SPECIAL = /["\\\u0000-\u001f\ud800-\udfff]/;
 
 /** The length of `s` as a JSON string, quotes included. */
+/** The characters of `v` in JSON ("null" for NaN and the infinities), with no string made for a whole number. */
+function numberChars(v: number): number {
+  if (!Number.isFinite(v)) return 4;
+  if (!Number.isInteger(v) || Math.abs(v) >= 1e21) return String(v).length;
+  let n = v < 0 ? 2 : 1;
+  for (let a = Math.abs(v); a >= 10; a = Math.floor(a / 10)) n++;
+  return n;
+}
+
 function stringChars(s: string): number {
   if (!SPECIAL.test(s)) return s.length + 2;
   let n = 2;

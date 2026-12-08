@@ -755,24 +755,80 @@ export function keptFormulaKinds(sheet: Sheet | undefined): number[] | null {
  * for none. Built per engine; the grid gets `kv` with each model it is sent.
  */
 export function keptValues(sheet: Sheet | undefined): KeptValues | null {
-  if (!sheet?.kept || (sheet.kept.valueAt.length === 0 && sheet.kept.textAt.length === 0)) return null;
-  const cells: { r: number; c: number; value: number; text: string }[] = [];
+  const kept = sheet?.kept;
+  if (!sheet || !kept || (kept.valueAt.length === 0 && kept.textAt.length === 0)) return null;
+  // Built in arrays of numbers sized once, with no object or closure per cell: for a sheet of
+  // millions of dates the host holds kv and texts, and little garbage besides (see eachKept for
+  // which cells are visited and where they are now).
+  const moves = sheet.moves ?? [];
+  const cells = sheet.cells;
+  /** Where the kept cell at `at` is now, as row * KEY_COLUMNS + column, or -1 when it moved out or no longer holds `text`. */
+  const now = (at: number, text: string): number => {
+    const r0 = Math.floor(at / kept.width);
+    const r = moves.length ? follow(r0, moves, "row") : r0;
+    const c = moves.length ? follow(at - r0 * kept.width, moves, "col") : at - r0 * kept.width;
+    return r >= 0 && c >= 0 && cells[r]?.[c] === text ? r * KEY_COLUMNS + c : -1;
+  };
   // Text that reads like a number or TRUE/FALSE is text to formulas too: NaN, which JSON sends as null.
-  eachKept(
-    sheet,
-    (r, c, text) => void (Formula.readsAsValue(text) && cells.push({ r, c, value: NaN, text })),
-    (r, c, value, _format, text) => void cells.push({ r, c, value, text }),
-  );
-  if (cells.length === 0) return null;
-  cells.sort((a, b) => a.r - b.r || a.c - b.c);
-  const kv: number[] = [];
-  const texts: string[] = [];
-  for (const { r, c, value, text } of cells) {
-    kv.push(r, c, value);
-    texts.push(text);
+  const textKey = new Float64Array(kept.textAt.length);
+  const textIndex = new Uint32Array(kept.textAt.length);
+  let nt = 0;
+  for (let i = 0; i < kept.textAt.length; i++) {
+    const key = now(kept.textAt[i], kept.text[i]);
+    if (key < 0 || !Formula.readsAsValue(kept.text[i])) continue;
+    textKey[nt] = key;
+    textIndex[nt++] = i;
+  }
+  const valueKey = new Float64Array(kept.valueAt.length);
+  const valueIndex = new Uint32Array(kept.valueAt.length);
+  let nv = 0;
+  for (let i = 0; i < kept.valueAt.length; i++) {
+    const key = now(kept.valueAt[i], kept.valueText[i]);
+    if (key < 0) continue;
+    valueKey[nv] = key;
+    valueIndex[nv++] = i;
+  }
+  const n = nt + nv;
+  if (n === 0) return null;
+  const kv: number[] = new Array(3 * n).fill(NaN);
+  const texts: string[] = new Array(n).fill("");
+  let o = 0;
+  const put = (key: number, value: number, text: string) => {
+    const r = Math.floor(key / KEY_COLUMNS);
+    kv[3 * o] = r;
+    kv[3 * o + 1] = key - r * KEY_COLUMNS;
+    kv[3 * o + 2] = value;
+    texts[o++] = text;
+  };
+  const putText = (j: number) => put(textKey[j], NaN, kept.text[textIndex[j]]);
+  const putValue = (j: number) => put(valueKey[j], kept.value[valueIndex[j]], kept.valueText[valueIndex[j]]);
+  // Each list is in row-major order as the reader builds it, and a row or column move keeps the
+  // order of the cells it keeps: the two are merged. Otherwise they are sorted together.
+  const ordered = (keys: Float64Array, count: number) => {
+    for (let j = 1; j < count; j++) if (keys[j] <= keys[j - 1]) return false;
+    return true;
+  };
+  if (ordered(textKey, nt) && ordered(valueKey, nv)) {
+    let i = 0;
+    let j = 0;
+    while (i < nt || j < nv) {
+      if (j >= nv || (i < nt && textKey[i] < valueKey[j])) putText(i++);
+      else putValue(j++);
+    }
+  } else {
+    const order = new Uint32Array(n).map((_, k) => k);
+    const keyOf = (k: number) => (k < nt ? textKey[k] : valueKey[k - nt]);
+    order.sort((x, y) => keyOf(x) - keyOf(y));
+    for (const k of order) {
+      if (k < nt) putText(k);
+      else putValue(k - nt);
+    }
   }
   return { kv, texts };
 }
+
+/** More than any sheet's columns: a cell's key in keptValues is row * KEY_COLUMNS + column, exact in a double. */
+const KEY_COLUMNS = 2 ** 26;
 
 /** A formula engine over the model's cells, with Excel's stored results for functions it does not know. */
 function engineOf(model: Model): FormulaEngine {

@@ -29,6 +29,8 @@ test("the count of a message's JSON is the length JSON.stringify gives, and stop
     "pair 😀 lone \ud83d and \ude00 end",
     "\ud800",
     [1, -0, 1e21, 1.5e-7, NaN, Infinity, null, undefined, () => 1, true, false],
+    // Whole numbers, counted without a string: each length, both signs, and around 1e21, where JSON turns to exponents.
+    [0, 9, 10, 99, 100, -1, -9, -10, 45000, 2 ** 31, -(2 ** 31), 2 ** 53, -(2 ** 53), 1e20, 999999999999999900000, -1e21, 1e22, 0.5, -123.25],
     sparse,
     { a: 1, b: undefined, c: () => 1, "k\"ey": [{}], d: { e: [[], [""]] } },
     { m: new Map([[1, 2]]), s: new Set([1]) },

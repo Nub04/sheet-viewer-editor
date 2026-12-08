@@ -313,3 +313,29 @@ test("in the editor, at the real bounds: a workbook with a cut sheet and more na
   );
   s.close();
 });
+
+test("kept values (kv): in row-major order, whatever order the kept lists hold, and where a row move put them", () => {
+  const err = (ref, e) => `<c r="${ref}" t="e"><v>${e}</v></c>`;
+  const rows = `<row r="1">${text("A1", "007")}${err("B1", "#N/A")}${text("C1", "x")}</row><row r="2">${err("A2", "#DIV/0!")}${text("B2", "1.5")}</row><row r="3">${text("C3", "TRUE")}</row>`;
+  const read = () => reader.readWorkbook(book([["S", rows]]), "xlsx").sheets[0];
+  const want = (dr) => ({
+    kv: [0 + dr, 0, NaN, 0 + dr, 1, 42, 1 + dr, 0, 7, 1 + dr, 1, NaN, 2 + dr, 2, NaN],
+    texts: ["007", "#N/A", "#DIV/0!", "1.5", "TRUE"],
+  });
+  assert.deepEqual(wb.keptValues(read()), want(0));
+  // Lists not in order (a reader would not send them so; the host sorts them).
+  const shuffled = read();
+  shuffled.kept.textAt = shuffled.kept.textAt.slice().reverse();
+  shuffled.kept.text = shuffled.kept.text.slice().reverse();
+  assert.deepEqual(wb.keptValues(shuffled), want(0));
+  // A row inserted above: every kept cell one row down.
+  const moved = read();
+  moved.cells.unshift(["", "", ""]);
+  moved.moves = [{ axis: "row", at: 0, insert: true }];
+  moved.shifts = 1;
+  assert.deepEqual(wb.keptValues(moved), want(1));
+  // An edited cell is no longer kept.
+  const edited = read();
+  edited.cells[0][1] = "changed";
+  assert.deepEqual(wb.keptValues(edited).texts, ["007", "#DIV/0!", "1.5", "TRUE"]);
+});
