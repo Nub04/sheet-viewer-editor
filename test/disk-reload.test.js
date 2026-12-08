@@ -15,6 +15,10 @@ test.after(cleanup);
 const CSV = "name,qty\napple,1\npear,2\n";
 const SETTLE = 300;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Waits until `ok()` holds, at most `ms`: a slow runner gets more time, a fast one moves on. The assertion after it says what was missing. */
+async function waitFor(ok, ms = 8000) {
+  for (const t = Date.now(); !ok() && Date.now() - t < ms; ) await wait(20);
+}
 
 /** The watcher the sheet set up on its folder. */
 function watcherOf(file) {
@@ -41,6 +45,7 @@ test("a sheet with no unsaved edits reloads when the file changes on disk", asyn
   assert.equal(watcherOf(s.file).glob, "*");
   const before = inits(s.posts);
   await rewrite(s.file, "name,qty\napple,7\npear,2\nplum,3\n");
+  await waitFor(() => inits(s.posts) > before);
   assert.equal(s.doc.model.sheets[0].cells[1][1], "7");
   assert.equal(s.doc.model.sheets[0].cells[3][0], "plum");
   assert.equal(inits(s.posts), before + 1, "the grid gets the new model");
@@ -54,6 +59,7 @@ test("a save-by-rename (a create event) reloads too", async () => {
   const s = await open(Buffer.from(CSV), "renamed.csv");
   await s.send({ type: "ready" });
   await rewrite(s.file, "name,qty\nfig,4\n", "create");
+  await waitFor(() => s.doc.model.sheets[0].cells[1][0] === "fig");
   assert.equal(s.doc.model.sheets[0].cells[1][0], "fig");
 });
 
@@ -80,6 +86,7 @@ test("unsaved edits are kept and the user is asked once per change", async () =>
   await s.edit(0, 1, 1, "42");
   fake.toastAnswers.push("Keep My Edits");
   await rewrite(s.file, "name,qty\napple,100\n");
+  await waitFor(() => fake.warnings.length > 0);
   assert.equal(fake.warnings.length, 1);
   assert.match(fake.warnings[0].message, /changed on disk by another program, and you have unsaved edits/);
   assert.deepEqual(fake.warnings[0].items, ["Load from Disk", "Keep My Edits"]);
@@ -92,6 +99,7 @@ test("unsaved edits are kept and the user is asked once per change", async () =>
   // A newer change asks again.
   fake.toastAnswers.push(undefined);
   await rewrite(s.file, "name,qty\napple,200\npear,3\n");
+  await waitFor(() => fake.warnings.length > 1);
   assert.equal(fake.warnings.length, 2);
   assert.equal(s.doc.model.sheets[0].cells[1][1], "42");
 });
@@ -106,6 +114,7 @@ test("Load from Disk runs File: Revert on the sheet, which then matches the file
   s.panel.active = false;
   fake.toastAnswers.push("Load from Disk");
   await rewrite(s.file, "name,qty\napple,100\n");
+  await waitFor(() => s.doc.model.sheets[0].cells[1][1] === "100");
   assert.equal(s.panel.active, true, "the sheet is brought to the front first");
   assert.ok(fake.commands.some(([id]) => id === "workbench.action.files.revert"));
   assert.equal(s.doc.model.sheets[0].cells[1][1], "100");
@@ -124,6 +133,7 @@ test("undoing back to the saved state makes the sheet clean, so it reloads", asy
   assert.equal(s.doc.isDirty, true);
   s.undo();
   await rewrite(s.file, "name,qty\nkiwi,8\n");
+  await waitFor(() => s.doc.model.sheets[0].cells[1][0] === "kiwi");
   assert.equal(fake.warnings.length, 0);
   assert.equal(s.doc.model.sheets[0].cells[1][0], "kiwi");
 });
@@ -168,6 +178,7 @@ test("a burst of writes reloads once", async () => {
   const later = new Date(Date.now() + 5000);
   fs.utimesSync(s.file, later, later);
   await wait(SETTLE + 150);
+  await waitFor(() => s.doc.model.sheets[0].cells[1][1] === "4" && inits(s.posts) > before);
   assert.equal(inits(s.posts), before + 1);
   assert.equal(s.doc.model.sheets[0].cells[1][1], "4");
 });
@@ -585,6 +596,7 @@ test("undo after a reload from another program leaves the new content alone", as
   const rows = ["name,qty"];
   for (let i = 0; i < 50; i++) rows.push(`item${i},${i}`);
   await rewrite(s.file, rows.join("\n") + "\n");
+  await waitFor(() => s.doc.model.sheets[0].cells.length === 51);
   assert.equal(s.doc.model.sheets[0].cells.length, 51);
   s.undo();
   assert.equal(s.doc.model.sheets[0].cells.length, 51, "the old step does not cut the new rows");
@@ -620,6 +632,7 @@ test("a same-size rewrite with the same modification time still counts", async (
   assert.equal(fs.statSync(s.file).size, st.size);
   watcherOf(s.file).change.fire(Uri.file(s.file));
   await wait(SETTLE + 150);
+  await waitFor(() => s.doc.model.sheets[0].cells[1][1] === "2");
   assert.equal(s.doc.model.sheets[0].cells[1][1], "2");
 });
 
@@ -653,6 +666,7 @@ test("after Keep My Edits, saving replaces that version without asking again", a
   await s.edit(0, 1, 1, "5");
   fake.toastAnswers.push("Keep My Edits");
   await rewrite(s.file, "name,qty\ntheirs,1\n");
+  await waitFor(() => fake.warnings.length > 0);
   assert.equal(fake.warnings.length, 1);
   await s.save();
   assert.equal(fake.warnings.length, 1, "no overwrite question");
@@ -680,6 +694,7 @@ test("Load from Disk reloads even when File: Revert does nothing", async () => {
   fake.handlers["workbench.action.files.revert"] = async () => {};
   fake.toastAnswers.push("Load from Disk");
   await rewrite(s.file, "name,qty\napple,100\n");
+  await waitFor(() => s.doc.model.sheets[0].cells[1][1] === "100");
   assert.equal(s.doc.model.sheets[0].cells[1][1], "100");
   assert.equal(s.doc.isDirty, false);
 });
@@ -741,7 +756,7 @@ test("Load from Disk says so when the tab cannot be brought forward", async () =
   s.panel.reveal = () => {}; // stays in the background
   fake.toastAnswers.push("Load from Disk");
   await rewrite(s.file, "name,qty\napple,100\n");
-  await wait(1200);
+  await waitFor(() => s.doc.model.sheets[0].cells[1][1] === "100" && fake.infos.some((m) => /no-front\.csv" from disk/.test(m)));
   assert.equal(s.doc.model.sheets[0].cells[1][1], "100");
   assert.ok(!fake.commands.some(([id]) => id === "workbench.action.files.revert"));
   assert.match(fake.infos.at(-1), /Loaded "[^"]*no-front\.csv" from disk\. Its tab may still show unsaved changes/);
@@ -773,7 +788,7 @@ test("Replace on Disk lets the next save write over that version", async () => {
   fake.answers.push(undefined);
   fake.toastAnswers.push("Replace on Disk");
   await assert.rejects(s.save(), /Save cancelled/);
-  await wait(10);
+  await waitFor(() => fake.status.some((m) => /replace\.csv" replaces the version on disk/.test(m)));
   assert.match(fake.status.at(-1), /next save of "[^"]*replace\.csv" replaces the version on disk/);
   await s.save();
   assert.match(fs.readFileSync(s.file, "utf8"), /apple,5/);
