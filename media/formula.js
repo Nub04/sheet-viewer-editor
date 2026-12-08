@@ -57,7 +57,7 @@
       REFRE.lastIndex = i; m = REFRE.exec(src);
       if (m) {
         const a = parseAddr(m[3]); const b = m[4] ? parseAddr(m[4]) : a;
-        t.push({ t: 'ref', sheet: m[1] != null ? m[1].replace(/''/g, "'") : m[2], r1: Math.min(a.r, b.r), c1: Math.min(a.c, b.c), r2: Math.max(a.r, b.r), c2: Math.max(a.c, b.c), single: !m[4], bare: m[1] == null && m[2] == null && !m[4] && !m[3].includes('$') ? m[3] : undefined });
+        t.push({ t: 'ref', sheet: m[1] != null ? m[1].replace(/''/g, "'") : m[2], r1: Math.min(a.r, b.r), c1: Math.min(a.c, b.c), r2: Math.max(a.r, b.r), c2: Math.max(a.c, b.c), single: !m[4], bare: !m[4] && !m[3].includes('$') ? m[3] : undefined });
         i += m[0].length; continue;
       }
       COLRE.lastIndex = i; m = COLRE.exec(src);
@@ -266,13 +266,18 @@
     // opts.refNames: the defined names spelled like a cell ("TAX2023", from an old .xls); a reference
     // spelled so, with no $ or sheet, cannot be worked out, as the engine does not know which is meant.
     const refNames = opts.refNames ? new Set(Array.from(opts.refNames, (n) => String(n).toLowerCase())) : null;
+    // True when the reference `n` may be a name spelled like a cell (see refNames): one cell, no $,
+    // with or without a sheet (S!TAX2023 can be a name local to S).
+    const cellLikeName = (n) => n.bare !== undefined && refNames !== null && refNames.has(n.bare.toLowerCase());
     // The cells, "si:r:c", that show the file's stored result because they could not be worked out.
     const stored = new Set();
     function storedResult(si, r, c, rw) {
       const fb = opts.fallback ? opts.fallback(si, r, c, rw) : undefined;
       if (fb === undefined || fb === null) return new Unworked();
       stored.add(si + ':' + r + ':' + c);
-      // A stored error ("#N/A" as the file has it) is that error to the cells that read it.
+      // A stored error ("#N/A" as the file has it) is that error to the cells that read it. The reader
+      // keeps an error result as its text (workbookRead.ts), so a text result spelled like an error,
+      // such as ="#N/A", is taken as that error too: rare, and the reader does not say which it was.
       return typeof fb === 'string' && Object.prototype.hasOwnProperty.call(ERRCODES, fb) ? E(fb) : fb;
     }
 
@@ -363,7 +368,7 @@
         case 'name': throw new Unsupported();
         case 'unsup': throw new Unsupported();
         case 'ref': {
-          if (n.bare && refNames && refNames.has(n.bare.toLowerCase())) throw new Unsupported();
+          if (cellLikeName(n)) throw new Unsupported();
           const ti = sheetIndex(n.sheet, si);
           if (ti < 0) throw E(REF);
           const g = { rng: true, si: ti, r1: n.r1, c1: n.c1, r2: n.r2 === -1 ? Math.max(0, usedRows(ti) - 1) : n.r2, c2: n.c2 };
@@ -500,16 +505,16 @@
       SINH: math1(Math.sinh), COSH: math1(Math.cosh), TANH: math1(Math.tanh),
       DEGREES: math1((x) => x * 180 / Math.PI), RADIANS: math1((x) => x * Math.PI / 180), INT: math1(Math.floor), SIGN: math1(Math.sign),
       PI: () => Math.PI,
-      ATAN2: (a, si) => { need(a, 2, 2); return Math.atan2(num(ev(a[1], si)), num(ev(a[0], si))); },
-      LOG: (a, si) => { need(a, 1, 2); const b = a.length > 1 ? num(ev(a[1], si)) : 10; const r = Math.log(num(ev(a[0], si))) / Math.log(b); if (!isFinite(r)) throw E(NUM); return r; },
+      ATAN2: (a, si) => { need(a, 2, 2); const x = num(ev(a[0], si)); return Math.atan2(num(ev(a[1], si)), x); },
+      LOG: (a, si) => { need(a, 1, 2); const x = num(ev(a[0], si)); const b = a.length > 1 ? num(ev(a[1], si)) : 10; const r = Math.log(x) / Math.log(b); if (!isFinite(r)) throw E(NUM); return r; },
       POWER: (a, si) => { need(a, 2, 2); const r = Math.pow(num(ev(a[0], si)), num(ev(a[1], si))); if (!isFinite(r)) throw E(NUM); return r; },
       MOD: (a, si) => { need(a, 2, 2); const x = num(ev(a[0], si)), d = num(ev(a[1], si)); if (d === 0) throw E(DIV0); return x - d * Math.floor(x / d); },
       ROUND: (a, si) => { need(a, 1, 2); return round(num(ev(a[0], si)), a.length > 1 ? num(ev(a[1], si)) : 0, 'half'); },
       ROUNDUP: (a, si) => { need(a, 1, 2); return round(num(ev(a[0], si)), a.length > 1 ? num(ev(a[1], si)) : 0, 'up'); },
       ROUNDDOWN: (a, si) => { need(a, 1, 2); return round(num(ev(a[0], si)), a.length > 1 ? num(ev(a[1], si)) : 0, 'down'); },
       TRUNC: (a, si) => { need(a, 1, 2); return round(num(ev(a[0], si)), a.length > 1 ? num(ev(a[1], si)) : 0, 'down'); },
-      CEILING: (a, si) => { need(a, 1, 2); const s = a.length > 1 ? num(ev(a[1], si)) : 1; return s === 0 ? 0 : Math.ceil(num(ev(a[0], si)) / s) * s; },
-      FLOOR: (a, si) => { need(a, 1, 2); const s = a.length > 1 ? num(ev(a[1], si)) : 1; if (s === 0) throw E(DIV0); return Math.floor(num(ev(a[0], si)) / s) * s; },
+      CEILING: (a, si) => { need(a, 1, 2); const x = num(ev(a[0], si)); const s = a.length > 1 ? num(ev(a[1], si)) : 1; return s === 0 ? 0 : Math.ceil(x / s) * s; },
+      FLOOR: (a, si) => { need(a, 1, 2); const x = num(ev(a[0], si)); const s = a.length > 1 ? num(ev(a[1], si)) : 1; if (s === 0) throw E(DIV0); return Math.floor(x / s) * s; },
       FACT: (a, si) => { need(a, 1, 1); const n = Math.trunc(num(ev(a[0], si))); if (n < 0 || n > 170) throw E(NUM); let r = 1; for (let i = 2; i <= n; i++) r *= i; return r; },
       RAND: () => Math.random(),
       RANDBETWEEN: (a, si) => { need(a, 2, 2); const lo = Math.ceil(num(ev(a[0], si))), hi = Math.floor(num(ev(a[1], si))); return lo + Math.floor(Math.random() * (hi - lo + 1)); },
@@ -521,10 +526,10 @@
       LOWER: (a, si) => { need(a, 1, 1); return str(ev(a[0], si)).toLowerCase(); },
       PROPER: (a, si) => { need(a, 1, 1); return str(ev(a[0], si)).toLowerCase().replace(/(^|[^a-z])([a-z])/g, (m, p, c) => p + c.toUpperCase()); },
       TRIM: (a, si) => { need(a, 1, 1); return str(ev(a[0], si)).trim().replace(/ +/g, ' '); },
-      LEFT: (a, si) => { need(a, 1, 2); const n = a.length > 1 ? num(ev(a[1], si)) : 1; if (n < 0) throw E(VALUE); return str(ev(a[0], si)).slice(0, n); },
-      RIGHT: (a, si) => { need(a, 1, 2); const n = a.length > 1 ? num(ev(a[1], si)) : 1; if (n < 0) throw E(VALUE); const s = str(ev(a[0], si)); return n === 0 ? '' : s.slice(-n); },
+      LEFT: (a, si) => { need(a, 1, 2); const s = str(ev(a[0], si)); const n = a.length > 1 ? num(ev(a[1], si)) : 1; if (n < 0) throw E(VALUE); return s.slice(0, n); },
+      RIGHT: (a, si) => { need(a, 1, 2); const s = str(ev(a[0], si)); const n = a.length > 1 ? num(ev(a[1], si)) : 1; if (n < 0) throw E(VALUE); return n === 0 ? '' : s.slice(-n); },
       MID: (a, si) => { need(a, 3, 3); const s = str(ev(a[0], si)); const st = num(ev(a[1], si)), n = num(ev(a[2], si)); if (st < 1 || n < 0) throw E(VALUE); return s.substr(st - 1, n); },
-      REPT: (a, si) => { need(a, 2, 2); const n = num(ev(a[1], si)); if (n < 0) throw E(VALUE); return str(ev(a[0], si)).repeat(n); },
+      REPT: (a, si) => { need(a, 2, 2); const s = str(ev(a[0], si)); const n = num(ev(a[1], si)); if (n < 0) throw E(VALUE); return s.repeat(n); },
       EXACT: (a, si) => { need(a, 2, 2); return str(ev(a[0], si)) === str(ev(a[1], si)); },
       SUBSTITUTE: (a, si) => {
         need(a, 3, 4); const s = str(ev(a[0], si)), o = str(ev(a[1], si)), n = str(ev(a[2], si));
@@ -532,8 +537,8 @@
         if (a.length > 3) { let k = num(ev(a[3], si)), i = -1; while (k-- > 0) { i = s.indexOf(o, i + 1); if (i < 0) return s; } return s.slice(0, i) + n + s.slice(i + o.length); }
         return s.split(o).join(n);
       },
-      FIND: (a, si) => { need(a, 2, 3); const i = str(ev(a[1], si)).indexOf(str(ev(a[0], si)), a.length > 2 ? num(ev(a[2], si)) - 1 : 0); if (i < 0) throw E(VALUE); return i + 1; },
-      SEARCH: (a, si) => { need(a, 2, 3); const i = str(ev(a[1], si)).toLowerCase().indexOf(str(ev(a[0], si)).toLowerCase(), a.length > 2 ? num(ev(a[2], si)) - 1 : 0); if (i < 0) throw E(VALUE); return i + 1; },
+      FIND: (a, si) => { need(a, 2, 3); const t = str(ev(a[0], si)); const i = str(ev(a[1], si)).indexOf(t, a.length > 2 ? num(ev(a[2], si)) - 1 : 0); if (i < 0) throw E(VALUE); return i + 1; },
+      SEARCH: (a, si) => { need(a, 2, 3); const t = str(ev(a[0], si)).toLowerCase(); const i = str(ev(a[1], si)).toLowerCase().indexOf(t, a.length > 2 ? num(ev(a[2], si)) - 1 : 0); if (i < 0) throw E(VALUE); return i + 1; },
       VALUE: (a, si) => { need(a, 1, 1); const v = scalar(ev(a[0], si)); if (typeof v === 'number') return v; const s = String(v === null ? '' : v).trim().replace(/,/g, ''); if (s.endsWith('%') && NUMLIT.test(s.slice(0, -1))) return parseFloat(s) / 100; if (!NUMLIT.test(s)) throw E(VALUE); return parseFloat(s); },
       TEXT: (a, si) => { need(a, 2, 2); return textFmt(scalar(ev(a[0], si)), str(ev(a[1], si)), shift); },
       ISNUMBER: (a, si) => { need(a, 1, 1); try { return typeof scalar(ev(a[0], si)) === 'number'; } catch (e) { if (e instanceof XlErr) return false; throw e; } },
@@ -544,8 +549,9 @@
       ISERR: (a, si) => { need(a, 1, 1); try { scalar(ev(a[0], si)); return false; } catch (e) { if (e instanceof XlErr) return e.code !== NA; throw e; } },
       ISNA: (a, si) => { need(a, 1, 1); try { scalar(ev(a[0], si)); return false; } catch (e) { if (e instanceof XlErr) return e.code === NA; throw e; } },
       NA: () => { throw E(NA); },
-      ROW: (a, si) => { if (!a.length) throw E(VALUE); const n = a[0]; if (n.k !== 'ref') throw E(VALUE); return n.r1 + 1; },
-      COLUMN: (a, si) => { if (!a.length) throw E(VALUE); const n = a[0]; if (n.k !== 'ref') throw E(VALUE); return n.c1 + 1; },
+      // These read where the argument is, not its value: a name (or none, the formula's own cell) cannot be worked out here.
+      ROW: (a, si) => { const n = a[0]; if (!n || n.k !== 'ref' || cellLikeName(n)) throw new Unsupported(); return n.r1 + 1; },
+      COLUMN: (a, si) => { const n = a[0]; if (!n || n.k !== 'ref' || cellLikeName(n)) throw new Unsupported(); return n.c1 + 1; },
       ROWS: (a, si) => { need(a, 1, 1); return rowsOf(rangeOf(a[0], si)); },
       COLUMNS: (a, si) => { need(a, 1, 1); return colsOf(rangeOf(a[0], si)); },
       INDEX: (a, si) => {

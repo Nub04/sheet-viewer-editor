@@ -8,7 +8,7 @@ const assert = require("node:assert/strict");
 const path = require("path");
 const { zipSync, unzipSync, strToU8, strFromU8 } = require("fflate");
 const XLSX = require("xlsx");
-const { installDom } = require("./webview-logic-dom.js");
+const { installDom, flush } = require("./webview-logic-dom.js");
 const { loadTs } = require("./helpers/bundle");
 
 const repo = path.join(__dirname, "..");
@@ -85,7 +85,7 @@ test("an unknown function, text the engine cannot parse and a table reference: t
   assert.equal(e.isStored(0, 0, 3), true);
 });
 
-test("a name spelled like a cell (TAX2023) is that cell without refNames, and cannot be worked out with them", () => {
+test("a name spelled like a cell (TAX2023) is that cell without refNames, and cannot be worked out with them, with or without a sheet", () => {
   const rows = [["=TAX2023*2", "=IFERROR(TAX2023*2,9)"]];
   const fc = { "0:0": [rows[0][0], 0.4], "0:1": [rows[0][1], 0.4] };
   // Without the list, TAX2023 reads as the (empty) cell in column TAX: 0.
@@ -93,9 +93,11 @@ test("a name spelled like a cell (TAX2023) is that cell without refNames, and ca
   const e = engineOver(rows, fc, { refNames: ["TAX2023"] });
   assert.equal(shown(e, 0, 0), "0.4");
   assert.equal(shown(e, 0, 1), "0.4");
-  // Any case, and $ or a sheet prefix still make it a cell.
-  const e2 = engineOver([["=tax2023+1", "=$TAX$2023+1", "=S!TAX2023+1"]], {}, { refNames: ["TAX2023"] });
-  assert.deepEqual([0, 1, 2].map((c) => shown(e2, 0, c)), ["#NAME?", "1", "1"]);
+  // Any case, and with a sheet (a sheet's own name, S!TAX2023): a name. A $ makes it a cell.
+  const e2 = engineOver([["=tax2023+1", "=$TAX$2023+1", "=S!TAX2023+1", "=S!$TAX$2023+1"]], {}, { refNames: ["TAX2023"] });
+  assert.deepEqual([0, 1, 2, 3].map((c) => shown(e2, 0, c)), ["#NAME?", "1", "#NAME?", "1"]);
+  const e3 = engineOver([["=S!TAX2023*2"]], { "0:0": ["=S!TAX2023*2", 0.4] }, { refNames: ["TAX2023"] });
+  assert.equal(shown(e3, 0, 0), "0.4");
 });
 
 test("a cell that reads a cell the engine cannot work out uses that cell's stored result, or cannot be worked out either", () => {
@@ -130,6 +132,33 @@ test("a stored error is an error value: IFERROR in a cell that reads it catches 
   assert.equal(shown(e, 0, 0), "#NAME?");
   assert.ok(e.value(0, 0, 0) instanceof Formula.XlErr);
   assert.equal(shown(e, 0, 1), "x");
+});
+
+test("ROW and COLUMN of a name, or of a name spelled like a cell, cannot be worked out: no function catches them", () => {
+  const rows = [["10", "0.2", "=IFERROR(ROW(Data),0)", "=ISERROR(COLUMN(Rate))", "=ROW(TAX2023)", "=COLUMN(TAX2023)+0", "=ROW(Data)", "=IFERROR(ROW(),0)", "=ROW(A3)+COLUMN(C1)"]];
+  const fc = {};
+  [1, false, 1, 2, 1, 1].forEach((v, i) => (fc[`0:${i + 2}`] = [rows[0][i + 2], v]));
+  const e = engineOver(rows, fc, { refNames: ["TAX2023"] });
+  assert.deepEqual([2, 3, 4, 5, 6, 7, 8].map((c) => shown(e, 0, c)), ["1", "FALSE", "1", "2", "1", "1", "6"]);
+  // A reference is still worked out: ROW(A3)+COLUMN(C1) is 6.
+  assert.equal(e.isStored(0, 0, 8), false);
+});
+
+test("ISBLANK of a name, and a stored result of null (an undefined one sent as JSON), are not values", () => {
+  const rows = [["=ISBLANK(Rate)", "=Rate*2"]];
+  const e = engineOver(rows, { "0:0": [rows[0][0], false], "0:1": [rows[0][1], null] });
+  assert.equal(shown(e, 0, 0), "FALSE");
+  assert.equal(e.isStored(0, 0, 0), true);
+  assert.equal(shown(e, 0, 1), "#NAME?");
+});
+
+test("a function of two arguments meets the first one's error first, as Excel does", () => {
+  const fns = ["ATAN2", "LOG", "CEILING", "FLOOR", "FIND", "SEARCH", "LEFT", "RIGHT", "REPT", "POWER", "MOD", "ROUND"];
+  const e = engineOver([fns.map((f) => `=${f}(#N/A,#DIV/0!)`)]);
+  assert.deepEqual(fns.map((_, c) => shown(e, 0, c)), fns.map(() => "#N/A"));
+  // The reviewer's case: ATAN2's own error first, not a name's.
+  const e2 = engineOver([["=ATAN2(#N/A,#NAME?)"]], { "0:0": ["=ATAN2(#N/A,#NAME?)", "#N/A"] });
+  assert.equal(shown(e2, 0, 0), "#N/A");
 });
 
 // ------------------------------------------------------------------ saves
@@ -227,6 +256,18 @@ test("Save (full rewrite): each formula over a name keeps its stored result and 
   assert.match(workbookXml(out), /<calcPr fullCalcOnLoad="1"\/><\/workbook>$/);
 });
 
+test("Save As .xlsm (a rewrite) asks Excel to recalculate too", () => {
+  const out = wb.serializeModel(wb.retarget(readNamed(), "xlsm")).bytes;
+  assert.deepEqual(columnC(out), STORED);
+  assert.match(workbookXml(out), /<calcPr fullCalcOnLoad="1"\/><\/workbook>$/);
+});
+
+test("a name spelled like a cell in lower case (tax2023) is a name to the host's engine too", () => {
+  const m = reader.readWorkbook(book([["S", `<row r="1">${v("A1", 0.2)}${f("B1", "tax2023*2", 0.4)}</row>`]], `<definedName name="tax2023">S!$A$1</definedName>`), "xlsx");
+  assert.deepEqual(wb.refNamesOf(m), ["tax2023"]);
+  assert.equal(Formula.display(wb.engineOf(m).value(0, 0, 1)), "0.4");
+});
+
 test("Save As .csv and .ods write the stored result of each formula over a name", () => {
   const csv = new TextDecoder().decode(wb.serializeModel(wb.retarget(readNamed(), "csv", 0)).bytes).split(/\r?\n/);
   assert.deepEqual(
@@ -287,6 +328,65 @@ test("grid: a cell that shows its stored result is marked and says so; the cell-
   // Worked out here, or nothing stored: no mark.
   for (const c of [0, 3, 4]) assert.ok(!td(0, c).classList.contains("stored"));
   assert.ok(!td(0, 3).title);
+});
+
+test("grid: a marked formula edited into one worked out here loses the mark and the title, and gets them back with the file's text", async () => {
+  const { dom, td } = bootGrid();
+  const grid = dom.document.getElementById("grid");
+  /** Types `text` into the cell at r, c and presses Enter, as the user does. */
+  const type = async (r, c, text) => {
+    dom.fire(td(r, c), "mousedown", { button: 0, shiftKey: false });
+    dom.fire(td(r, c), "mouseup", { button: 0 });
+    dom.fire(td(r, c), "dblclick", {});
+    const input = grid.querySelector("input");
+    input.value = text;
+    dom.fire(input, "keydown", { key: "Enter" });
+    await flush();
+  };
+  const cells = [["10", "=Rate*A1"]];
+  await dom.message({ type: "init", fileType: "xlsx", fileName: "t.xlsx", sheets: [{ name: "S", editable: true, fc: { "0:1": ["=Rate*A1", 2] }, cells }] });
+  assert.ok(td(0, 1).classList.contains("stored"));
+  await type(0, 1, "=A1*2");
+  assert.equal(td(0, 1).textContent, "20");
+  assert.ok(!td(0, 1).classList.contains("stored"), "the class goes");
+  assert.ok(!td(0, 1).title, "and the title");
+  await type(0, 1, "=Rate*A1");
+  assert.equal(td(0, 1).textContent, "2");
+  assert.ok(td(0, 1).classList.contains("stored"));
+  assert.equal(td(0, 1).title, TITLE);
+});
+
+test("grid: cell updates that come while another cell is being typed in mark and unmark the cells they redraw in place", async () => {
+  const { dom, td } = bootGrid();
+  const grid = dom.document.getElementById("grid");
+  const cells = [["10", "=Rate*A1", "x"]];
+  await dom.message({ type: "init", fileType: "xlsx", fileName: "t.xlsx", sheets: [{ name: "S", editable: true, fc: { "0:1": ["=Rate*A1", 2] }, cells }] });
+  assert.ok(td(0, 1).classList.contains("stored"));
+  // C1 is being typed in, so the update redraws B1 in place.
+  dom.fire(td(0, 2), "mousedown", { button: 0, shiftKey: false });
+  dom.fire(td(0, 2), "mouseup", { button: 0 });
+  dom.fire(td(0, 2), "dblclick", {});
+  assert.ok(grid.querySelector("input"), "an editor is open");
+  const b1 = td(0, 1);
+  await dom.message({ type: "cells", sheet: 0, updates: [[0, 1, "=A1*3"]] });
+  assert.equal(td(0, 1), b1, "the same element");
+  assert.equal(b1.textContent, "30");
+  assert.ok(!b1.classList.contains("stored"), "the class goes");
+  assert.equal(b1.title, "", "and the title");
+  // An undo puts B1's formula back as the file has it.
+  await dom.message({ type: "cells", sheet: 0, updates: [[0, 1, "=Rate*A1"]] });
+  assert.equal(b1.textContent, "2");
+  assert.ok(b1.classList.contains("stored"));
+  assert.equal(b1.title, TITLE);
+});
+
+test("grid: a stored result sent as null (an undefined one, through JSON) shows #NAME?, not 0", async () => {
+  const { dom, td } = bootGrid();
+  const sheets = JSON.parse(JSON.stringify([{ name: "S", editable: true, fc: { "0:0": ["=Rate*2", undefined] }, cells: [["=Rate*2"]] }]));
+  assert.equal(sheets[0].fc["0:0"][1], null);
+  await dom.message({ type: "init", fileType: "xlsx", fileName: "t.xlsx", sheets });
+  assert.equal(td(0, 0).textContent, "#NAME?");
+  assert.ok(!td(0, 0).classList.contains("stored"));
 });
 
 test("grid: a workbook with a cut sheet shows each formula's stored result, marked", async () => {
