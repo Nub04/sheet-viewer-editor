@@ -97,6 +97,19 @@ function holdingDocx<T>(work: () => Thenable<T>): Promise<T> {
     });
 }
 
+/**
+ * Shows the offer to undo a save of the preview named `said`. Made here, outside the preview's
+ * scope, so an offer left up (VS Code keeps it until it is answered or cleared) holds the name,
+ * the ticket and `undo`, which the preview empties when it closes: not the preview itself.
+ */
+function offerUndoSave(said: string, ticket: DocxEdit.SaveTicket, undo: { restore?: (ticket: DocxEdit.SaveTicket) => Promise<void> }): void {
+  void vscode.window.showInformationMessage(`Saved ${said}.`, "Undo save").then((choice) => {
+    if (choice !== "Undo save") return;
+    if (undo.restore) return undo.restore(ticket);
+    void vscode.window.showInformationMessage(`The preview of ${said} was closed, so its save can no longer be undone here.`);
+  });
+}
+
 /** Tests and the soak: the releases of docxedit.js and pptx.js. */
 export const previewIdleForTesting = {
   docx: docxRelease,
@@ -200,9 +213,14 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     const dropSession = () => {
       if (docxPanelClosed && docxSaving === 0 && !docxSession?.keepsFailedSave) docxSession = undefined;
     };
+    // What the "Undo save" offers reach of this preview (see offerUndoSave); emptied when it closes.
+    // A closed preview's save cannot be undone (its session keeps only a failed save's bytes),
+    // so an offer answered then says so, as restoreSave would.
+    const undo: { restore?: (ticket: DocxEdit.SaveTicket) => Promise<void> } = { restore: (ticket) => restoreSave(ticket) };
     if (kind === "docx") docxHolds++;
     panel.onDidDispose(() => {
       docxPanelClosed = true;
+      undo.restore = undefined;
       docxSession?.dispose();
       dropSession();
       if (kind === "docx") {
@@ -291,9 +309,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
             const { ticket } = result;
             await post({ type: "docxSaved", ok: true });
             // Not awaited: the save is complete, and the offer to undo stays up while the user keeps working.
-            void vscode.window.showInformationMessage(`Saved ${said}.`, "Undo save").then((choice) => {
-              if (choice === "Undo save") return restoreSave(ticket);
-            });
+            offerUndoSave(said, ticket, undo);
             return;
           }
           case "failed": {

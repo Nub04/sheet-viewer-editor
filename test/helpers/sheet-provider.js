@@ -422,6 +422,7 @@ async function openPreview(file, context = { globalStorageUri: Uri.file(path.joi
   return {
     posted,
     provider,
+    panel,
     send: async (m) => onMessage && (await onMessage(m)),
     close: () => disposers.forEach((f) => f()),
   };

@@ -356,6 +356,30 @@ test("docxedit.js: an \"Undo save\" offer still up holds no copy of the Word edi
   sp.resetFake();
 });
 
+test("an \"Undo save\" offer still up holds nothing of its closed preview: not its panel, not the file's bytes", async () => {
+  const timers = useFakeTimers();
+  sp.resetFake();
+  sp.fake.replies = [];
+  const panels = [];
+  for (let cycle = 0; cycle < 3; cycle++) {
+    let p = await sp.openPreview(docxCopy(`held${cycle}.docx`));
+    const list = await listParagraphs(p);
+    await p.send({ type: "docxSave", edits: { 0: `Edit ${cycle}` }, digest: list.digest });
+    panels.push(new WeakRef(p.panel));
+    p.close();
+    p = undefined;
+    timers.run(2);
+  }
+  assert.equal(sp.fake.replies.length, 3, "three offers up");
+  for (const [i, ref] of panels.entries()) assert.ok(await collected(ref), `the panel of cycle ${i} is collected while its offer is up`);
+  // Answered late, the offer still says the preview was closed.
+  sp.fake.infos.length = 0;
+  sp.fake.replies[2].answer("Undo save");
+  for (let i = 0; i < 20 && sp.fake.infos.length === 0; i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(sp.fake.infos, ["The preview of held2.docx was closed, so its save can no longer be undone here."]);
+  sp.resetFake();
+});
+
 test("docxedit.js: kept while the offer to restore a failed save is up, after its preview closed; released once it is answered", async () => {
   const timers = useFakeTimers();
   sp.resetFake();
