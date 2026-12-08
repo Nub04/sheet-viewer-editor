@@ -822,3 +822,67 @@ test(".mat: the writer itself refuses text a class cannot hold, so a model it wa
     assert.throws(() => h.workbook.serializeModel(model), /single|double|number/, `"${text}" was written`);
   }
 });
+
+// ------------------------------------------------------------ bounds on what a file shows
+
+const { loadTs: loadMatTs } = require("./helpers/bundle");
+
+/** A double matrix of zeros, built as bytes (no grid of numbers first). */
+function zeros(name, rows, cols) {
+  const flags = new Uint8Array(8);
+  new DataView(flags.buffer).setUint32(0, CLASSES.double.cls, true);
+  const dims = new Uint8Array(8);
+  new DataView(dims.buffer).setInt32(0, rows, true);
+  new DataView(dims.buffer).setInt32(4, cols, true);
+  return element(mi.MATRIX, concat([element(mi.UINT32, flags), element(mi.INT32, dims), element(mi.INT8, Buffer.from(name)), element(mi.DOUBLE, new Uint8Array(rows * cols * 8))]));
+}
+const { parseMat } = loadMatTs("src/sheet/mat.ts");
+
+test("a variable with a size below 0 is shown read-only, with no cells, and kept as it is", () => {
+  const el = matrix("neg", "double", [[1, 2]], { patch: () => {} });
+  // Set the dimensions to -1 x -2 (the dims element's data starts 8 + 16 + 8 bytes in).
+  const v = new DataView(el.buffer, el.byteOffset);
+  v.setInt32(8 + 16 + 8, -1, true);
+  v.setInt32(8 + 16 + 12, -2, true);
+  const [neg] = parseMat(file(el)).variables;
+  assert.equal(neg.editable, false);
+  assert.deepEqual(neg.data, []);
+  assert.match(neg.note, /size below 0/);
+  assert.ok(same(neg.raw, el));
+});
+
+test("all the variables of a file together show at most 20,000,000 cells: the rest are read-only and kept", () => {
+  // 1,000 x 20,000 zeros: 20,000,000 cells, all a file may show, in 160 KB of zlib.
+  const big = compressed(zeros("big", 1000, 20000));
+  const small = matrix("small", "double", [[1], [2]]);
+  const [b, s] = parseMat(file(big, small)).variables;
+  assert.equal(b.editable, true);
+  assert.equal(b.data.length, 1000);
+  assert.equal(s.editable, false);
+  assert.deepEqual(s.data, []);
+  assert.match(s.note, /20,000,000 cells and 2,097,152 rows/);
+  assert.ok(same(s.raw, small));
+});
+
+test("all the variables of a file together show at most 2,097,152 rows, however few their cells", () => {
+  // Two columns of 1,100,000 zeros: 2,200,000 rows, far under 20,000,000 cells.
+  const first = compressed(zeros("first", 1_100_000, 1));
+  const second = compressed(zeros("second", 1_100_000, 1));
+  const [a, b] = parseMat(file(first, second)).variables;
+  assert.equal(a.editable, true);
+  assert.equal(a.data.length, 1_100_000);
+  assert.equal(b.editable, false);
+  assert.deepEqual(b.data, []);
+  assert.match(b.note, /20,000,000 cells and 2,097,152 rows/);
+});
+
+test("a char array's cells count toward the cells all the variables of a file may show", () => {
+  // 1,000 rows of 20,000 characters: 20,000,000 cells, as many as a file may show.
+  const text = charMatrix("text", Array.from({ length: 1000 }, () => "a".repeat(20000)));
+  const small = matrix("small", "double", [[1], [2]]);
+  const [t, s] = parseMat(file(compressed(text), small)).variables;
+  assert.equal(t.editable, true);
+  assert.equal(t.data.length, 1000);
+  assert.equal(s.editable, false);
+  assert.match(s.note, /20,000,000 cells and 2,097,152 rows/);
+});

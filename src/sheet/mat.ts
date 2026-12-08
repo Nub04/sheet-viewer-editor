@@ -3,7 +3,7 @@
 // other variable (cell, struct, object, sparse, complex, N-D) is kept as its
 // original bytes, so it survives a save untouched.
 import { inflateSync } from "zlib";
-import { MAX_MAT_ELEMENT_BYTES, MAX_SHEET_CELLS, countText } from "./limits";
+import { MAX_MAT_ELEMENT_BYTES, MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_ROWS, countText } from "./limits";
 import { shownText } from "../shown";
 
 // Data types (miTYPE)
@@ -224,8 +224,18 @@ function readInt32s(view: DataView, off: number, count: number, le: boolean): nu
   return out;
 }
 
+/**
+ * The cells and rows the variables read so far show, against the bounds a workbook has: each is
+ * held as text, and a file of a few KB of compressed zeros can claim several variables at
+ * MAX_SHEET_CELLS each (2,000,000 rows of one column kept 373 MB).
+ */
+interface Shown {
+  cells: number;
+  rows: number;
+}
+
 /** Parse a miMATRIX payload that starts at `start`. */
-function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array): MatVariable {
+function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array, shown: Shown): MatVariable {
   let off = start;
   const flagsTag = readTag(view, off, le);
   const flags = view.getUint32(flagsTag.dataOffset, le);
@@ -249,6 +259,10 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
   const cols = dims[1] || 0;
   const v: MatVariable = { name, className, dims, data: [], editable: false, raw, visible: true, flags, nzmax };
 
+  if (dims.some((d) => d < 0)) {
+    v.note = `${className} array with a size below 0 (${dims.join("×")}), shown read-only`;
+    return v;
+  }
   if (dims.length !== 2) {
     v.note = `${dims.join("×")} ${className} array (N-D), shown read-only`;
     return v;
@@ -266,6 +280,12 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
   // too big for the grid stays read-only and is kept as it is.
   if (rows * cols > MAX_SHEET_CELLS) {
     v.note = `${rows}×${cols} ${className} array, more than the ${countText(MAX_SHEET_CELLS)} cells the grid shows, shown read-only`;
+    return v;
+  }
+
+  // All the variables of a file together show what all the sheets of a workbook may.
+  if (shown.cells + rows * cols > MAX_WORKBOOK_CELLS || shown.rows + rows > MAX_WORKBOOK_ROWS) {
+    v.note = `${rows}×${cols} ${className} array, past the ${countText(MAX_WORKBOOK_CELLS)} cells and ${countText(MAX_WORKBOOK_ROWS)} rows the grid shows for all the variables of a file, shown read-only`;
     return v;
   }
 
@@ -314,6 +334,8 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
       lines.push([s]);
     }
     v.data = lines;
+    shown.cells += count;
+    shown.rows += rows;
     v.editable = true;
     v.note = "char array: each MATLAB row is one editable text cell";
     return v;
@@ -328,6 +350,8 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
     grid.push(row);
   }
   v.data = grid;
+  shown.cells += count;
+  shown.rows += rows;
   v.editable = true;
   return v;
 }
@@ -365,6 +389,7 @@ export function parseMat(bytes: Uint8Array): MatFile {
   const header = bytes.slice(0, 128);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const variables: MatVariable[] = [];
+  const shown: Shown = { cells: 0, rows: 0 };
   let off = 128;
   while (off + 8 <= bytes.length) {
     let tag: Tag;
@@ -376,7 +401,7 @@ export function parseMat(bytes: Uint8Array): MatFile {
     // Compressed elements are not padded to 8 bytes.
     const end = tag.type === miCOMPRESSED ? tag.dataOffset + tag.nbytes : tag.nextOffset;
     const raw = bytes.slice(off, Math.min(end, bytes.length));
-    variables.push(parseElement(tag, bytes, view, littleEndian, raw));
+    variables.push(parseElement(tag, bytes, view, littleEndian, raw, shown));
     if (end <= off) break;
     off = end;
   }
@@ -420,7 +445,7 @@ function hidden(raw: Uint8Array): MatVariable {
   return { name: "", className: "", dims: [], data: [], editable: false, raw, visible: false };
 }
 
-function parseElement(tag: Tag, bytes: Uint8Array, view: DataView, le: boolean, raw: Uint8Array): MatVariable {
+function parseElement(tag: Tag, bytes: Uint8Array, view: DataView, le: boolean, raw: Uint8Array, shown: Shown): MatVariable {
   if (tag.type === miCOMPRESSED) {
     let inflated: Uint8Array;
     try {
@@ -437,14 +462,14 @@ function parseElement(tag: Tag, bytes: Uint8Array, view: DataView, le: boolean, 
     }
     if (innerTag.type !== miMATRIX) return hidden(raw);
     try {
-      return parseMatrix(inner, innerTag.dataOffset, le, raw);
+      return parseMatrix(inner, innerTag.dataOffset, le, raw, shown);
     } catch {
       return unreadable(raw, "A variable could not be parsed");
     }
   }
   if (tag.type === miMATRIX) {
     try {
-      return parseMatrix(view, tag.dataOffset, le, raw);
+      return parseMatrix(view, tag.dataOffset, le, raw, shown);
     } catch {
       return unreadable(raw, "A variable could not be parsed");
     }
