@@ -16,7 +16,9 @@ font, XMind, and archive files that VS Code cannot open on its own.
   back in its original format.
 - **Formulas**: type `=SUM(A1:A5)`, `=IF(B2>10,"big","small")`, `=VLOOKUP(...)` and
   more in any cell of an Excel or ODS file. The grid shows the result, the formula
-  bar shows the formula, and the file is saved with the formula intact.
+  bar shows the formula, and the file is saved with the formula intact. A
+  formula the grid cannot work out shows the result the file stores (see
+  "Formula results" below).
 - **Undo / redo**: standard `Ctrl+Z` / `Ctrl+Y` work through VS Code.
 - **Add / remove rows and columns** from the toolbar.
 - **Find**: type in the search box to highlight matching cells. `Enter` and
@@ -199,6 +201,23 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   `2023-03-15 18:00` or `18:00`, by their format, on the same day in every time
   zone. Save As `.csv` or `.tsv` writes the sheet on screen, and asks first when
   the workbook has others.
+- **Formula results:** the grid works out formulas itself, with the functions
+  it has. It cannot work out a formula that uses a defined name or a table
+  reference (`=Rate*A1`, `=SUM(Table1[Amount])`), one with a function it does
+  not have, or one it cannot read. Such a cell shows the result the file
+  stores, in italics, with the tooltip "Stored result from the file; not
+  recalculated here". It keeps that result when the cells it reads change,
+  until you edit its formula. A function that catches errors, such as
+  `IFERROR`, `IFNA`, `ISERROR` or `ISNUMBER`, does not turn such a formula into
+  its own answer: `=IFERROR(Rate*A1,0)` shows what the file stores, not 0. A
+  formula that reads such a cell works from its stored result. A name spelled
+  like a cell, such as `TAX2023` in an old `.xls`, is taken as a name, not as
+  that cell. A formula with no stored result that the grid cannot work out
+  (one you typed or changed, for example) shows `#NAME?`. Saves write the
+  stored result too: a rebuilt workbook, an `.xls` or `.xlsb` saved as values,
+  and Save As `.csv`, `.tsv` or `.ods`. A rebuilt `.xlsx` or `.xlsm` asks Excel
+  to work out every formula again when it opens the file, as one saved in place
+  already did.
 - **CSV / TSV:** every field is kept as the exact text in the file, so leading
   zeros, long IDs, `1.50`, and dates are never converted. A file saved without
   edits is byte-for-byte the same, including its BOM, line endings, and quoting.
@@ -246,7 +265,11 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     only its first rows and says so above the grid. Its workbook is then
     read-only: no cell can be changed, and it is never saved, so the rows not
     shown stay in the file. A stray value far down a wide sheet can do this: one
-    in the last row of a sheet 20 columns wide does.
+    in the last row of a sheet 20 columns wide does. In a workbook with a sheet
+    cut this way (here or by the bounds below), every formula shows the result
+    the file stores, marked as under "Formula results" above, and none is worked
+    out here, since it could read only the cells shown; a formula with no stored
+    result shows `#NAME?`.
   - All the sheets of a workbook together show at most 20,000,000 cells, counted
     the same way. The sheets are filled in order, and a sheet past that shows its
     first rows or nothing, says so above the grid, and makes the workbook
