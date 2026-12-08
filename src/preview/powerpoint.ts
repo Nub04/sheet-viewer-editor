@@ -205,7 +205,7 @@ export function realHostProbe(): HostProbe {
 }
 
 let cachedHost: Host | undefined;
-/** Detected once per extension host process. */
+/** Detected once per load of this module: again after an idle release gives the module back (see pptxHost.ts). */
 export function currentHost(): Host {
   return (cachedHost ??= detectHost(realHostProbe()));
 }

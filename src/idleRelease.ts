@@ -44,6 +44,8 @@ export class IdleRelease {
       busy: () => boolean;
       /** Clears every reference to the module and unloads its files. */
       release: () => void;
+      /** False while the module is not loaded: a check then ends with no release counted. */
+      loaded?: () => boolean;
       delayMs?: number;
     },
   ) {}
@@ -85,7 +87,7 @@ export class IdleRelease {
 
   private check(): void {
     this.timer = undefined;
-    if (this.stopped) return;
+    if (this.stopped || this.opts.loaded?.() === false) return;
     if (this.usedSinceArmed || this.opts.busy()) {
       this.arm();
       return;

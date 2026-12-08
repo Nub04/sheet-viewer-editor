@@ -22,6 +22,7 @@ let liveDocuments = 0;
 /** Opens still reading, and saves, reverts and backups still running. */
 let workbookHolds = 0;
 const workbookRelease = new IdleRelease({
+  loaded: () => workbookModule !== undefined,
   busy: () => {
     if (liveDocuments > 0 || workbookHolds > 0) return true;
     const reads = workbookModule?.readState();

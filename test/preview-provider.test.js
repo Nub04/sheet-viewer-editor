@@ -379,6 +379,18 @@ test("Extract skips files that unpack to more than 512 MB, writes the rest, and 
   ]);
 });
 
+test("Extract names a skipped file by the name after its folders, a backslash ending a folder too, as its other messages do", async () => {
+  const files = { "a.txt": strToU8("A"), "deep\\er\\big.bin": strToU8("b") };
+  const file = path.join(tmpRoot, "big-deep.zip");
+  fs.writeFileSync(file, declaring(zipSync(files), ["deep\\er\\big.bin"], 600 * 1024 * 1024));
+  const { send, dir } = await openPanel(file);
+  pickedFolder = Uri.file(path.join(dir, "out-big-deep"));
+  notices.length = 0;
+  await send({ type: "ready" });
+  await send({ type: "extract" });
+  assert.deepEqual(notices, [["warning", "Extracted 1 file. Skipped 1 file that needs more than 512 MB to read, more than one read may hold here: big.bin."]]);
+});
+
 test("Extract's progress counts the files it skips, so the bar reaches its end", async () => {
   const files = { "a.txt": strToU8("A"), "big.bin": strToU8("b"), "z.txt": strToU8("Z") };
   const file = path.join(tmpRoot, "progress.zip");

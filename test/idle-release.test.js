@@ -51,6 +51,13 @@ function useFakeTimers() {
   const timers = fakeTimers();
   sheetIdle().timers(timers);
   previewIdle().timers(timers);
+  // A check an earlier test left pending was armed on its timers: armed again on these.
+  for (const release of [sheetIdle().release, previewIdle().docx, previewIdle().pptx]) {
+    if (!release.pending) continue;
+    release.stop();
+    release.resume();
+    release.touch();
+  }
   return timers;
 }
 
@@ -73,7 +80,12 @@ async function readsDone() {
   for (let i = 0; i < 500 && (state().running || state().waiting > 0); i++) await new Promise((r) => setTimeout(r, 10));
 }
 
-const exportsRef = (file) => new WeakRef(require.cache[file].exports);
+/**
+ * A function or class `file` defines (`name` among its exports): collected once nothing holds the
+ * module. Not the exports object itself, which esbuild builds as a fresh object that nothing
+ * else need hold.
+ */
+const definedRef = (file, name) => new WeakRef(require.cache[file].exports[name]);
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
 
 /** Open a sheet, let the grid ask for it, and close it as VS Code does (panel, then document). */
@@ -90,7 +102,7 @@ test("workbook.js: given back after the idle delay once every sheet is closed, a
   assert.equal(sheetIdle().loaded(), true);
   assert.equal(timers.pending.size, 1, "one release check is pending");
   assert.equal([...timers.pending.values()][0].ms, 5 * 60 * 1000);
-  const ref = exportsRef(sp.workbookFile);
+  const ref = definedRef(sp.workbookFile, "parseModel");
   // The first check finds uses since it was armed and waits once more; the second releases.
   timers.run(2);
   assert.equal(sheetIdle().loaded(), false);
@@ -153,6 +165,25 @@ test("workbook.js: kept while a file is being read for an open", async () => {
   assert.equal(sheetIdle().loaded(), false);
 });
 
+test("workbook.js: kept while a read runs in the reader's child with no sheet open, released once it has ended", async () => {
+  const timers = useFakeTimers();
+  await openAndClose(Buffer.from("a\n"), "before.csv");
+  await readsDone();
+  // A read that no document holds (as one whose document went before it ended): only the
+  // reader's state can keep the module.
+  const { workbook } = sp;
+  const reading = workbook.parseModel(fx.buildWorkbook(), "xlsx", { name: "reading.xlsx" });
+  for (let i = 0; i < 2000 && !workbook.readState().running; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(workbook.readState().running, true, "the reader's child runs");
+  timers.run(4);
+  assert.equal(sheetIdle().loaded(), true, "not released while the reader runs");
+  assert.equal(sheetIdle().holds(), 0, "no document or save holds it");
+  await reading;
+  await readsDone();
+  timers.run(2);
+  assert.equal(sheetIdle().loaded(), false);
+});
+
 test("workbook.js: an .xlsx edited and saved after a release saves the same parts as without one", async () => {
   const timers = useFakeTimers();
   const editAndSave = async (name) => {
@@ -166,7 +197,7 @@ test("workbook.js: an .xlsx edited and saved after a release saves the same part
     return bytes;
   };
   const before = await editAndSave("before.xlsx");
-  const ref = exportsRef(sp.workbookFile);
+  const ref = definedRef(sp.workbookFile, "parseModel");
   timers.run(2);
   assert.equal(sheetIdle().loaded(), false);
   assert.ok(await collected(ref));
@@ -255,7 +286,7 @@ test("docxedit.js: kept while a Word preview is open, given back after it closes
   assert.equal(previewIdle().docxLoaded(), true);
   timers.run(4);
   assert.equal(previewIdle().docxLoaded(), true, "kept while the preview is open");
-  const ref = exportsRef(docxFile);
+  const ref = definedRef(docxFile, "EditSession");
   p.close();
   // Its handle holds the panel's disposers, which reach the module: let go of it, as VS Code does.
   p = undefined;
@@ -295,7 +326,144 @@ test("docxedit.js: kept while a save is in flight after its preview closed; the 
   assert.ok(documentOf(savedOnce).includes("Edited"));
 });
 
+test("docxedit.js: an \"Undo save\" offer still up holds no copy of the Word editor after a release; answered, it says the preview was closed", async () => {
+  const timers = useFakeTimers();
+  sp.resetFake();
+  // Notifications stay up, their replies pending, as in VS Code.
+  sp.fake.replies = [];
+  const classes = [];
+  for (let cycle = 0; cycle < 3; cycle++) {
+    let p = await sp.openPreview(docxCopy(`undo${cycle}.docx`));
+    const list = await listParagraphs(p);
+    await p.send({ type: "docxSave", edits: { 0: `Edit ${cycle}` }, digest: list.digest });
+    classes.push(definedRef(docxFile, "EditSession"));
+    p.close();
+    p = undefined;
+    timers.run(2);
+    assert.equal(previewIdle().docxLoaded(), false, `released after cycle ${cycle}`);
+  }
+  assert.deepEqual(
+    sp.fake.replies.map((r) => r.items),
+    [["Undo save"], ["Undo save"], ["Undo save"]],
+  );
+  for (const [i, ref] of classes.entries()) assert.ok(await collected(ref), `the Word editor of cycle ${i} is collected while its offer is up`);
+  // Undo after the preview closed: said so, without loading the Word editor again.
+  sp.fake.infos.length = 0;
+  sp.fake.replies[0].answer("Undo save");
+  for (let i = 0; i < 20 && sp.fake.infos.length === 0; i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(sp.fake.infos, ["The preview of undo0.docx was closed, so its save can no longer be undone here."]);
+  assert.equal(previewIdle().docxLoaded(), false, "not loaded again");
+  sp.resetFake();
+});
+
+test("docxedit.js: kept while the offer to restore a failed save is up, after its preview closed; released once it is answered", async () => {
+  const timers = useFakeTimers();
+  sp.resetFake();
+  sp.fake.replies = [];
+  const file = docxCopy("failing.docx");
+  const before = fs.readFileSync(file);
+  const p = await sp.openPreview(file);
+  const list = await listParagraphs(p);
+  // The save writes part of the file and fails; putting the previous bytes back fails too.
+  sp.fake.onWrite = (u, b) => {
+    fs.writeFileSync(u.fsPath, b.subarray(0, 10));
+    throw new Error("disk full");
+  };
+  await p.send({ type: "docxSave", edits: { 0: "Edited" }, digest: list.digest });
+  sp.fake.onWrite = undefined;
+  const offer = sp.fake.replies.find((r) => r.items[0] === "Restore previous version");
+  assert.ok(offer, `offered: ${sp.fake.errors.join(" | ")}`);
+  p.close();
+  timers.run(4);
+  assert.equal(previewIdle().docxLoaded(), true, "kept while the offer is up");
+  assert.equal(previewIdle().docxHolds(), 1, "the offer holds it");
+  offer.answer("Restore previous version");
+  for (let i = 0; i < 100 && !sp.fake.infos.some((m) => m.startsWith("Restored")); i++) await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(sp.fake.infos, ["Restored the previous version of failing.docx."]);
+  assert.equal(sha(fs.readFileSync(file)), sha(before), "the previous bytes are back");
+  assert.equal(previewIdle().docxHolds(), 0);
+  timers.run(2);
+  assert.equal(previewIdle().docxLoaded(), false);
+  sp.resetFake();
+});
+
+test("docxedit.js: a Word preview closed without its text being edited counts no release of the editor it never loaded", async () => {
+  const timers = useFakeTimers();
+  timers.run(2);
+  assert.equal(previewIdle().docxLoaded(), false, "no earlier test holds the Word editor");
+  const releases = previewIdle().docx.releases;
+  let p = await sp.openPreview(docxCopy("viewed.docx"));
+  await p.send({ type: "ready" });
+  p.close();
+  p = undefined;
+  timers.run(2);
+  assert.equal(previewIdle().docxLoaded(), false);
+  assert.equal(previewIdle().docx.releases, releases, "nothing was released");
+  assert.equal(timers.pending.size, 0);
+});
+
 // ---------------------------------------------------------------- the PowerPoint controller
+
+test("pptx.js: kept while the startup sweep runs, given back after it", { skip: process.platform === "win32" ? "uses a POSIX shell as the PowerShell stand-in" : false }, async () => {
+  const timers = useFakeTimers();
+  timers.run(2);
+  assert.equal(previewIdle().pptxLoaded(), false, "no earlier test holds the controller");
+  const dir = fs.mkdtempSync(path.join(sp.tmp, "sweep-"));
+  // A remembered work folder with the out folder of an export whose window is gone (another
+  // boot), not marked ended: the sweep loads the controller and runs PowerShell, which is slow.
+  const work = path.join(dir, "sve-pptx");
+  const parent = path.join(dir, "gs", "pptx-cache");
+  const out = path.join(work, "out-0123456789ab");
+  fs.mkdirSync(out, { recursive: true });
+  fs.mkdirSync(parent, { recursive: true });
+  fs.writeFileSync(path.join(parent, "work.json"), JSON.stringify({ local: work, win: work }));
+  fs.writeFileSync(path.join(work, "export-slides.ps1"), "");
+  fs.writeFileSync(path.join(out, "owner.txt"), JSON.stringify({ kind: "wsl", distro: process.env.WSL_DISTRO_NAME ?? "", boot: "another boot", pid: 9_999_999 }));
+  fs.writeFileSync(path.join(out, "state.txt"), "pid=4\n");
+  const slow = path.join(dir, "slow-powershell");
+  fs.writeFileSync(slow, "#!/bin/bash\nsleep 1\n", { mode: 0o755 });
+  sp.setPptxHost({ kind: "wsl", powershell: slow });
+  const context = { globalStorageUri: sp.Uri.file(path.join(dir, "gs")), extensionUri: sp.Uri.file(path.join(__dirname, "..")) };
+  const sweeping = sp.preview().PreviewProvider.sweep(context);
+  for (let i = 0; i < 500 && !previewIdle().pptxLoaded(); i++) await new Promise((r) => setTimeout(r, 2));
+  assert.equal(previewIdle().pptxLoaded(), true, "the sweep loaded the controller");
+  timers.run(4);
+  assert.equal(previewIdle().pptxLoaded(), true, "not released while the sweep runs");
+  await sweeping;
+  timers.run(2);
+  assert.equal(previewIdle().pptxLoaded(), false);
+  sp.setPptxHost();
+});
+
+test("pptx.js: a deck whose controller cannot start does not keep it loaded", async () => {
+  const timers = useFakeTimers();
+  timers.run(2);
+  assert.equal(previewIdle().pptxLoaded(), false, "no earlier test holds the controller");
+  const deck = path.join(sp.tmp, "broken.pptx");
+  fs.writeFileSync(deck, PLAIN_DECK);
+  // A controller whose preview throws as it starts (the bundle is put in the module cache in its place).
+  sp.preview();
+  require.cache[pptxFile] = {
+    id: pptxFile,
+    filename: pptxFile,
+    loaded: true,
+    children: [],
+    exports: {
+      PptxPreview: class {
+        constructor() {
+          throw new Error("cannot start");
+        }
+      },
+      slideCachesAlive: () => 0,
+    },
+  };
+  const context = { globalStorageUri: sp.Uri.file(path.join(sp.tmp, "gs-broken")), extensionUri: sp.Uri.file(path.join(__dirname, "..")) };
+  await assert.rejects(sp.openPreview(deck, context), /cannot start/);
+  assert.equal(previewIdle().pptxLoaded(), true);
+  timers.run(2);
+  assert.equal(previewIdle().pptxLoaded(), false, "given back with no panel left to close");
+  assert.equal(require.cache[pptxFile], undefined);
+});
 
 test("pptx.js: given back after a deck shown as slide text is closed; the session folder is still deleted at shutdown", async () => {
   const timers = useFakeTimers();
@@ -308,7 +476,7 @@ test("pptx.js: given back after a deck shown as slide text is closed; the sessio
   assert.ok(p.posted.some((m) => m.type === "outline"), `the slide text is shown: ${p.posted.map((m) => m.type)}`);
   timers.run(4);
   assert.equal(previewIdle().pptxLoaded(), true, "kept while the deck is open");
-  const ref = exportsRef(pptxFile);
+  const ref = definedRef(pptxFile, "PptxPreview");
   const { provider } = p;
   p.close();
   // The closed panel goes, as in VS Code (its dispose callbacks refer to the deck's controller).

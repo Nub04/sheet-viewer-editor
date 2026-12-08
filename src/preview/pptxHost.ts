@@ -57,6 +57,7 @@ let pptxHolds = 0;
  * opened again, so the module then stays loaded until VS Code closes.
  */
 export const pptxRelease = new IdleRelease({
+  loaded: () => loaded !== undefined,
   busy: () => pptxHolds > 0 || (loaded !== undefined && loaded.slideCachesAlive() > 0),
   release: () => {
     loaded = undefined;

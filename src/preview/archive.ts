@@ -351,13 +351,13 @@ class TarArchive extends BaseArchive {
   }
 }
 
-/** Run a tool and collect stdout; the error message is the last stderr line. */
 /** The least a 7-Zip batch may write (stdout and stderr each), so its banner fits. */
 const BATCH_CAP_FLOOR = 1024 * 1024;
 
 /** The code of execFile's error for a process that wrote more than its maxBuffer. */
 const OUTPUT_TOO_LARGE = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
 
+/** Run a tool and collect stdout; the error message is the last stderr line. */
 function run(cmd: string, args: string[], maxBuffer = 1 << 30): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, { encoding: "buffer", maxBuffer, timeout: 120_000, windowsHide: true }, (err, stdout, stderr) => {
@@ -452,9 +452,10 @@ class SevenZipArchive extends BaseArchive {
    * after another in archive order, so the output is cut at the listed sizes. A
    * batch holds at most READ_BATCH_BYTES and a command line Windows accepts. If
    * the output does not add up (a repeated name, say), that batch is read entry
-   * by entry instead. A batch's process may write no more than the batch's listed size,
-   * and never more than memberLimit: past that it is stopped, and the batch is read entry
-   * by entry, each held to memberLimit.
+   * by entry instead. A batch's process may write no more than the batch's listed size or
+   * 1 MB (BATCH_CAP_FLOOR, so 7-Zip's banner fits), whichever is more, and never more than
+   * memberLimit: past that it is stopped, and the batch is read entry by entry, each held to
+   * memberLimit.
    */
   async readMany(paths: Iterable<string>, each: EachEntry, tooLarge?: (path: string) => void): Promise<void> {
     const over = await this.overLimit();

@@ -75,6 +75,7 @@ type Post = (msg: unknown) => Thenable<boolean>;
 let docxModule: typeof DocxEdit | undefined;
 let docxHolds = 0;
 const docxRelease = new IdleRelease({
+  loaded: () => docxModule !== undefined,
   busy: () => docxHolds > 0,
   release: () => {
     docxModule = undefined;
@@ -148,9 +149,16 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     const postError = (err: unknown) => post({ type: "error", message: err instanceof Error ? err.message : String(err) });
     // PowerPoint decks: slides arrive as PNG URLs, so the deck bytes never reach the webview.
     // The controller is a separate file (dist/pptx.js), loaded with the first deck.
+    // The hold goes with the panel, or at once when the controller cannot start: never kept for the session.
     const unholdPptx = kind === "pptx" ? holdPptx() : undefined;
-    const pptx =
-      kind === "pptx" ? new (pptxModule().PptxPreview)(this.context, panel, uri, (u) => this.readFile(u)) : undefined;
+    if (unholdPptx) panel.onDidDispose(unholdPptx);
+    let pptx: InstanceType<ReturnType<typeof pptxModule>["PptxPreview"]> | undefined;
+    try {
+      pptx = kind === "pptx" ? new (pptxModule().PptxPreview)(this.context, panel, uri, (u) => this.readFile(u)) : undefined;
+    } catch (err) {
+      unholdPptx?.();
+      throw err;
+    }
 
     const load = async () => {
       try {
@@ -185,10 +193,18 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     let docxSession: DocxEdit.EditSession | undefined;
     const editSession = () => (docxSession ??= new (docxEditor().EditSession)(documentFile()));
     let docxPanelClosed = false;
+    // Saves of this preview not yet answered: the session they run on is kept until they are.
+    let docxSaving = 0;
+    // Once the preview is closed and no save runs, the session goes unless it keeps a failed
+    // save's bytes: a pending "Undo save" then holds no Word editor a release has given back.
+    const dropSession = () => {
+      if (docxPanelClosed && docxSaving === 0 && !docxSession?.keepsFailedSave) docxSession = undefined;
+    };
     if (kind === "docx") docxHolds++;
     panel.onDidDispose(() => {
       docxPanelClosed = true;
       docxSession?.dispose();
+      dropSession();
       if (kind === "docx") {
         docxHolds--;
         docxRelease.touch();
@@ -210,8 +226,14 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     };
 
     const restoreSave = async (ticket: DocxEdit.SaveTicket) => {
+      // Closed, with no failed save kept: the save's bytes went with the preview.
+      if (docxPanelClosed && !docxSession) {
+        void vscode.window.showInformationMessage(`The preview of ${said} was closed, so its save can no longer be undone here.`);
+        return;
+      }
       try {
         const result = await editSession().restore(ticket);
+        dropSession();
         if (result === "superseded") {
           void vscode.window.showInformationMessage("Only the most recent save can be undone.");
           return;
@@ -238,7 +260,13 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
       }
     };
 
-    const saveParagraphs = (edits: Record<string, unknown>, digest: unknown) => holdingDocx(() => saveParagraphsHeld(edits, digest));
+    const saveParagraphs = (edits: Record<string, unknown>, digest: unknown) => {
+      docxSaving++;
+      return holdingDocx(() => saveParagraphsHeld(edits, digest)).finally(() => {
+        docxSaving--;
+        dropSession();
+      });
+    };
     const saveParagraphsHeld = async (edits: Record<string, unknown>, digest: unknown) => {
       try {
         const result = await editSession().save(edits, digest);
@@ -358,7 +386,6 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     panel.onDidDispose(() => {
       clearTimeout(timer);
       pptx?.dispose();
-      unholdPptx?.();
       messageSub.dispose();
       watcher.dispose();
     });
@@ -549,7 +576,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
       const more = tooLarge - tooLargeNames.length;
       skipped +=
         ` Skipped ${tooLarge} file${tooLarge === 1 ? " that needs" : "s that each need"} more than ${countText(ZIP_BUDGET.entryBytes / (1024 * 1024))} MB to read, ` +
-        `more than one read may hold here: ${tooLargeNames.map(shownName).join(", ")}${more > 0 ? ` and ${more} more` : ""}.`;
+        `more than one read may hold here: ${tooLargeNames.map(shownMember).join(", ")}${more > 0 ? ` and ${more} more` : ""}.`;
     }
     if (failed) {
       skipped += ` ${failed} file${failed === 1 ? "" : "s"} could not be written (first error: ${shownText(firstError ?? "", 300)}).`;

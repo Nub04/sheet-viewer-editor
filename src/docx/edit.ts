@@ -1243,4 +1243,9 @@ export class EditSession {
     this.closed = true;
     if (!this.latest?.failed) this.latest = undefined;
   }
+
+  /** Whether it keeps the bytes of a save that failed partway, which only it can restore. */
+  get keepsFailedSave(): boolean {
+    return this.latest?.failed === true;
+  }
 }

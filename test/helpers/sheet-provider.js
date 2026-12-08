@@ -89,7 +89,20 @@ const fake = {
   postedChars: [],
   postThrows: 0,
   postRejects: 0,
+  /**
+   * When set (an array), a notification with buttons waits for its reply, as one in VS Code
+   * stays up until it is answered: { message, items, answer(choice) } is pushed here.
+   */
+  replies: undefined,
+  /** When set, workspace.fs.writeFile calls it with (uri, bytes) in place of writing. */
+  onWrite: undefined,
 };
+
+/** The reply to a notification with buttons `items`: pending when fake.replies is set, else `otherwise`. */
+function replyTo(message, items, otherwise) {
+  if (!fake.replies || items.length === 0) return otherwise;
+  return new Promise((resolve) => fake.replies.push({ message, items, answer: resolve }));
+}
 
 /** VS Code's error for a cancelled operation, as the API makes it. */
 class CancellationError extends Error {
@@ -144,9 +157,11 @@ const vscodeStub = {
         if (fake.readDelay) await new Promise((r) => setTimeout(r, fake.readDelay));
         return bytes;
       },
-      // A test can hold writes back (fake.writeGate, a promise) to land something while a save is in flight.
+      // A test can hold writes back (fake.writeGate, a promise) to land something while a save is
+      // in flight, or take a write over (fake.onWrite, which may write part of it and throw).
       writeFile: async (u, b) => {
         await fake.writeGate;
+        if (fake.onWrite) return fake.onWrite(u, b);
         fs.writeFileSync(u.fsPath, b);
       },
       delete: async (u) => fs.unlinkSync(u.fsPath),
@@ -173,18 +188,18 @@ const vscodeStub = {
       const modal = typeof rest[0] === "object" && rest[0] !== null && rest[0].modal === true;
       fake.warnings.push({ message, modal, items: rest.filter((x) => typeof x === "string") });
       // Modal questions are answered "yes" (the action button) unless a test queued another answer.
-      if (!modal) return fake.toastAnswers.shift();
+      if (!modal) return replyTo(message, rest.filter((x) => typeof x === "string"), fake.toastAnswers.shift());
       if (fake.answers.length > 0) return fake.answers.shift();
       return rest.find((x) => typeof x === "string");
     },
     terminals: [],
-    showErrorMessage: async (message) => {
+    showErrorMessage: async (message, ...items) => {
       fake.errors.push(message);
-      return undefined;
+      return replyTo(message, items.filter((x) => typeof x === "string"), undefined);
     },
-    showInformationMessage: async (message) => {
+    showInformationMessage: async (message, ...items) => {
       fake.infos.push(message);
-      return undefined;
+      return replyTo(message, items.filter((x) => typeof x === "string"), undefined);
     },
     setStatusBarMessage: (text) => {
       fake.status.push(text);
@@ -432,6 +447,8 @@ function resetFake() {
   fake.postedChars.length = 0;
   fake.postThrows = 0;
   fake.postRejects = 0;
+  fake.replies = undefined;
+  fake.onWrite = undefined;
 }
 
 module.exports = {
