@@ -255,11 +255,12 @@ const workbookNow = () => require(workbookFile);
  * send(msg) posts a webview message, undo()/redo() run the last VS Code edit
  * steps, save() runs the real save and returns the written bytes.
  */
-async function open(bytes, name, { unread = false, file: existing, backupId } = {}) {
-  // `existing`: open that file as it is (bytes unused); `backupId`: restored from that backup.
+async function open(bytes, name, { unread = false, file: existing, backupId, provider: shared } = {}) {
+  // `existing`: open that file as it is (bytes unused); `backupId`: restored from that backup;
+  // `provider`: one made by sheetProvider(), kept across opens as VS Code keeps one per session.
   const file = existing ?? path.join(tmp, `${Math.random().toString(36).slice(2)}-${name}`);
   if (!existing) fs.writeFileSync(file, bytes);
-  const provider = new SheetEditorProvider({ extensionUri: Uri.file(root) });
+  const provider = shared ?? sheetProvider();
   const doc = await provider.openCustomDocument(Uri.file(file), { backupId });
   // A file that was not read opens as a document that says why (see SheetDocument.unread). Most
   // tests want that reason as the open's error; those about that document ask for it.
@@ -391,8 +392,17 @@ function setPptxHost(host = { kind: "unavailable", reason: "PowerPoint isn't ava
  * Open `file` in a preview panel. Returns what was posted, send(msg) (awaits the handler) and
  * close(). `context` defaults to storage under the copies' folder.
  */
-async function openPreview(file, context = { globalStorageUri: Uri.file(path.join(tmp, "gs")), extensionUri: Uri.file(root) }) {
-  const { PreviewProvider } = preview();
+/** A sheet editor provider, as open() makes for each file unless it is given one. */
+function sheetProvider() {
+  return new SheetEditorProvider({ extensionUri: Uri.file(root) });
+}
+
+/** A preview provider for `context`, as openPreview() makes for each file unless it is given one. */
+function previewProvider(context = { globalStorageUri: Uri.file(path.join(tmp, "gs")), extensionUri: Uri.file(root) }) {
+  return new (preview().PreviewProvider)(context);
+}
+
+async function openPreview(file, context = { globalStorageUri: Uri.file(path.join(tmp, "gs")), extensionUri: Uri.file(root) }, shared) {
   const posted = [];
   let onMessage;
   const disposers = [];
@@ -407,7 +417,7 @@ async function openPreview(file, context = { globalStorageUri: Uri.file(path.joi
     },
     onDidDispose: (f) => (disposers.push(f), { dispose() {} }),
   };
-  const provider = new PreviewProvider(context);
+  const provider = shared ?? previewProvider(context);
   await provider.resolveCustomEditor(provider.openCustomDocument(Uri.file(file)), panel);
   return {
     posted,
@@ -453,6 +463,8 @@ function resetFake() {
 
 module.exports = {
   open,
+  sheetProvider,
+  previewProvider,
   cleanup,
   fake,
   resetFake,

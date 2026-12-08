@@ -18,9 +18,12 @@
 //                   pass (shortened, see IDLE_MS) before the measures are taken
 //   --repeat N      run the soak N times, each in its own process, and print the median of each
 //                   figure (use 5 for reported numbers)
-//   --plant-leak    keep 100 KB more each round (for the self-check)
+//   --pending-replies  leave every notification with buttons up, its reply pending, as a user who
+//                   never answers them (each round adds one "Saved day.docx. [Undo save]")
+//   --plant-leak    keep 100 KB more each round, and one file watcher with a listener left open
+//                   (for the self-check)
 //   --self-check    check that a planted leak is found: a short run with --plant-leak must
-//                   report heap growth and exit with 1
+//                   report heap, watcher and listener growth and exit with 1
 //   --json          print the measures as JSON (used by --repeat)
 const fs = require("fs");
 const path = require("path");
@@ -37,6 +40,7 @@ const REPEAT = opt("--repeat", 1);
 const JSON_OUT = flag("--json");
 const IDLE = flag("--idle");
 const PLANT = flag("--plant-leak");
+const PENDING = flag("--pending-replies");
 /** The idle-release delay as the idle variant shortens it, in ms (the extension's is 5 minutes). */
 const IDLE_MS = 50;
 
@@ -110,9 +114,14 @@ if (flag("--make-files")) {
 // ------------------------------------------------------------------ --self-check and --repeat
 if (flag("--self-check")) {
   const r = spawnSync(process.execPath, ["--expose-gc", __filename, "--rounds", "40", "--plant-leak"], { encoding: "utf8", env: process.env });
-  const found = r.status === 1 && /heapUsedMb\s.*grows by/.test(r.stdout);
+  const grew = (k) => new RegExp(`${k}\\s.*grows by`).test(r.stdout);
+  const found = r.status === 1 && grew("heapUsedMb") && grew("watchersOpen") && grew("watcherListeners");
   console.log(r.stdout);
-  console.log(found ? "self-check: the planted leak was found (exit 1, heapUsedMb grows)" : "self-check FAILED: the planted leak was not found");
+  console.log(
+    found
+      ? "self-check: the planted leaks were found (exit 1; heapUsedMb, watchersOpen and watcherListeners grow)"
+      : "self-check FAILED: a planted leak was not found",
+  );
   process.exit(found ? 0 : 2);
 }
 if (REPEAT > 1) {
@@ -132,7 +141,7 @@ if (REPEAT > 1) {
   if (!JSON_OUT) console.log("child processes at the end:", JSON.stringify(childProcesses(true)));
   const extra = {};
   for (const k of Object.keys(runs[0].extra)) extra[k] = median(runs.map((r) => r.extra[k]));
-  const grows = report(med, `median of ${REPEAT} runs of ${ROUNDS} rounds${IDLE ? " (idle variant)" : ""}`);
+  const grows = report(med, `median of ${REPEAT} runs of ${ROUNDS} rounds${IDLE ? " (idle variant)" : ""}${PENDING ? " (replies left pending)" : ""}`);
   console.log("\n" + Object.entries(extra).map(([k, v]) => `${k}: ${v.toFixed(2)}`).join("\n"));
   process.exit(grows ? 1 : 0);
 }
@@ -152,6 +161,14 @@ for (const f of ["workbook.js", "formula.js", "workbookReader.js", "docxedit.js"
 
 // The tests' stand-in: it bundles the sheet and preview providers into its own folder under TMPDIR.
 const sp = require(path.join(repo, "test", "helpers", "sheet-provider.js"));
+// One provider of each kind for the whole day, as VS Code keeps one per session: what a provider
+// keeps between files is measured too.
+const sheetProvider = sp.sheetProvider();
+const previewProvider = sp.previewProvider();
+/** Notifications left up (--pending-replies), kept across rounds as VS Code keeps them. */
+const pendingReplies = [];
+/** Every progress notification shown that still has a listener (resetFake forgets them each round). */
+const progressShown = [];
 const { installDom, flush } = require(path.join(repo, "test", "webview-logic-dom.js"));
 sp.preview();
 const providerFile = path.join(sp.tmp, "provider.js");
@@ -207,7 +224,7 @@ async function until(cond, what, ms = 20000) {
 /** Open, edit one cell, save and close a sheet file. */
 async function sheetDay(file, round) {
   const t = performance.now();
-  const s = await sp.open(undefined, path.basename(file), { file });
+  const s = await sp.open(undefined, path.basename(file), { file, provider: sheetProvider });
   if (file === files.csv) openMs.push(performance.now() - t);
   documents.push(new WeakRef(s.doc));
   await s.send({ type: "ready" });
@@ -222,7 +239,7 @@ async function sheetDay(file, round) {
 /** Open an .xlsx, change it on disk, wait for the reload, close. */
 async function reloadDay(round) {
   fs.writeFileSync(files.reload, round % 2 ? XLSX_B : XLSX_A);
-  const s = await sp.open(undefined, "reload.xlsx", { file: files.reload });
+  const s = await sp.open(undefined, "reload.xlsx", { file: files.reload, provider: sheetProvider });
   documents.push(new WeakRef(s.doc));
   await s.send({ type: "ready" });
   fs.writeFileSync(files.reload, round % 2 ? XLSX_A : XLSX_B);
@@ -235,7 +252,7 @@ async function reloadDay(round) {
 }
 
 async function docxDay(round) {
-  const p = await sp.openPreview(files.docx);
+  const p = await sp.openPreview(files.docx, undefined, previewProvider);
   await p.send({ type: "ready" });
   await p.send({ type: "docxParas" });
   const list = p.posted.find((m) => m.type === "docxParas");
@@ -249,7 +266,7 @@ async function pptxDay() {
   // Told before every deck that PowerPoint is not here (a released pptx.js forgets it), so the
   // preview shows the slide text and nothing starts PowerPoint.
   sp.setPptxHost({ kind: "unavailable", reason: "PowerPoint isn't available here (soak)" });
-  const p = await sp.openPreview(files.pptx);
+  const p = await sp.openPreview(files.pptx, undefined, previewProvider);
   await p.send({ type: "ready" });
   await until(() => p.posted.length > 0, "the slide text");
   if (p.posted[0].type !== "outline") throw new Error(`the deck did not show its slide text: ${p.posted[0].type}`);
@@ -275,7 +292,10 @@ async function findDay(init) {
 
 const planted = [];
 async function round(n) {
+  progressShown.push(...sp.fake.progress);
+  progressShown.splice(0, progressShown.length, ...progressShown.filter((p) => p.listening() > 0));
   sp.resetFake();
+  if (PENDING) sp.fake.replies = pendingReplies;
   watchers.splice(0, watchers.length, ...watchers.filter((w) => !w.disposed));
   documents.splice(0, documents.length, ...documents.filter((d) => d.deref() !== undefined));
   await sheetDay(files.csv, n);
@@ -287,7 +307,11 @@ async function round(n) {
   if (init) await findDay(init);
   dom.posted.length = 0;
   // 12,800 numbers: 100 KB of heap kept each round.
-  if (PLANT) planted.push(Array.from({ length: 12_800 }, (_, i) => i + n + 0.5));
+  if (PLANT) {
+    planted.push(Array.from({ length: 12_800 }, (_, i) => i + n + 0.5));
+    // And a watcher with a listener, never disposed.
+    vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(sp.Uri.file(dir), `planted-${n}`)).onDidChange(() => {});
+  }
   if (IDLE) await idleGap();
 }
 
@@ -331,7 +355,7 @@ async function measure() {
     watcherListeners: watchers.filter((w) => !w.disposed).reduce((a, w) => a + w.change.listeners.length + w.create.listeners.length, 0),
     readsQueued: (state.running ? 1 : 0) + (state.waiting ?? 0),
     documentsAlive: documents.filter((d) => d.deref() !== undefined).length,
-    progressListeners: sp.fake.progress.reduce((a, p) => a + p.listening(), 0),
+    progressListeners: [...progressShown, ...sp.fake.progress].reduce((a, p) => a + p.listening(), 0),
     modulesLoaded: [sp.workbookFile, path.join(sp.tmp, "docxedit.js"), path.join(sp.tmp, "pptx.js")].filter((f) => require.cache[f]).length,
     extensionModules: Object.keys(require.cache).filter((k) => k.startsWith(sp.tmp)).length,
   };
@@ -361,7 +385,7 @@ async function measure() {
   if (JSON_OUT) {
     console.log(JSON.stringify({ summary: sum, extra }));
   } else {
-    const grows = report(sum, `${ROUNDS} rounds${IDLE ? " (idle variant)" : ""}${PLANT ? " with a planted leak" : ""}`);
+    const grows = report(sum, `${ROUNDS} rounds${IDLE ? " (idle variant)" : ""}${PENDING ? " (replies left pending)" : ""}${PLANT ? " with a planted leak" : ""}`);
     console.log("\n" + Object.entries(extra).map(([k, v]) => `${k}: ${v.toFixed(2)}`).join("\n"));
     process.exitCode = grows ? 1 : 0;
   }
