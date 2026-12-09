@@ -83,10 +83,42 @@ test("PAX records are measured in bytes, so non-ASCII names keep their bounds", 
   assert.deepEqual(safeSegments(longName), [longName]);
 });
 
-test("parsePax reads every record and stops at a malformed one", () => {
+test("parsePax keeps the path and size records and stops at a malformed one", () => {
   const text = paxRecord("path", "ünï/cödé.txt") + paxRecord("size", "5") + "garbage";
   assert.deepEqual(parsePax(enc.encode(text)), { path: "ünï/cödé.txt", size: "5" });
   assert.deepEqual(parsePax(enc.encode("99 path=short\n")), {});
+});
+
+test("parsePax skips the records the listing does not use, whatever their keys", () => {
+  const text = paxRecord("mtime", "1700000000.5") + paxRecord("linkpath", "elsewhere") + paxRecord("pathx", "no") + paxRecord("path", "a.txt") + paxRecord("SCHILY.xattr.user.k", "v");
+  const out = parsePax(enc.encode(text));
+  assert.deepEqual(Object.keys(out), ["path"]);
+  assert.equal(out.path, "a.txt");
+});
+
+test("PAX headers in a row each set what they hold, and a later one wins", async () => {
+  const bytes = tar([
+    { name: "PaxHeader/1", type: "x", data: paxRecord("path", "first.txt") + paxRecord("mtime", "1") },
+    { name: "PaxHeader/2", type: "x", data: paxRecord("size", "3") },
+    { name: "PaxHeader/3", type: "x", data: paxRecord("path", "second.txt") },
+    { name: "plain", data: "abc" },
+  ]);
+  const a = await open("tar", bytes);
+  assert.deepEqual((await a.list()).map((e) => [e.path, e.size]), [["second.txt", 3]]);
+});
+
+test("a GNU long name or a PAX path is read up to 64 KB", async () => {
+  const long = "d/".repeat(50000) + "f.txt";
+  const bytes = tar([
+    { name: "././@LongLink", type: "L", data: long },
+    { name: "short", data: "x" },
+    { name: "PaxHeader/p", type: "x", data: paxRecord("path", long) },
+    { name: "other", data: "y" },
+  ]);
+  const a = await open("tar", bytes);
+  const paths = (await a.list()).map((e) => e.path);
+  assert.deepEqual(paths.map((p) => p.length), [65536, 65536]);
+  assert.ok(long.startsWith(paths[0]) && long.startsWith(paths[1]));
 });
 
 // ---------------------------------------------------------------- damaged tar headers

@@ -254,12 +254,22 @@ function paxNumber(s: string): number {
 }
 
 /**
- * PAX extended header records: "<len> key=value\n", where <len> counts bytes, not
- * characters. Parsed on the raw bytes so that non-ASCII values keep their bounds.
+ * The longest name a GNU long-name record or a PAX path gives that is read, in bytes; the rest is
+ * not. Far past any path a file system holds, and a 512 MB record no longer becomes a 512 MB name.
  */
-export function parsePax(bytes: Uint8Array): Record<string, string> {
+const MAX_TAR_NAME_BYTES = 64 * 1024;
+
+/** The PAX keys the listing uses: the others (times, owners, attributes) are skipped unread. */
+const PAX_KEYS = ["path", "size"].map((k) => new TextEncoder().encode(k + "="));
+
+/**
+ * The path and size records of a PAX extended header: "<len> key=value\n", where <len> counts
+ * bytes, not characters. Parsed on the raw bytes so that non-ASCII values keep their bounds. A
+ * path is read up to MAX_TAR_NAME_BYTES.
+ */
+export function parsePax(bytes: Uint8Array): { path?: string; size?: string } {
   const utf8 = new TextDecoder("utf-8");
-  const out: Record<string, string> = {};
+  const out: { path?: string; size?: string } = {};
   let pos = 0;
   while (pos < bytes.length) {
     let space = pos;
@@ -268,8 +278,9 @@ export function parsePax(bytes: Uint8Array): Record<string, string> {
     // A record holds at least its length, the space and the newline.
     if (space === pos || bytes[space] !== 0x20 || len < space - pos + 2 || pos + len > bytes.length) break;
     const record = bytes.subarray(space + 1, pos + len - 1);
-    const eq = record.indexOf(0x3d);
-    if (eq > 0) out[utf8.decode(record.subarray(0, eq))] = utf8.decode(record.subarray(eq + 1));
+    const k = PAX_KEYS.findIndex((key) => record.length >= key.length && key.every((b, i) => record[i] === b));
+    if (k === 0) out.path = utf8.decode(record.subarray(PAX_KEYS[0].length, PAX_KEYS[0].length + MAX_TAR_NAME_BYTES));
+    else if (k === 1) out.size = utf8.decode(record.subarray(PAX_KEYS[1].length));
     pos += len;
   }
   return out;
@@ -291,7 +302,7 @@ class TarArchive extends BaseArchive {
     const records: { entry: ArchiveEntry; offset: number }[] = [];
     let off = 0;
     let longName: string | undefined;
-    let pax: Record<string, string> = {};
+    let pax: { path?: string; size?: string } = {};
     while (off + 512 <= b.length) {
       // Two zero blocks end the archive.
       if (b[off] === 0) {
@@ -314,12 +325,15 @@ class TarArchive extends BaseArchive {
       if (!(next > off) || dataStart + size > b.length) break;
       if (type === "L") {
         // GNU long name for the next entry
-        longName = cString(b, dataStart, size);
+        longName = cString(b, dataStart, Math.min(size, MAX_TAR_NAME_BYTES));
         off = next;
         continue;
       }
       if (type === "x") {
-        pax = { ...pax, ...parsePax(b.subarray(dataStart, dataStart + size)) };
+        // In place: several headers in a row each set what they hold, and a later one wins.
+        const found = parsePax(b.subarray(dataStart, dataStart + size));
+        if (found.path !== undefined) pax.path = found.path;
+        if (found.size !== undefined) pax.size = found.size;
         off = next;
         continue;
       }
