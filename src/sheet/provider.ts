@@ -636,8 +636,9 @@ export class SheetDocument implements vscode.CustomDocument {
   async backup(destination: vscode.Uri): Promise<vscode.CustomDocumentBackup> {
     // Never dirty, so VS Code does not ask; a backup of nothing read must not restore as an edit.
     if (this.unread) throw new Error(`"${shownName(this.uri.path)}" was not read, so there is nothing to back up.`);
-    // An .xlsx/.xlsm backup holds the original package and the cell text, so restoring it is exact
-    // and later saves still keep the formatting. Other formats back up as a normal save.
+    // An .xlsx/.xlsm/.ods/.xls/.xlsb backup holds the file as opened and the cell text, so restoring
+    // it is exact, later saves still keep the formatting, and taking it works out no formula. A
+    // .csv/.tsv backs up as its text, others as a normal save.
     await vscode.workspace.fs.writeFile(destination, workbook().backupBytes(this.model));
     // Next to it, the version on disk the edits are based on (see create).
     const base = baseOf(destination);

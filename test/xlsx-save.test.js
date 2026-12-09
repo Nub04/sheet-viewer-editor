@@ -485,6 +485,79 @@ test("a backup that does not say where rows moved is restored, and its rewrite s
   assert.match(h.workbook.serializeModel(again).warning, /restored/);
 });
 
+// ------------------------------------------------------------ .ods/.xls/.xlsb backups hold the file as opened
+
+test("an .ods, .xls or .xlsb backup holds the file as opened and the grid, and restores the same cells, results and marks", async () => {
+  for (const type of ["ods", "xls", "xlsb"]) {
+    const bytes = otherBook(type);
+    const s = await h.open(bytes, `opened.${type}`);
+    await s.edit(0, 0, 0, "007");
+    await s.edit(0, 1, 0, "=A1*2");
+    const backup = h.workbook.backupBytes(s.doc.model);
+    assert.equal(Buffer.from(backup.subarray(0, 8)).toString("latin1"), "SEBKUP01", type);
+    assert.ok(Buffer.from(backup.subarray(backup.length - bytes.length)).equals(Buffer.from(bytes)), `${type}: the file as opened`);
+    const restored = readModel(backup, type);
+    assert.deepEqual(restored.sheets.map((x) => x.cells), s.doc.model.sheets.map((x) => x.cells), type);
+    const before = h.workbook.engineOf(s.doc.model), after = h.workbook.engineOf(restored);
+    for (const [r, c] of [[0, 2], [1, 0]]) {
+      const see = (e) => [require(path.join(__dirname, "..", "dist", "formula.js")).display(e.value(0, r, c)), e.isStored(0, r, c)];
+      assert.deepEqual(see(after), see(before), `${type} ${r}:${c}`);
+    }
+    // A second hot exit of the restored window holds the same file.
+    assert.ok(Buffer.from(h.workbook.backupParts(h.workbook.backupBytes(restored), type).packageBytes).equals(Buffer.from(bytes)), type);
+    s.close();
+  }
+});
+
+test("an .ods, .xls or .xlsb backup is restored through the editor with its edits unsaved", async () => {
+  for (const type of ["ods", "xls", "xlsb"]) {
+    const s = await h.open(otherBook(type), `restore.${type}`);
+    await s.edit(0, 0, 1, "41");
+    const dest = h.Uri.file(path.join(h.tmp, `restore-${type}.backup`));
+    const backup = await s.provider.backupCustomDocument(s.doc, { destination: dest });
+    s.close();
+    const again = await h.open(undefined, `restore.${type}`, { file: s.file, backupId: backup.id });
+    assert.equal(again.doc.model.sheets[0].cells[0][1], "41", type);
+    assert.deepEqual(again.doc.model.opened.bytes, s.doc.model.opened.bytes, type);
+    again.close();
+    await backup.delete();
+  }
+});
+
+test("taking an .ods, .xls or .xlsb backup works out no formula", () => {
+  // The engine the provider's copy of the workbook module loads (see helpers/sheet-provider.js).
+  const wb = h.workbook;
+  const Formula = require(path.join(path.dirname(h.workbookFile), "formula.js"));
+  const create = Formula.createEngine;
+  let engines = 0;
+  Formula.createEngine = (...args) => (engines++, create(...args));
+  try {
+    for (const type of ["ods", "xls", "xlsb"]) {
+      const model = readModel(otherBook(type), type);
+      model.sheets[0].cells[1] = ["=SUM(A1:C1)"];
+      wb.backupBytes(model);
+    }
+    // The count sees the engine a save makes.
+    wb.serializeModel(readModel(otherBook("ods"), "ods"));
+  } finally {
+    Formula.createEngine = create;
+  }
+  assert.equal(engines, 1, "one engine, the save's");
+});
+
+test("a cut sheet stays cut through an .ods backup, and a backup written as a plain .ods still opens", () => {
+  const model = readModel(otherBook("ods"), "ods");
+  model.sheets[0].truncated = "Shows 1 row of 9.";
+  const restored = readModel(h.workbook.backupBytes(model), "ods");
+  assert.equal(restored.sheets[0].truncated, "Shows 1 row of 9.");
+  // Before 0.5.6 an .ods backed up as a normal save, with no SEBKUP01 prefix.
+  const plain = readModel(otherBook("ods"), "ods");
+  plain.sheets[0].cells[0][0] = "5";
+  const old = h.workbook.serializeModel(plain).bytes;
+  assert.equal(h.workbook.backupParts(old, "ods"), undefined);
+  assert.equal(readModel(old, "ods").sheets[0].cells[0][0], "5");
+});
+
 // ------------------------------------------------------------ Save As .csv/.tsv writes one sheet
 
 test("xlsx Save As .csv of a two-sheet workbook asks first, then writes the sheet on screen", async () => {

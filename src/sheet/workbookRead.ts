@@ -390,6 +390,8 @@ function read(bytes: Uint8Array, fileType: LibraryFileType, bounds: ReadBounds):
   if (fileType === "xlsx" || fileType === "xlsm") {
     model.xlsx = openedPackage(bytes, fileType, sheets, formulas, layout, layoutError);
   }
+  // For its hot-exit backup (see backupBytes); not sent to the host, which holds the bytes.
+  if (fileType === "ods" || fileType === "xls" || fileType === "xlsb") model.opened = { fileType, bytes };
   return model;
 }
 

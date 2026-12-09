@@ -172,6 +172,12 @@ export interface Model {
   /** `source`: the text the file was read from, so a save writes unedited rows exactly as they were. */
   delimited?: { delimiter: string; format: DelimitedFormat; source?: DelimitedSource };
   xlsx?: XlsxSource;
+  /**
+   * An .ods, .xls or .xlsb file as it was opened. Its hot-exit backup holds these bytes and the
+   * grid, as an .xlsx/.xlsm backup holds its package (see backupBytes), so a backup never works
+   * out formulas or runs a workbook writer.
+   */
+  opened?: { fileType: "ods" | "xls" | "xlsb"; bytes: Uint8Array };
   /** Set by retarget() when an opened workbook is saved as another workbook type. */
   convertedFrom?: FileType;
   /** Set by retarget() on a workbook made from a CSV, TSV or .mat file, which has no formatting a rebuild could drop. */
@@ -874,7 +880,7 @@ function textNotFormulas(sheet: Sheet | undefined, extra?: SheetMove): Set<strin
   return out;
 }
 
-/** Prefix of a hot-exit backup of an .xlsx/.xlsm; see backupBytes(). */
+/** Prefix of a hot-exit backup of an .xlsx/.xlsm/.ods/.xls/.xlsb; see backupBytes(). */
 const BACKUP_MAGIC = new TextEncoder().encode("SEBKUP01");
 const BACKUP_HEADER_BYTES = BACKUP_MAGIC.length + 4;
 
@@ -961,6 +967,8 @@ function cellAt(key: string): [number, number] {
  */
 export function sentModel(model: Model, maxChars = Infinity): SentModel | undefined {
   if (model.xlsx) model.xlsx = { ...model.xlsx, bytes: new Uint8Array(0), snapshot: [] };
+  // The host holds the bytes it sent to the reader (see receivedModel).
+  delete model.opened;
   const strings: string[] = [];
   const index = new Map<string, number>();
   let chars = 0;
@@ -1211,6 +1219,8 @@ export function receivedModel(sent: SentModel, bytes: Uint8Array): Model {
     model.xlsx.bytes = bytes;
     model.xlsx.snapshot = snapshotOf(model.sheets);
   }
+  const type = model.fileType;
+  if (type === "ods" || type === "xls" || type === "xlsb") model.opened = { fileType: type, bytes };
   return model;
 }
 
@@ -1245,10 +1255,11 @@ function parseDelimitedModel(bytes: Uint8Array, fileType: "csv" | "tsv", backup?
 }
 
 /**
- * Hot-exit backup bytes. An .xlsx/.xlsm backup holds the original package and
- * the grid text, so restoring it gives back exactly the model that was backed
- * up, including numeric-looking text and sheets whose formatting cannot be
- * patched. Other formats back up as a normal save.
+ * Hot-exit backup bytes. An .xlsx/.xlsm/.ods/.xls/.xlsb backup holds the file
+ * as opened and the grid text, so restoring it gives back exactly the model
+ * that was backed up, including numeric-looking text and sheets whose
+ * formatting cannot be patched, and taking it works out no formula and runs no
+ * workbook writer. A .csv/.tsv backs up as its text; others as a normal save.
  */
 export function backupBytes(model: Model): Uint8Array {
   if (model.fileType === "csv" || model.fileType === "tsv") {
@@ -1265,7 +1276,7 @@ export function backupBytes(model: Model): Uint8Array {
     out.set(body, CSV_BACKUP_MAGIC.length + head.length);
     return out;
   }
-  const source = model.xlsx;
+  const source = model.xlsx ?? model.opened;
   if (!source || source.fileType !== model.fileType) return serializeModel(model).bytes;
   const json = new TextEncoder().encode(
     // Defined names are saved too: a row or column move adjusts them, and the package still holds the old ones.
@@ -1285,9 +1296,13 @@ export function backupBytes(model: Model): Uint8Array {
   return out;
 }
 
-/** The saved grid and the package of an .xlsx/.xlsm backup; undefined for bytes that are not one. */
+/**
+ * The saved grid and the file of an .xlsx/.xlsm/.ods/.xls/.xlsb backup; undefined for bytes that
+ * are not one, such as a backup an earlier version wrote as a normal save of the file.
+ */
 export function backupParts(bytes: Uint8Array, fileType: FileType): { saved: unknown; packageBytes: Uint8Array } | undefined {
-  if ((fileType !== "xlsx" && fileType !== "xlsm") || !startsWith(bytes, BACKUP_MAGIC)) return undefined;
+  const types: FileType[] = ["xlsx", "xlsm", "ods", "xls", "xlsb"];
+  if (!types.includes(fileType) || !startsWith(bytes, BACKUP_MAGIC)) return undefined;
   const damaged = () => new Error("This Sheet Editor backup is damaged and cannot be restored.");
   if (bytes.length < BACKUP_HEADER_BYTES) throw damaged();
   const jsonLength = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(BACKUP_MAGIC.length, true);
@@ -2590,6 +2605,7 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
       fileType: target,
       mat: undefined,
       xlsx: undefined,
+      opened: undefined,
       delimited: undefined,
       namesCut: undefined,
       sheets: [{ ...chosen, cells }],
@@ -2604,5 +2620,5 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
   // CSV <-> TSV keeps the encoding and line endings, in a copy: a save may change the copy's encoding.
   const delimited = model.delimited && { ...model.delimited, format: { ...model.delimited.format } };
   const bare = model.bare || model.fileType === "csv" || model.fileType === "tsv" || model.fileType === "mat";
-  return { ...model, fileType: target as FileType, mat: undefined, xlsx: undefined, convertedFrom, delimited, bare };
+  return { ...model, fileType: target as FileType, mat: undefined, xlsx: undefined, opened: undefined, convertedFrom, delimited, bare };
 }
