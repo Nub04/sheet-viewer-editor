@@ -310,3 +310,45 @@ test("save in place: formulas worked out here take none of the check's steps, so
   r = wb.serializeModel(m);
   assert.deepEqual(r.cellNotes.stale.keys, [`S!C${n}`]);
 });
+
+// Stored formulas (FOOBAR) that read each other in circles: B1 <-> C1 (C1 also reads A1); E1 reads
+// F1:F2 and F1 reads E1:E2 (F2 a value); H1 -> I1:I2 -> J1:J2 -> H1:H2 (J2 a value); K1 reads E1:F2
+// from outside the circle.
+function circles() {
+  const f = (v, x) => ({ t: "n", v, f: x });
+  const s = {
+    A1: { t: "n", v: 1 }, B1: f(1, "FOOBAR(C1)"), C1: f(2, "FOOBAR(B1,A1)"),
+    E1: f(3, "FOOBAR(F1:F2)"), F1: f(4, "FOOBAR(E1:E2)"), F2: { t: "n", v: 5 },
+    H1: f(6, "FOOBAR(I1:I2)"), I1: f(7, "FOOBAR(J1:J2)"), J1: f(8, "FOOBAR(H1:H2)"), J2: { t: "n", v: 9 },
+    K1: f(10, "FOOBAR(E1:F2)"), G1: { t: "s", v: "g" }, "!ref": "A1:K2",
+  };
+  return sheetsBook([["S", s]]);
+}
+const ALL = [[0, 0, 1], [0, 0, 2], [0, 0, 4], [0, 0, 5], [0, 0, 7], [0, 0, 8], [0, 0, 9], [0, 0, 10]];
+const names = (cells) => cells.map(([, r, c]) => XLSX.utils.encode_cell({ r, c }));
+
+test("circles of stored formulas, through cells and ranges: each is named only when a changed cell is read, in any order", () => {
+  for (const [r, c, want] of [[0, 6, []], [0, 0, ["B1", "C1"]], [1, 5, ["E1", "F1", "K1"]], [1, 9, ["H1", "I1", "J1"]]]) {
+    for (const order of [ALL, [...ALL].reverse()]) {
+      const m = opened(circles());
+      m.sheets[0].cells[r][c] = "99";
+      const got = wb.staleStored(m, wb.engineOf(m), order);
+      assert.deepEqual(names(got.stale).sort(), want, `edit ${XLSX.utils.encode_cell({ r, c })}, ${order === ALL ? "forward" : "back"}`);
+      assert.deepEqual(got.unchecked, []);
+    }
+  }
+});
+
+test("a range that holds formulas is followed once for all the formulas that read it", () => {
+  // B1:B200 =A{r}; C1:C200 =FOOBAR(B$1:B$200) each. Followed once: about 600 steps; once per formula: 120,000.
+  const s = { "!ref": "A1:D200", D1: { t: "s", v: "x" } };
+  for (let r = 1; r <= 200; r++) {
+    s[`A${r}`] = { t: "n", v: r };
+    s[`B${r}`] = { t: "n", v: r, f: `A${r}` };
+    s[`C${r}`] = { t: "n", v: 0, f: "FOOBAR(B$1:B$200)" };
+  }
+  const m = opened(sheetsBook([["S", s]]));
+  m.sheets[0].cells[0][3] = "y";
+  const cells = Array.from({ length: 200 }, (_, r) => [0, r, 2]);
+  assert.deepEqual(wb.staleStored(m, wb.engineOf(m), cells, 5000), { stale: [], unchecked: [] });
+});
