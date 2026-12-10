@@ -34,6 +34,8 @@ export interface Archive {
    * too large to read here, which go to `tooLarge` instead (see ZipArchive).
    */
   readMany(paths: Iterable<string>, each: EachEntry, tooLarge?: (path: string) => void): Promise<void>;
+  /** Set once list() has ended early: what the listing leaves out, for the line above it. */
+  note?: string;
 }
 
 /** A zip is inflated in passes of at most this much declared (uncompressed) size. */
@@ -258,6 +260,12 @@ function paxNumber(s: string): number {
  * not. Far past any path a file system holds, and a 512 MB record no longer becomes a 512 MB name.
  */
 const MAX_TAR_NAME_BYTES = 64 * 1024;
+/**
+ * The most characters of names a tar listing keeps, all entries together: 32 MB of ASCII. Each
+ * name may be 64 KB (MAX_TAR_NAME_BYTES), so 1 MB of gzip held thousands of them, and the listing
+ * held them all, then sent them to the webview. The entries past it are not listed (see note).
+ */
+export const MAX_TAR_LISTED_NAME_CHARS = 32 * 1024 * 1024;
 
 /** The PAX keys the listing uses: the others (times, owners, attributes) are skipped unread. */
 const PAX_KEYS = ["path", "size"].map((k) => new TextEncoder().encode(k + "="));
@@ -289,6 +297,7 @@ export function parsePax(bytes: Uint8Array): { path?: string; size?: string } {
 class TarArchive extends BaseArchive {
   private records?: { entry: ArchiveEntry; offset: number }[];
   private offsets?: Map<string, { entry: ArchiveEntry; offset: number }>;
+  note?: string;
   constructor(
     private bytes: Uint8Array,
     readonly format: string,
@@ -303,6 +312,7 @@ class TarArchive extends BaseArchive {
     let off = 0;
     let longName: string | undefined;
     let pax: { path?: string; size?: string } = {};
+    let nameChars = 0;
     while (off + 512 <= b.length) {
       // Two zero blocks end the archive.
       if (b[off] === 0) {
@@ -360,7 +370,14 @@ class TarArchive extends BaseArchive {
       };
       if (type === "1" || type === "2") entry.special = type === "2" ? "symbolic link" : "hard link";
       else if (type !== "0" && type !== "\0" && type !== "5" && type !== "7") entry.special = "special file";
-      if (name) records.push({ entry, offset: dataStart });
+      if (name) {
+        nameChars += name.length;
+        if (nameChars > MAX_TAR_LISTED_NAME_CHARS) {
+          this.note = `The entries after the first ${records.length.toLocaleString("en-US")} are not listed: their names together pass ${MAX_TAR_LISTED_NAME_CHARS / 1024 / 1024} MB.`;
+          break;
+        }
+        records.push({ entry, offset: dataStart });
+      }
       longName = undefined;
       pax = {};
       off = next;

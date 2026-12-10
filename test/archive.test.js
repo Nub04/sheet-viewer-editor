@@ -121,6 +121,22 @@ test("a GNU long name or a PAX path is read up to 64 KB", async () => {
   assert.ok(long.startsWith(paths[0]) && long.startsWith(paths[1]));
 });
 
+test("a tar listing keeps 32 MB of names; the entries after are not listed, and a note says so", async () => {
+  // 600 entries named by 64 KB GNU long names: 37.5 MB of names. 512 of them make 32 MB.
+  const members = [];
+  for (let i = 0; i < 600; i++) {
+    members.push({ name: "././@LongLink", type: "L", data: String(i).padStart(6, "0") + "n".repeat(65536 - 6) }, { name: "f", data: "" });
+  }
+  const a = await open("tar", tar(members));
+  const entries = await a.list();
+  assert.equal(entries.length, 512);
+  assert.equal(entries[511].path.slice(0, 6), "000511");
+  assert.equal(a.note, "The entries after the first 512 are not listed: their names together pass 32 MB.");
+  const small = await open("tar", tar([{ name: "a.txt", data: "a" }]));
+  await small.list();
+  assert.equal(small.note, undefined);
+});
+
 // ---------------------------------------------------------------- damaged tar headers
 
 /** A tar header whose size field holds `field` as it is: text, or bytes for base-256. */

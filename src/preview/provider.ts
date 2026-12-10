@@ -185,7 +185,7 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
           const a = await getArchive();
           const entries = await a.list();
           if (listing !== archiveListing) return;
-          await post({ type: "archive", name, format: a.format, entries });
+          await post({ type: "archive", name, format: a.format, entries, note: a.note });
           return;
         }
         const msg: Record<string, unknown> = { type: "load", name, ext, kind, bytes: await this.readFile(uri) };

@@ -287,6 +287,8 @@ function showArchive(msg: any): void {
     total += e.size;
   }
   summaryEl.textContent = `${String(msg.format).toUpperCase()} · ${files} file${files === 1 ? "" : "s"} · ${formatSize(total)}`;
+  // A listing that ended early says so (see Archive.note).
+  if (typeof msg.note === "string") summaryEl.textContent += ` · ${msg.note}`;
 
   const { bar, left, right } = toolbar(String(msg.name));
   left.append(summaryEl);
