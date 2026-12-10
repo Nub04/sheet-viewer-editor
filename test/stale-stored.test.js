@@ -178,3 +178,77 @@ test("the provider tells once, for each save that writes such cells, and not aga
   s.close();
   sp.resetFake();
 });
+
+/** An .xlsx made with SheetJS from sheets of [name, cells] (cells: SheetJS cell objects by address, with !ref). */
+function sheetsBook(sheets, type = "xlsx") {
+  const w = XLSX.utils.book_new();
+  for (const [name, ws] of sheets) XLSX.utils.book_append_sheet(w, ws, name);
+  return new Uint8Array(XLSX.write(w, { type: "array", bookType: type }));
+}
+
+// S!B1:B1000 look up S!A{r} in Data!A:A and give Data!B:B (XLOOKUP, which the engine does not have: stored).
+function lookups(rows, data) {
+  const s = {}, d = {};
+  for (let r = 1; r <= data; r++) { d[`A${r}`] = { t: "n", v: r }; d[`B${r}`] = { t: "s", v: "v" + r }; }
+  d["!ref"] = `A1:B${data}`;
+  for (let r = 1; r <= rows; r++) { s[`A${r}`] = { t: "n", v: r }; s[`B${r}`] = { t: "s", v: "v" + r, f: `XLOOKUP(A${r},Data!A:A,Data!B:B)` }; }
+  s.Z1 = { t: "s", v: "z" };
+  s["!ref"] = `A1:Z${rows}`;
+  return sheetsBook([["S", s], ["Data", d]]);
+}
+
+test("many formulas over the same large ranges: an unrelated edit names none, an edit inside them names all", () => {
+  const bytes = lookups(1000, 20000);
+  let m = opened(bytes);
+  m.sheets[0].cells[0][25] = "y";
+  let r = wb.serializeModel(wb.retarget(m, "xlsm"));
+  assert.equal(r.cellNotes.stale, undefined);
+  m = opened(bytes);
+  m.sheets[1].cells[4][1] = "w";
+  r = wb.serializeModel(wb.retarget(m, "xlsm"));
+  assert.equal(r.cellNotes.stale.keys.length, 1000);
+});
+
+// S!E2:E1200 a chain E(r) = E(r-1) + 1 from E1 = 1; F1 = FOOBAR(E1200) (stored); G1 a text nothing reads.
+function chain(n) {
+  const s = { A1: { t: "n", v: 1 }, E1: { t: "n", v: 1, f: "1" }, F1: { t: "n", v: 11, f: `FOOBAR(E${n})` }, G1: { t: "s", v: "g" } };
+  for (let r = 2; r <= n; r++) s[`E${r}`] = { t: "n", v: r, f: `E${r - 1}+1` };
+  s["!ref"] = `A1:G${n}`;
+  return sheetsBook([["S", s]]);
+}
+
+test("a chain of 1,200 formulas: followed to its end, with no limit on its length", () => {
+  const bytes = chain(1200);
+  let m = opened(bytes);
+  m.sheets[0].cells[0][6] = "x";
+  assert.equal(wb.serializeModel(wb.retarget(m, "xlsm")).cellNotes.stale, undefined);
+  m = opened(bytes);
+  m.sheets[0].cells[0][4] = "=2";
+  assert.deepEqual(wb.serializeModel(wb.retarget(m, "xlsm")).cellNotes.stale.keys, ["S!F1"]);
+});
+
+test("past its limit the check stops: what it has not answered is counted as not checked, not named", () => {
+  const m = opened(chain(1200));
+  m.sheets[0].cells[0][6] = "x";
+  const e = wb.engineOf(m);
+  // F1's check takes some 2,400 steps (each formula of the chain, and the range it reads).
+  assert.deepEqual(wb.staleStored(m, e, [[0, 0, 5]], 100), { stale: [], unchecked: [[0, 0, 5]] });
+  assert.deepEqual(wb.staleStored(m, e, [[0, 0, 5]], 100000), { stale: [], unchecked: [] });
+  m.sheets[0].cells[0][4] = "=2";
+  assert.deepEqual(wb.staleStored(m, e, [[0, 0, 5]], 100), { stale: [], unchecked: [[0, 0, 5]] });
+  assert.deepEqual(wb.staleStored(m, e, [[0, 0, 5]], 100000), { stale: [[0, 0, 5]], unchecked: [] });
+});
+
+test("rows moved: every stored result on the sheet counts, even one whose cells read the same as before", () => {
+  // A1 1, A2 1, B2 =FOOBAR(A2). Deleting row 1 leaves B1 =FOOBAR(A1), and A1 still holds 1.
+  const s = { A1: { t: "n", v: 1 }, A2: { t: "n", v: 1 }, B2: { t: "n", v: 7, f: "FOOBAR(A2)" }, "!ref": "A1:B2" };
+  const m = opened(sheetsBook([["S", s]]));
+  // As the provider's step does it: the cells, then the formulas that point at them, then the log.
+  const step = wb.structuralStep(m.sheets[0].cells, "delRow", 0);
+  const refs = wb.referenceStep(m, 0, step);
+  step.redo(m.sheets[0].cells);
+  refs.redo(m);
+  wb.noteMove(m.sheets[0], step, true);
+  assert.equal(m.sheets[0].cells[0][1], "=FOOBAR(A1)");
+  assert.deepEqual(wb.serializeModel(wb.retarget(m, "xlsm")).cellNotes.stale.keys, ["S!B1"]);
+});

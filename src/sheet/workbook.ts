@@ -2377,8 +2377,9 @@ function patchPackage(model: Model, source: XlsxSource, invalid: string[], trunc
 
   if (source.layoutError !== undefined) throw new XlsxPatchError(source.layoutError);
   // A formula cell the patch leaves as it was keeps the result the file stores, which may be out of
-  // date as well: those that read a changed cell, and show their stored result here, are named too.
-  // They are found from the formulas' text first, so only those are worked out.
+  // date as well: those that show their stored result here, and read a changed cell, are named too.
+  // Those that show it are found first (most formulas are worked out here, and then there is
+  // nothing to follow), so only their cells are followed.
   const left: [number, number, number][] = [];
   model.sheets.forEach((sheet, si) => {
     for (const key in sheet.fc ?? {}) {
@@ -2387,9 +2388,10 @@ function patchPackage(model: Model, source: XlsxSource, invalid: string[], trunc
       if (Formula.isFormula(text) && text === (source.snapshot[si]?.[r]?.[c] ?? "")) left.push([si, r, c]);
     }
   });
-  const stale = [...staleStored(model, engine(), storedOut), ...staleStored(model, engine(), left).filter(([si, r, c]) => engine().isStored(si, r, c))];
-  stale.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
-  for (const [si, r, c] of stale) staleCells.push(`${model.sheets[si].name}!${XLSX.utils.encode_cell({ r, c })}`);
+  const found = staleStored(model, engine(), [...storedOut, ...left]);
+  const shown = ([si, r, c]: [number, number, number]) => engine().isStored(si, r, c);
+  const stale = found.stale.filter(shown).sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+  staleCells.push(...staleKeys(model, stale, found.unchecked.filter(shown).length));
   return patchXlsx({
     bytes: source.bytes,
     workbookPart: source.workbookPart,
@@ -2409,29 +2411,75 @@ function openedCellsOf(model: Model): string[][][] | undefined {
   return model.openedCells ?? (model.xlsx && model.xlsx.snapshot.length > 0 ? model.xlsx.snapshot : undefined);
 }
 
-/** Cells a staleness check may look at, at most, for one save: past it, the rest count as out of date. */
+/** Steps a staleness check may take, at most, for one save (see staleStored). */
 const STALE_LOOKS = 20_000_000;
-/** Formulas deep that the check follows, at most: deeper, a formula counts as out of date. */
-const STALE_DEPTH = 1000;
+
+/** Cells of a sheet by column: each column's rows, in order, and the columns, in order. */
+interface CellIndex {
+  rows: Map<number, number[]>;
+  cols: number[];
+}
+
+function cellIndex(): CellIndex {
+  return { rows: new Map(), cols: [] };
+}
+
+/** Adds (r, c) to `ix`; cells come row by row, left to right (see sortIndex). */
+function addCell(ix: CellIndex, r: number, c: number): void {
+  const rows = ix.rows.get(c);
+  if (rows) rows.push(r);
+  else ix.rows.set(c, [r]);
+}
+
+function sortIndex(ix: CellIndex): CellIndex {
+  ix.cols = [...ix.rows.keys()].sort((a, b) => a - b);
+  return ix;
+}
+
+/** The first index of `a` (ascending) whose value is at least `x`. */
+function lowerBound(a: number[], x: number): number {
+  let lo = 0;
+  let hi = a.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (a[mid] < x) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
 
 /**
  * Of the formula cells `written` ([sheet, row, col]) that a save writes with the result the file
- * stored, the ones that may be out of date: each reads a cell changed since the file was opened,
- * directly or through the formulas it reads. A sheet whose rows or columns moved counts as changed
- * throughout; a formula whose cells cannot be told from its text (a defined name, INDIRECT, OFFSET)
- * as reading a changed cell when any cell changed. Without the cells as opened, none is listed.
+ * stored, the ones that may be out of date (stale): each reads a cell changed since the file was
+ * opened, directly or through the formulas it reads, however long the chain. A sheet whose rows
+ * or columns moved, or whose cells as opened are not known (a sheet added since), counts as
+ * changed throughout; a formula
+ * whose cells cannot be told from its text (a defined name, INDIRECT, OFFSET) as reading a changed
+ * cell when any cell changed. Formulas that read each other in a circle, with no changed cell
+ * among what they read, are not stale. Without the cells as opened, none is listed.
+ *
+ * The check follows each formula's ranges once (a range's answer is kept for every formula that
+ * reads it) and looks only at the formula cells and changed cells inside a range. Past STALE_LOOKS
+ * steps it stops: the formulas it has not answered by then are `unchecked`, neither named stale
+ * nor counted as checked. Exported for tests, which give a smaller `limit`.
  */
-function staleStored(model: Model, engine: FormulaEngine, written: [number, number, number][]): [number, number, number][] {
+export function staleStored(
+  model: Model,
+  engine: FormulaEngine,
+  written: [number, number, number][],
+  limit = STALE_LOOKS,
+): { stale: [number, number, number][]; unchecked: [number, number, number][] } {
+  const none = { stale: [], unchecked: [] };
   const opened = openedCellsOf(model);
-  if (!opened || written.length === 0) return [];
-  // Per sheet: all (rows or columns moved, or a sheet not there when opened), or the changed cells as [row, col] pairs.
-  const changes: { all: boolean; cells: number[] }[] = [];
-  const changesOf = (si: number): { all: boolean; cells: number[] } => {
+  if (!opened || written.length === 0) return none;
+  // Per sheet: all (changed throughout), or the changed cells.
+  const changes: { all: boolean; cells: CellIndex }[] = [];
+  const changesOf = (si: number): { all: boolean; cells: CellIndex } => {
     let ch = changes[si];
     if (ch) return ch;
     const sheet = model.sheets[si];
     const before = opened[si];
-    ch = { all: false, cells: [] };
+    ch = { all: false, cells: cellIndex() };
     if (!sheet) return (changes[si] = ch);
     if (!before || (sheet.moves?.length ?? 0) > 0) ch.all = true;
     else {
@@ -2441,65 +2489,218 @@ function staleStored(model: Model, engine: FormulaEngine, written: [number, numb
         const b = before[r] ?? [];
         if (a === b) continue;
         const cols = Math.max(a.length, b.length);
-        for (let c = 0; c < cols; c++) if ((a[c] ?? "") !== (b[c] ?? "")) ch.cells.push(r, c);
+        for (let c = 0; c < cols; c++) if ((a[c] ?? "") !== (b[c] ?? "")) addCell(ch.cells, r, c);
       }
+      sortIndex(ch.cells);
     }
     return (changes[si] = ch);
   };
-  if (!model.sheets.some((_, si) => changesOf(si).all || changesOf(si).cells.length > 0)) return [];
-  const known = new Map<number, boolean>();
-  const onPath = new Set<number>();
-  let looks = STALE_LOOKS;
-  // cut: a formula on the path was met again (a circular reference), so a false found under it is not kept.
-  let cut = false;
-  const stale = (si: number, r: number, c: number, depth: number): boolean => {
-    const key = (si * 1048576 + r) * 16384 + c;
-    const was = known.get(key);
-    if (was !== undefined) return was;
-    if (onPath.has(key)) {
-      cut = true;
-      return false;
+  if (!model.sheets.some((_, si) => changesOf(si).all || changesOf(si).cells.cols.length > 0)) return none;
+  // Per sheet: its formula cells.
+  const formulas: CellIndex[] = [];
+  const formulasOf = (si: number): CellIndex => {
+    let ix = formulas[si];
+    if (ix) return ix;
+    ix = cellIndex();
+    const rows = model.sheets[si]?.cells ?? [];
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      for (let c = 0; c < row.length; c++) if (Formula.isFormula(row[c])) addCell(ix, r, c);
     }
-    if (depth > STALE_DEPTH) return true;
-    const refs = engine.refsOf(si, r, c);
-    if (refs === null) return true;
-    onPath.add(key);
-    const cutBefore = cut;
-    cut = false;
-    let out = false;
-    for (const [ti, r1, c1, r2, c2] of refs) {
-      const ch = changesOf(ti);
-      if (ch.all) out = true;
-      looks -= ch.cells.length / 2;
-      if (looks < 0) out = true;
-      for (let k = 0; k < ch.cells.length && !out; k += 2) if (ch.cells[k] >= r1 && ch.cells[k] <= r2 && ch.cells[k + 1] >= c1 && ch.cells[k + 1] <= c2) out = true;
-      const rows = model.sheets[ti]?.cells ?? [];
-      for (let rr = r1; rr <= r2 && rr < rows.length && !out; rr++) {
-        const row = rows[rr];
-        for (let cc = c1; cc <= c2 && cc < (row?.length ?? 0) && !out; cc++) {
-          if (--looks < 0) out = true;
-          else if (Formula.isFormula(row[cc]) && stale(ti, rr, cc, depth + 1)) out = true;
+    return (formulas[si] = sortIndex(ix));
+  };
+  let looks = limit;
+  // Whether ix holds a cell inside the range.
+  const holds = (ix: CellIndex, r1: number, c1: number, r2: number, c2: number): boolean => {
+    for (let k = lowerBound(ix.cols, c1); k < ix.cols.length && ix.cols[k] <= c2; k++) {
+      looks--;
+      const rows = ix.rows.get(ix.cols[k])!;
+      const i = lowerBound(rows, r1);
+      if (i < rows.length && rows[i] <= r2) return true;
+    }
+    return false;
+  };
+  // What is known of a formula cell (by its key) or a range (by its text): true (stale), false (not),
+  // or GRAY (on the path the check is following now). FINISHED: followed to its end in this formula's
+  // check, without finding a changed cell, but having met a formula on the path (a circle), so its
+  // answer waits on that formula's: false when the formula checked first ends without one.
+  const GRAY = 1;
+  const FINISHED = 2;
+  const known = new Map<number | string, boolean | number>();
+  type Frame =
+    | { range: false; id: number; refs: [number, number, number, number, number][]; i: number; cut: boolean }
+    | { range: true; id: string; si: number; r1: number; c1: number; r2: number; c2: number; k: number; j: number; cut: boolean };
+  const keyOf = (si: number, r: number, c: number) => (si * 1048576 + r) * 16384 + c;
+  const check = (root: [number, number, number]): boolean | undefined => {
+    const rootKey = keyOf(...root);
+    const was = known.get(rootKey);
+    if (was === true || was === false) return was;
+    const finished: (number | string)[] = [];
+    const stack: Frame[] = [];
+    // Starts following formula cell (si, r, c): undefined, or its answer when it has one at once.
+    const enterFormula = (si: number, r: number, c: number): boolean | undefined => {
+      const refs = engine.refsOf(si, r, c);
+      if (refs === null) return true;
+      const id = keyOf(si, r, c);
+      known.set(id, GRAY);
+      stack.push({ range: false, id, refs, i: 0, cut: false });
+      return undefined;
+    };
+    // An answer already known for id: true/false, or "cut" (on the path, or waiting), or undefined.
+    const lookUp = (id: number | string): boolean | "cut" | undefined => {
+      const k = known.get(id);
+      if (k === undefined) return undefined;
+      if (k === true || k === false) return k;
+      return "cut";
+    };
+    let found = enterFormula(...root);
+    while (found === undefined && stack.length > 0) {
+      if (--looks < 0) return undefined;
+      const top = stack[stack.length - 1];
+      let next: boolean | "cut" | "go" | "done" = "done";
+      if (!top.range) {
+        if (top.i < top.refs.length) {
+          const [ti, r1, c1, r2, c2] = top.refs[top.i++];
+          if (r1 === r2 && c1 === c2) {
+            // One cell: changed, a formula to follow, or neither.
+            const ch = changesOf(ti);
+            if (ch.all || holds(ch.cells, r1, c1, r1, c1)) next = true;
+            else if (Formula.isFormula(model.sheets[ti]?.cells[r1]?.[c1])) {
+              const k = lookUp(keyOf(ti, r1, c1));
+              if (k === true) next = true;
+              else if (k === "cut") next = "cut";
+              else if (k === false) next = "go";
+              else {
+                const at = enterFormula(ti, r1, c1);
+                next = at === undefined ? "go" : at;
+              }
+            } else next = "go";
+            if (next === true) found = true;
+            else if (next === "cut") top.cut = true;
+            continue;
+          }
+          const ch = changesOf(ti);
+          if (ch.all || holds(ch.cells, r1, c1, r2, c2)) next = true;
+          else if (!holds(formulasOf(ti), r1, c1, r2, c2)) next = "go";
+          else {
+            // A range with formulas inside: followed once, its answer kept for every formula that reads it.
+            const id = `${ti}:${r1}:${c1}:${r2}:${c2}`;
+            const k = lookUp(id);
+            if (k === true) next = true;
+            else if (k === "cut") next = "cut";
+            else if (k === false) next = "go";
+            else {
+              known.set(id, GRAY);
+              stack.push({ range: true, id, si: ti, r1, c1, r2, c2, k: lowerBound(formulasOf(ti).cols, c1), j: -1, cut: false });
+              next = "go";
+            }
+          }
+        }
+      } else {
+        // The next formula cell inside the range, column by column.
+        const ix = formulasOf(top.si);
+        let cell: [number, number] | undefined;
+        while (top.k < ix.cols.length && ix.cols[top.k] <= top.c2) {
+          const rows = ix.rows.get(ix.cols[top.k])!;
+          top.j = top.j < 0 ? lowerBound(rows, top.r1) : top.j + 1;
+          if (top.j < rows.length && rows[top.j] <= top.r2) {
+            cell = [rows[top.j], ix.cols[top.k]];
+            break;
+          }
+          top.k++;
+          top.j = -1;
+          looks--;
+        }
+        if (cell) {
+          const k = lookUp(keyOf(top.si, cell[0], cell[1]));
+          if (k === true) next = true;
+          else if (k === "cut") next = "cut";
+          else if (k === false) next = "go";
+          else {
+            const at = enterFormula(top.si, cell[0], cell[1]);
+            next = at === undefined ? "go" : at;
+          }
         }
       }
-      if (out) break;
+      if (next === true) found = true;
+      else if (next === "cut") top.cut = true;
+      else if (next === "done") {
+        // Followed to its end without a changed cell.
+        stack.pop();
+        if (top.cut) {
+          known.set(top.id, FINISHED);
+          finished.push(top.id);
+          if (stack.length > 0) stack[stack.length - 1].cut = true;
+        } else known.set(top.id, false);
+      }
     }
-    onPath.delete(key);
-    if (out || !cut) known.set(key, out);
-    cut = cutBefore || cut;
-    return out;
+    if (found === true) {
+      // Every formula and range on the path reads the changed cell; those finished wait no more.
+      for (const f of stack) known.set(f.id, true);
+      for (const id of finished) known.delete(id);
+      known.set(rootKey, true);
+      return true;
+    }
+    // The root's check ended without a changed cell: nothing it followed reads one.
+    for (const id of finished) known.set(id, false);
+    known.set(rootKey, false);
+    return false;
   };
-  return written.filter(([si, r, c]) => stale(si, r, c, 0));
+  const stale: [number, number, number][] = [];
+  const unchecked: [number, number, number][] = [];
+  let cleared = false;
+  for (const cell of written) {
+    const answer = looks >= 0 ? check(cell) : (() => {
+      const k = known.get(keyOf(...cell));
+      return k === true || k === false ? k : undefined;
+    })();
+    if (answer === true) stale.push(cell);
+    else if (answer === undefined) {
+      unchecked.push(cell);
+      // The check cut short left its path and what waited on it undecided: let them go, once.
+      if (!cleared) for (const [id, k] of known) if (k !== true && k !== false) known.delete(id);
+      cleared = true;
+    }
+  }
+  return { stale, unchecked };
 }
 
-/** The note for formula cells saved with the result the file stored (keys: their cells; see staleStored). */
+/** The note keys of the stale cells (see staleNote), and of `unchecked` more that the check did not answer. */
+function staleKeys(model: Model, stale: [number, number, number][], unchecked: number): string[] {
+  const keys = stale.map(([si, r, c]) => `${model.sheets[si].name}!${XLSX.utils.encode_cell({ r, c })}`);
+  if (unchecked > 0) keys.push(`${UNCHECKED}${unchecked}`);
+  return keys;
+}
+
+/** The key that counts the stored results a save wrote without finding out whether they are stale (see staleStored). */
+const UNCHECKED = "\u0000unchecked\u0000";
+
+/**
+ * The note for formula cells saved with the result the file stored (keys: their cells, and the
+ * count of those not checked; see staleStored and staleKeys).
+ */
 function staleNote(keys: string[], fileType: FileType): string | undefined {
-  if (keys.length === 0) return undefined;
-  const first = `${refOf(keys[0])}${keys.length > 1 ? ` and ${keys.length - 1} more` : ""}`;
-  return keepsFormulas(fileType)
-    ? `Sheet Editor saved ${keys.length} formula result(s) as the file stored them, as it cannot work those formulas out here, ` +
-        `though cells they read have changed since the file was opened: ${first}. Such a result may be out of date until a spreadsheet program works the formula out again.`
-    : `Sheet Editor saved ${keys.length} formula result(s) as the file stored them, as it cannot work those formulas out here: ${first}. ` +
-        `A .${fileType} file keeps no formula, so each value stays as saved, even after the cells its formula read change.`;
+  const cells = keys.filter((k) => !k.startsWith(UNCHECKED));
+  const unchecked = keys.filter((k) => k.startsWith(UNCHECKED)).reduce((n, k) => n + Number(k.slice(UNCHECKED.length)), 0);
+  const notes: string[] = [];
+  if (cells.length > 0) {
+    const first = `${refOf(cells[0])}${cells.length > 1 ? ` and ${cells.length - 1} more` : ""}`;
+    notes.push(
+      keepsFormulas(fileType)
+        ? `Sheet Editor saved ${cells.length} formula result(s) as the file stored them, as it cannot work those formulas out here, ` +
+            `though cells they read have changed since the file was opened: ${first}. Such a result may be out of date until a spreadsheet program works the formula out again.`
+        : `Sheet Editor saved ${cells.length} formula result(s) as the file stored them, as it cannot work those formulas out here: ${first}. ` +
+            `A .${fileType} file keeps no formula, so each value stays as saved, even after the cells its formula read change.`,
+    );
+  }
+  if (unchecked > 0) {
+    notes.push(
+      `Sheet Editor ${cells.length > 0 ? "also " : ""}saved ${unchecked} formula result(s) as the file stored them, as it cannot work those formulas out here, ` +
+        `without finding out whether cells they read have changed since the file was opened: it stops looking after ${STALE_LOOKS.toLocaleString("en-US")} steps. ` +
+        `Such a result may be out of date until a spreadsheet program works the formula out again.`,
+    );
+  }
+  return notes.length > 0 ? notes.join(" ") : undefined;
 }
 
 function lazy<T>(make: () => T): () => T {
@@ -2650,8 +2851,8 @@ function rewriteWorkbook(
   if (model.date1904) props.WBProps = { date1904: true };
   if (props.Names || props.WBProps) wb.Workbook = props;
   // The stored results written that may be out of date: in a format that keeps no formula, all of them.
-  const stale = keepsFormulas(model.fileType) ? staleStored(model, engine, storedOut) : storedOut;
-  for (const [si, r, c] of stale) staleCells.push(`${model.sheets[si].name}!${XLSX.utils.encode_cell({ r, c })}`);
+  const found = keepsFormulas(model.fileType) ? staleStored(model, engine, storedOut) : { stale: storedOut, unchecked: [] };
+  staleCells.push(...staleKeys(model, found.stale, found.unchecked.length));
   const out = new Uint8Array(XLSX.write(wb, { type: "array", bookType: model.fileType as XLSX.BookType }));
   // The results written are the engine's, and the stored ones of formulas it cannot work out:
   // Excel works every formula out again when it opens the file, as after a patch.
