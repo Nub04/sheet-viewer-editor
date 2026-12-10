@@ -559,6 +559,34 @@ test("pptx.js: kept while a slide cache exists (PowerPoint exported a deck this 
   sp.setPptxHost();
 });
 
+test("pptx.js: given back after a deck shown as slide text because PowerPoint is not installed is closed", { skip: process.platform === "win32" ? "uses a POSIX shell as the PowerShell stand-in" : false }, async () => {
+  // Windows without PowerPoint: the export is tried, fails, and the deck is shown as slide text.
+  // The slide cache made for that export holds no slides, so it must not keep the controller.
+  const timers = useFakeTimers();
+  timers.run(2);
+  assert.equal(previewIdle().pptxLoaded(), false, "no earlier test holds the controller");
+  const fakesDir = fs.mkdtempSync(path.join(sp.tmp, "fakes-"));
+  const fakes = writeFakes(fakesDir);
+  const deck = path.join(sp.tmp, "no-powerpoint.pptx");
+  fs.writeFileSync(deck, PLAIN_DECK);
+  const context = { globalStorageUri: sp.Uri.file(path.join(sp.tmp, "gs-no-powerpoint")), extensionUri: sp.Uri.file(path.join(__dirname, "..")) };
+  sp.setPptxHost({ kind: "win32", powershell: fakes.notInstalled });
+  let p = await sp.openPreview(deck, context);
+  await p.send({ type: "ready" });
+  for (let i = 0; i < 500 && !p.posted.some((m) => m.type === "outline"); i++) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(p.posted.some((m) => m.type === "outline"), `the slide text is shown: ${[...new Set(p.posted.map((m) => m.type))]}`);
+  timers.run(4);
+  assert.equal(previewIdle().pptxLoaded(), true, "kept while the deck is open");
+  const { provider } = p;
+  p.close();
+  p = undefined;
+  timers.run(2);
+  assert.equal(previewIdle().pptxLoaded(), false, "given back once the deck is closed");
+  assert.equal(require.cache[pptxFile], undefined);
+  await provider.shutdown();
+  sp.setPptxHost();
+});
+
 test("the stand-in VS Code: a warning left up takes no queued answer; the next warning answered at once does", async (t) => {
   sp.resetFake();
   t.after(() => sp.resetFake());

@@ -84,9 +84,15 @@ function cacheFor(context: vscode.ExtensionContext): SlideCache {
   return cache;
 }
 
-/** How many slide caches exist (one once PowerPoint has exported a deck in this session): pptxHost.ts keeps this module loaded while any does. */
+/**
+ * How many slide caches hold an export under way or exported slides (one once PowerPoint has
+ * exported a deck in this session): pptxHost.ts keeps this module loaded while any does. A cache
+ * made for an export that failed (no PowerPoint) holds neither, and does not keep it.
+ */
 export function slideCachesAlive(): number {
-  return slideCaches.size;
+  let n = 0;
+  for (const cache of slideCaches.values()) if (cache.holding) n++;
+  return n;
 }
 
 /**

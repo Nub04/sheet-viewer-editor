@@ -1381,6 +1381,15 @@ export class SlideCache {
     return this.running.size;
   }
 
+  /**
+   * True while the cache holds something worth keeping its module loaded for: an export under way,
+   * or a deck's exported slides (a manifest seen). An export that failed (PowerPoint not installed,
+   * a deck it could not open) leaves neither.
+   */
+  get holding(): boolean {
+    return this.running.size > 0 || this.current.size > 0;
+  }
+
   open(req: DeckRequest, listener: DeckListener): DeckSubscription {
     const live = this.jobs.get(req.key);
     if (live && !live.cancelled && !live.finished) {
