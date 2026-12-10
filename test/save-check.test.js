@@ -110,19 +110,26 @@ test("over a computed column: an edit nothing reads works nothing out; one every
   assert.deepEqual(wb.staleLeft(unrelated, a.engine, [], leftOf(unrelated)), { stale: [], unchecked: [] });
   assert.equal(a.asked.storedWithin, 0);
   // B1 (read by every rank): each is worked out (1,000 cells read each), none shows a stored result.
+  // (The clock is set far off here, so a slow machine does not stop it: the cells read decide.)
   const edited = ranks(1000, true);
   edited.sheets[0].cells[0][1] = "12345";
-  assert.deepEqual(wb.staleLeft(edited, counted(edited).engine, [], leftOf(edited)), { stale: [], unchecked: [] });
+  assert.deepEqual(wb.staleLeft(edited, counted(edited).engine, [], leftOf(edited), undefined, 60000), { stale: [], unchecked: [] });
   // With a budget of 20,000 cells, about 20 are worked out: the rest are counted, not named.
   const small = ranks(1000, true);
   small.sheets[0].cells[0][1] = "12345";
   const s = counted(small);
-  const found = wb.staleLeft(small, s.engine, [], leftOf(small), 20000);
+  const found = wb.staleLeft(small, s.engine, [], leftOf(small), 20000, 60000);
   assert.deepEqual(found.stale, []);
   assert.ok(found.unchecked.length > 900 && found.unchecked.length < 1000, `${found.unchecked.length} unchecked`);
   assert.ok(s.engine.stats().reads <= 20001, `${s.engine.stats().reads} cells read`);
   // Once spent, nothing more is worked out: one call says so.
   assert.equal(s.asked.storedWithin, 1000 - found.unchecked.length + 1);
+  // Through the save (4,000,000 cells, about 1,330 of 3,000 ranks): the note counts the rest and says why.
+  const saved = ranks(3000, true);
+  saved.sheets[0].cells[0][1] = "12345";
+  const note = wb.serializeModel(saved).staleWarning ?? "";
+  assert.match(note, /^Sheet Editor saved \d+ formula result\(s\) as the file stored them without checking whether they are out of date: it stops after 20,000,000 steps through the cells formulas read, and after working out 4,000,000 cells or for 500 ms/);
+  assert.ok(Number(/saved (\d+)/.exec(note)[1]) >= 1600, note);
 });
 
 test("a stored result that reads a changed cell is named when the budget allows, and counted when it does not", () => {
@@ -162,10 +169,10 @@ test("8,000 running sums, worked out here, and one stored result: a walk that ru
   const bytes = xlsx(cells, `A1:D${n}`);
   const unrelated = opened(bytes);
   unrelated.sheets[0].cells[0][3] = "x";
-  assert.deepEqual(wb.staleLeft(unrelated, wb.engineOf(unrelated), [], leftOf(unrelated)), { stale: [], unchecked: [] });
+  assert.deepEqual(wb.staleLeft(unrelated, wb.engineOf(unrelated), [], leftOf(unrelated), undefined, 60000), { stale: [], unchecked: [] });
   const read = opened(bytes);
   read.sheets[0].cells[0][0] = "5";
-  assert.deepEqual(wb.staleLeft(read, wb.engineOf(read), [], leftOf(read)).stale, [[0, n - 1, 2]]);
+  assert.deepEqual(wb.staleLeft(read, wb.engineOf(read), [], leftOf(read), undefined, 60000).stale, [[0, n - 1, 2]]);
 });
 
 // ------------------------------------------------------------------ the prefilter never misses one

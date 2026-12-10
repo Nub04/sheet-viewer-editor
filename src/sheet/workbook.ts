@@ -2816,9 +2816,10 @@ function staleNote(keys: string[], fileType: FileType): string | undefined {
   }
   if (unchecked > 0) {
     notes.push(
-      `Sheet Editor ${cells.length > 0 ? "also " : ""}saved ${unchecked} formula result(s) as the file stored them, as it cannot work those formulas out here, ` +
-        `without finding out whether cells they read have changed since the file was opened: it stops looking after ${STALE_LOOKS.toLocaleString("en-US")} steps. ` +
-        `Such a result may be out of date until a spreadsheet program works the formula out again.`,
+      `Sheet Editor ${cells.length > 0 ? "also " : ""}saved ${unchecked} formula result(s) as the file stored them without checking whether they are out of date: ` +
+        `it stops after ${STALE_LOOKS.toLocaleString("en-US")} steps through the cells formulas read, and after working out ` +
+        `${SAVE_CHECK_READS.toLocaleString("en-US")} cells or for ${SAVE_CHECK_MS} ms to find the formulas it cannot work out here. ` +
+        `Such a result may be out of date, if a cell its formula reads has changed since the file was opened, until a spreadsheet program works the formula out again.`,
     );
   }
   return notes.length > 0 ? notes.join(" ") : undefined;
