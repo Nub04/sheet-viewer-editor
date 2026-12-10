@@ -246,19 +246,91 @@
     }
     return f;
   }
-  // True when all of `s` matches the pattern `pat` (globOf): on a mismatch after a *, the * takes one
-  // more character and the match goes on from there.
-  function globTest(pat, s) {
-    let i = 0, j = 0, star = -1, from = 0;
-    while (j < s.length) {
-      const p = i < pat.length ? pat[i] : undefined;
-      if (p === ONE || (p !== undefined && p >= 0 && p === foldCase(s.charCodeAt(j)))) { i++; j++; }
-      else if (p === STAR) { star = i++; from = j; }
-      else if (star >= 0) { i = star + 1; j = ++from; }
-      else return false;
+  // The pattern `pat` (globOf: folded code units, STAR, ONE) as the runs between its *s, each matched
+  // as a whole. Matching s: the first run must be at its start and the last at its end; each run
+  // between is found from where the one before it ended, at its first place, which leaves the most
+  // room for the runs after it, so a match is found if there is one. A run without ? is found by
+  // indexOf; one with ? by Shift-And, a bit for each of its characters. The time is the text's
+  // length times (1 + the run's length / 32) at most, whatever the pattern: a regular expression, or
+  // a matcher that went back to the last *, took the text's length times the pattern's.
+  function globTest(pat) {
+    const runs = [];
+    let at = 0;
+    for (let k = 0; k <= pat.length; k++) {
+      if (k < pat.length && pat[k] !== STAR) continue;
+      runs.push(runOf(pat.slice(at, k)));
+      at = k + 1;
     }
-    while (i < pat.length && pat[i] === STAR) i++;
-    return i === pat.length;
+    const star = runs.length > 1;
+    const first = runs[0], last = runs[runs.length - 1];
+    return (text) => {
+      const n = text.length;
+      if (!star) return n === first.len && runAt(first, text, 0);
+      if (first.len + last.len > n || !runAt(first, text, 0) || !runAt(last, text, n - last.len)) return false;
+      if (runs.length === 2) return true;
+      const f = foldedText(text);
+      const end = n - last.len;
+      let pos = first.len;
+      for (let k = 1; k < runs.length - 1; k++) {
+        const run = runs[k];
+        if (run.len === 0) continue;
+        const i = run.plain !== null ? f.indexOf(run.plain, pos) : shiftAnd(run, f, pos, end);
+        if (i < 0 || i + run.len > end) return false;
+        pos = i + run.len;
+      }
+      return true;
+    };
+  }
+  // A run of the pattern: its folded code units (ONE for ?), as text when it has no ?.
+  function runOf(codes) {
+    const run = { codes, len: codes.length, plain: null, masks: null, any: null };
+    if (codes.indexOf(ONE) < 0) { run.plain = String.fromCharCode.apply(null, codes); return run; }
+    // Shift-And: bit k of the mask of a code unit is set when the run's k-th character matches it.
+    const words = (codes.length + 31) >>> 5;
+    const any = new Uint32Array(words);
+    for (let k = 0; k < codes.length; k++) if (codes[k] === ONE) any[k >>> 5] |= 1 << (k & 31);
+    const masks = new Map();
+    for (let k = 0; k < codes.length; k++) {
+      if (codes[k] === ONE) continue;
+      let m = masks.get(codes[k]);
+      if (m === undefined) { m = any.slice(); masks.set(codes[k], m); }
+      m[k >>> 5] |= 1 << (k & 31);
+    }
+    run.masks = masks; run.any = any;
+    return run;
+  }
+  // True when `run` matches `text` from `at` (the text not folded yet).
+  function runAt(run, text, at) {
+    const codes = run.codes;
+    for (let k = 0; k < codes.length; k++) if (codes[k] !== ONE && codes[k] !== foldCase(text.charCodeAt(at + k))) return false;
+    return true;
+  }
+  // The text with each code unit folded (see foldCase).
+  function foldedText(text) {
+    let out = '';
+    for (let i = 0; i < text.length; i += 8192) {
+      const part = [];
+      const e = Math.min(text.length, i + 8192);
+      for (let j = i; j < e; j++) part.push(foldCase(text.charCodeAt(j)));
+      out += String.fromCharCode.apply(null, part);
+    }
+    return out;
+  }
+  // The first place from `from` where `run` (with a ?) matches the folded text f and ends by `end`, or -1.
+  function shiftAnd(run, f, from, end) {
+    const len = run.len, words = run.any.length, top = (len - 1) >>> 5, bit = 1 << ((len - 1) & 31);
+    const d = new Uint32Array(words);
+    for (let j = from; j < end; j++) {
+      const m = run.masks.get(f.charCodeAt(j)) || run.any;
+      let carry = 1;
+      for (let w = 0; w < words; w++) {
+        const x = d[w];
+        d[w] = ((x << 1) | carry) & m[w];
+        carry = x >>> 31;
+      }
+      if (d[top] & bit) return j - len + 1;
+    }
+    return -1;
   }
 
   // ------------------------------------------------------------- depth bound
@@ -702,6 +774,8 @@
 
     function critPred(c) {
       c = scalar(c);
+      // As in Excel, a criterion text longer than 255 characters is #VALUE!.
+      if (typeof c === 'string' && c.length > 255) throw E(VALUE);
       if (typeof c === 'number' || typeof c === 'boolean') return (v) => v !== null && typeof v !== 'string' ? v == c : (typeof v === 'string' && NUMLIT.test(v.trim()) ? parseFloat(v) == c : false);
       const s = c === null ? '' : String(c);
       const m = /^(>=|<=|<>|>|<|=)?([\s\S]*)$/.exec(s); const op = m[1] || '='; const rest = m[2];
@@ -720,9 +794,8 @@
     }
     // A criterion's text as a wildcard pattern: * any run, ? any one character (one UTF-16 code unit),
     // ~* and ~? those characters themselves; every other character is itself, compared without case
-    // as a JavaScript /i regular expression compares (see foldCase). test() is a two-pointer match
-    // that goes back only to the last *, so its time is at most the pattern's length times the
-    // text's: a regular expression could take exponential time ("*a*a*a*a*a*a*a*b").
+    // as a JavaScript /i regular expression compares (see foldCase). test() is globTest's: its time
+    // grows with the text's length, not with the pattern's times the text's.
     function globOf(text) {
       const pat = [];
       for (let i = 0; i < text.length; i++) {
@@ -730,7 +803,7 @@
         if (ch === 126 && (text[i + 1] === '*' || text[i + 1] === '?')) { pat.push(foldCase(text.charCodeAt(++i))); continue; }
         pat.push(ch === 42 ? STAR : ch === 63 ? ONE : foldCase(ch));
       }
-      return { test: (s) => globTest(pat, s) };
+      return { test: globTest(pat) };
     }
     const need = (a, lo, hi) => { if (a.length < lo || (hi !== undefined && a.length > hi)) throw E(VALUE); };
     const rangeOf = (n, si) => { const g = ev(n, si); if (!g || !g.rng) throw E(VALUE); return g; };
@@ -939,6 +1012,8 @@
       },
       MATCH: (a, si) => {
         need(a, 2, 3); const x = scalar(ev(a[0], si)); const g = rangeOf(a[1], si); const t = a.length > 2 ? num(ev(a[2], si)) : 1;
+        // As in Excel, a text to look for longer than 255 characters is #VALUE!.
+        if (typeof x === 'string' && x.length > 255) throw E(VALUE);
         // Every cell inside the used area is read first, as before; the empty ones past it match nothing.
         // A position counts every cell of the range, row by row: vs[k] is at position pos(k).
         let vs;
