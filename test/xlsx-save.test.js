@@ -461,6 +461,19 @@ test("Save As .tsv of a .csv, and .csv of a .tsv, says that text starting with =
   }
 });
 
+test("Save As .csv names text that starts with a tab, a carriage return, or spaces before = + - @, and not numbers", async () => {
+  const ws = XLSX.utils.aoa_to_sheet([["\tcmd", "\r=1", " =1+1", "  @SUM(A1)", " -A1", " -5", "-5", "+1e3", "x", " "]]);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "S");
+  h.fake.warnings.length = 0;
+  const s = await h.open(new Uint8Array(XLSX.write(wb, { type: "array", bookType: "xlsx" })), "lead.xlsx");
+  await s.saveAs("lead.csv");
+  const notes = h.fake.warnings.filter((w) => !w.modal && /formula/.test(w.message));
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].message, /A1, B1, C1, D1, E1\b/);
+  assert.doesNotMatch(notes[0].message, /F1|G1|H1|I1|J1/);
+});
+
 test("the note about text that starts with = is not hidden by an earlier note, and comes for each .csv written", async () => {
   h.fake.warnings.length = 0;
   const s = await h.open(book(), "a.xlsx");

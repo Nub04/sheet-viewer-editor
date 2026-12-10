@@ -1948,7 +1948,7 @@ function serializeDelimitedModel(model: Model): SerializeResult {
   const formulaText = cellNote(
     model.runnable ?? [],
     (keys) =>
-      `Cell(s) ${cellList(keys)} hold text that starts with "=", "+", "-" or "@", and the .${model.fileType} file holds that text as it is. ` +
+      `Cell(s) ${cellList(keys)} hold text that starts with "=", "+", "-" or "@" (after any spaces), a tab or a carriage return, and the .${model.fileType} file holds that text as it is. ` +
       "Excel and other spreadsheet programs that open it may run them as formulas.",
   );
   const formulaTextWarning = formulaText?.text(formulaText.keys);
@@ -2533,12 +2533,22 @@ function odsDateFormat(format: string, value?: number): string {
 }
 const odsFormats = new Map<string, string>();
 
-/** True for text that spreadsheet programs run as a formula when they read it from a CSV: "=x", "+A1", "-A1", "@SUM(..)", not a number. */
+/**
+ * True for text that spreadsheet programs may run as a formula when they read it from a CSV:
+ * "=x", "+A1", "-A1", "@SUM(..)", not a number; and, as OWASP's list of CSV injection starts has
+ * them, text that starts with a tab or a carriage return. Leading spaces before = + - @ count too:
+ * whether a program skips them was not checked here, so they are named as well.
+ */
 function runsAsFormula(text: string): boolean {
-  const first = text.charCodeAt(0);
+  if (text.length < 2) return false;
+  const lead = text.charCodeAt(0);
+  // Tab, carriage return
+  if (lead === 9 || lead === 13) return true;
+  const t = lead === 32 ? text.replace(/^ +/, "") : text;
+  const first = t.charCodeAt(0);
   // = + - @
-  if (text.length < 2 || (first !== 61 && first !== 43 && first !== 45 && first !== 64)) return false;
-  return first === 61 || first === 64 || !/^[+-](\d+\.?\d*|\.\d+)([eE][+-]?\d+)?%?$/.test(text);
+  if (t.length < 2 || (first !== 61 && first !== 43 && first !== 45 && first !== 64)) return false;
+  return first === 61 || first === 64 || !/^[+-](\d+\.?\d*|\.\d+)([eE][+-]?\d+)?%?$/.test(t);
 }
 
 /**
