@@ -980,3 +980,20 @@ test("a compressed element past 512 MB is charged 512 MB: the elements after it 
   assert.match(vars[0].note, /more than 512 MB/);
   assert.deepEqual(vars.slice(1).map((v) => [v.name, v.editable]), [["s", true], ["s", true]]);
 });
+
+test("a compressed element that fails after unpacking is charged for it too: bad checksums and cut-short streams", () => {
+  // 16 elements of 64 MB of zeros (about 65 KB of zlib) that fail at their end, then a good one.
+  const one = compressed(zeros("z", 1, 8_388_608));
+  const badSum = Uint8Array.from(one);
+  badSum[badSum.length - 1] ^= 0xff;
+  const cut = Uint8Array.from(one.subarray(0, one.length - 6));
+  new DataView(cut.buffer).setUint32(4, cut.length - 8, true);
+  const good = compressed(matrix("s", "double", [[1, 2]]));
+  for (const [name, bad] of [["bad checksum", badSum], ["cut short", cut]]) {
+    const vars = parseMat(file(...Array(16).fill(bad), good)).variables;
+    assert.ok(vars.slice(0, 16).every((v) => v.name === "(unreadable)"), name);
+    assert.equal(vars[16].name, "(unreadable)", name);
+    assert.match(vars[16].note, /unpack to more than 1,024 MB together/, name);
+    assert.ok(same(vars[16].raw, good), name);
+  }
+});

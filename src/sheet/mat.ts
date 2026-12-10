@@ -453,7 +453,8 @@ class FileInflateSpent extends Error {
  * unpack to gigabytes, and without a limit all of it was held at once. With `budget` (a read),
  * refused too past what the file's elements may still unpack to. A refused element is charged
  * what was unpacked before it stopped: one past 512 MB charges 512 MB, and one past what was left
- * spends the rest, so the next ones are refused without unpacking.
+ * spends the rest, so the next ones are refused without unpacking. One that fails (a damaged or
+ * cut-short stream) is charged what it could have unpacked first.
  */
 function inflateElement(compressed: Uint8Array, budget?: InflateBudget): Uint8Array {
   const cap = budget ? Math.min(MAX_MAT_ELEMENT_BYTES, budget.left) : MAX_MAT_ELEMENT_BYTES;
@@ -466,6 +467,9 @@ function inflateElement(compressed: Uint8Array, budget?: InflateBudget): Uint8Ar
       if (budget) budget.left -= cap;
       throw cap < MAX_MAT_ELEMENT_BYTES ? new FileInflateSpent() : new ElementTooLarge();
     }
+    // A stream that fails (damaged, or cut short) may have unpacked as much as deflate gives, about
+    // 1,032 bytes a byte, first: it is charged that, up to the cap.
+    if (budget) budget.left -= Math.min(cap, compressed.length * 1032);
     throw err;
   }
   if (budget) budget.left -= out.length;
