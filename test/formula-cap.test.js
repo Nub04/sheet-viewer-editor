@@ -134,3 +134,11 @@ test("a #CIRC! is one shared object, so a long walk through circles keeps no cop
   assert.equal(a.code, "#CIRC!");
   assert.ok(a === c && Object.isFrozen(a));
 });
+
+test("a formula whose cells were asked for first (refsOf) is still held to the limit when worked out", () => {
+  const cells = Array.from({ length: 50 }, (_, r) => [String(r), r === 0 ? "=SUM(A1:A50)" : ""]);
+  const e = Formula.createEngine([{ name: "S", cells }], { maxReads: 10, fallback: () => 7 });
+  assert.deepEqual(e.refsOf(0, 0, 1), [[0, 0, 0, 49, 0]]);
+  assert.equal(e.value(0, 0, 1), 7);
+  assert.equal(e.tooLarge(0, 0, 1), true);
+});

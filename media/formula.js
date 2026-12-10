@@ -1651,7 +1651,14 @@
         const rw = rawAt(si, r, c);
         if (!isFormula(rw)) return [];
         let ast = asts.get(rw);
-        if (!ast) { try { ast = parse(rw.slice(1)); } catch (e) { return null; } }
+        if (!ast) {
+          // Read and kept as cellValue keeps it, so the formula is not read again when worked out.
+          let w;
+          try { ast = parse(rw.slice(1)); w = levelsOf(ast); } catch (e) { return null; }
+          if (w > LIGHT) heavy.set(ast, w);
+          asts.set(rw, ast);
+          noteRanges(ast);
+        }
         const out = [];
         const todo = [ast];
         while (todo.length > 0) {
