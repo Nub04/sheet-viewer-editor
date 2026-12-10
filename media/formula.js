@@ -10,7 +10,10 @@
 
   class XlErr { constructor(code) { this.code = code; } }
   const DIV0 = '#DIV/0!', VALUE = '#VALUE!', REF = '#REF!', NAME = '#NAME?', NUM = '#NUM!', NA = '#N/A', CIRC = '#CIRC!';
-  const E = (c) => new XlErr(c);
+  // A #CIRC! is one object: a walk through a circle can meet millions of them (an error is never
+  // changed once made, and none is told from another by more than its code).
+  const CIRCERR = Object.freeze(new XlErr('#CIRC!'));
+  const E = (c) => (c === '#CIRC!' ? CIRCERR : new XlErr(c));
   class ParseError extends Error {}
   // Something the engine cannot work out: a defined name, a function it does not have, text it
   // cannot parse. Not an Excel error, so IFERROR, ISERROR and the like never see it: it reaches the

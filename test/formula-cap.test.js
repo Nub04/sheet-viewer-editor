@@ -127,3 +127,10 @@ test("past the cycle budget, a cell that reads a circle without being in it is n
     assert.equal(e.value(1, 29, 1), 1, `B30 after ${at}`);
   }
 });
+
+test("a #CIRC! is one shared object, so a long walk through circles keeps no copies", () => {
+  const e = Formula.createEngine([{ name: "S", cells: [["=B1", "=A1", "=D1", "=C1"]] }]);
+  const a = e.value(0, 0, 0), c = e.value(0, 0, 2);
+  assert.equal(a.code, "#CIRC!");
+  assert.ok(a === c && Object.isFrozen(a));
+});
