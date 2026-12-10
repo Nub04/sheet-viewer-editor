@@ -107,3 +107,23 @@ test("past the cycle budget, a long chain of formulas over ranges is still worke
   assert.ok(Date.now() - t < 3000, `${Date.now() - t} ms`);
   assert.equal(e.value(1, 0, 0), 40 * (n - 1) + 1);
 });
+
+test("past the cycle budget, a cell that reads a circle without being in it is not stopped, in either order", () => {
+  // Sheet S spends the budget. On C: B5 and C3 read each other; A1 counts B1:B40, B5 among them, and
+  // is in no circle. A2 is a lookup whose hit (B1) comes before B30, which reads A2: no circle either.
+  const S = Array.from({ length: 200 }, () => ["=COUNT(A$1:A$200)"]);
+  const C = Array.from({ length: 40 }, (_, i) => ["", String(i), String(i)]);
+  C[0][0] = "=COUNT(B1:B40)"; C[4][1] = "=SUM(C1:C40)"; C[2][2] = "=B5";
+  C[1][0] = "=VLOOKUP(0,B1:B40,1,FALSE)"; C[29][1] = "=A2+1";
+  for (const order of [[[0, 0], [4, 1], [1, 0], [29, 1]], [[4, 1], [0, 0], [29, 1], [1, 0]]]) {
+    const e = Formula.createEngine([{ name: "S", cells: S }, { name: "C", cells: C }], { cycleReads: 100, fallback: () => 0 });
+    for (let r = 0; r < 200; r++) e.value(0, r, 0);
+    assert.ok(e.stats().cycleReads > 100);
+    for (const [r, c] of order) e.value(1, r, c);
+    const at = JSON.stringify(order);
+    assert.equal(e.tooLarge(1, 0, 0), false, `A1 after ${at}`);
+    assert.equal(e.tooLarge(1, 1, 0), false, `A2 after ${at}`);
+    assert.equal(e.value(1, 1, 0), 0, `A2 after ${at}`);
+    assert.equal(e.value(1, 29, 1), 1, `B30 after ${at}`);
+  }
+});

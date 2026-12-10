@@ -360,10 +360,11 @@
   // In circular references through ranges, a range's walk meets a cell being worked out (#CIRC!),
   // and what it read cannot be kept for the next call (see fast): each call walks again. The cells
   // such walks read, over one engine (one pass over the workbook), are counted, each read once: the
-  // reads of an outermost walk (with the walks inside it) that met such a cell. Past CYCLEREADS, such
-  // a walk stops at its next read, a walk stops where it meets a cell being worked out, and one whose
-  // ranges hold a cell being worked out stops before it reads; its formula shows the stored result.
-  // Unlike MAXREADS this depends on the order the cells are asked for in.
+  // reads of an outermost walk (with the walks inside it) that met such a cell. Past CYCLEREADS, a
+  // walk stops at its next read when its own cell's work met such a cell, a walk stops where it meets
+  // a cell being worked out, and one whose ranges hold a cell being worked out stops before it reads;
+  // its formula shows the stored result. A cell in no circle is never stopped by it. Which cells of a
+  // circle are stopped depends on the order the cells are asked for in, unlike MAXREADS.
   const CYCLEREADS = 10000000;
   const DEEPTREE = {};
   // The levels ev() goes down to work out the tree n: a run of one level's operators (A1+A2+A3) is a
@@ -403,7 +404,7 @@
   // ------------------------------------------------------------------- engine
   function createEngine(sheets, opts) {
     opts = opts || {};
-    const cache = new Map(); const busy = new Set(); const asts = new Map();
+    const cache = new Map(); const busy = new Map(); const asts = new Map();
     // The levels of the formulas heavier than LIGHT, by tree; depth: the levels of the cells in busy.
     const heavy = new Map();
     let depth = 0;
@@ -430,8 +431,10 @@
     // Per level of cells being worked out (lvl, the number in busy): the states taken back for that
     // cell, and the states and results of its walks so far, as [key, state] pairs (see keepAll).
     let lvl = 0;
-    // circAt[l]: circs when the cell at level l began (see the cycle budget in cellValue).
-    const takenAt = [], keptAt = [], keptLen = [], circAt = [];
+    // lowMet[l]: the lowest level of a cell being worked out that the work of the cell at level l met
+    // (0 for a held cell, below every level; Infinity for none). The cells at levels lowMet[l] to l
+    // read each other in a circle, so the cell at level l is in one when lowMet[l] <= l.
+    const takenAt = [], keptAt = [], keptLen = [], lowMet = [Infinity];
     // A walk's state for this cell and `key` (a function's arguments or a tree node: one per call
     // site, and the cell's key apart), taken back if the cell was stopped before, or undefined.
     const take = (key) => { const m = takenAt[lvl]; if (m === null || m === undefined) return undefined; const st = m.get(key); if (st !== undefined) m.delete(key); return st; };
@@ -451,8 +454,8 @@
     // it that may have run out of stack in its own way out, before it was no longer busy: what any
     // cell inside it left is undone.
     function unwound(at0, level, d) {
-      if (busy.size > at0 + 1) { let i = 0; for (const k of busy) if (i++ > at0) busy.delete(k); }
-      for (let i = level + 1; i <= lvl; i++) { takenAt[i] = null; const a = keptAt[i]; if (a !== undefined) a.fill(undefined); keptLen[i] = 0; }
+      if (busy.size > at0 + 1) { let i = 0; for (const k of busy.keys()) if (i++ > at0) busy.delete(k); }
+      for (let i = level + 1; i <= lvl; i++) { if (lowMet[i] < lowMet[level]) lowMet[level] = lowMet[i]; takenAt[i] = null; const a = keptAt[i]; if (a !== undefined) a.fill(undefined); keptLen[i] = 0; }
       lvl = level; depth = d;
     }
     // TOODEEP has come back to a cell in the first half of the depth, the cell at at0 in where.path
@@ -647,9 +650,10 @@
     function cellValue(si, r, c) {
       nread++;
       // Past the cycle budget, a walk that met a cell being worked out stops at its next read, when
-      // the cell reading met one in its own work: then it is in a circle. A cell in none, worked out
-      // inside such a walk, reads on, so its value is the same whatever is asked first.
-      if (walking > 0 && cycleReads + (nread - outerR0) > cycleMax && circs !== outerC0 && circs !== circAt[lvl]) throw TOOLARGE;
+      // the cell reading is in a circle (see lowMet). A cell in none, worked out inside such a walk,
+      // reads on.
+      if (walking > 0 && cycleReads + (nread - outerR0) > cycleMax && circs !== outerC0 && lowMet[lvl] <= lvl) throw TOOLARGE;
+      if (doomed !== null && lvl === doomed.lvl && walking === doomed.walking && si === doomed.si && r >= doomed.r1 && r <= doomed.r2 && c >= doomed.c1 && c <= doomed.c2) throw TOOLARGE;
       const key = cellKey(si, r, c);
       // A cached value is never undefined (see below), so one lookup tells.
       const hit = cache.get(key);
@@ -668,7 +672,11 @@
       }
       // No formula is worked out, so none reads another: this runs for the cell asked for only.
       if (opts.storedOnly) { const s = storedResult(si, r, c, rw, key); cache.set(key, s); return s; }
-      if (busy.has(key) || (held.size > 0 && held.has(key))) { circs++; if (walking > 0 && cycleReads + (nread - outerR0) > cycleMax) throw TOOLARGE; return E(CIRC); }
+      if (busy.has(key) || (held.size > 0 && held.has(key))) {
+        circs++;
+        const m = busy.get(key);
+        if ((m === undefined ? 0 : m) < lowMet[lvl]) lowMet[lvl] = m === undefined ? 0 : m;
+        if (walking > 0 && cycleReads + (nread - outerR0) > cycleMax) throw TOOLARGE; return E(CIRC); }
       let ast = asts.get(rw);
       if (!ast) {
         let kept = true;
@@ -679,7 +687,7 @@
           // the top (see the same in the catch below); asked for itself, it cannot be worked out
           // here, and is read again the next time (with more stack, it may be).
           else if (busy.size > 0) {
-            where.si = si; where.r = r; where.c = c; where.w = LIGHT; where.path = Array.from(busy); where.overflow = true;
+            where.si = si; where.r = r; where.c = c; where.w = LIGHT; where.path = Array.from(busy.keys()); where.overflow = true;
             throw TOODEEP;
           } else { ast = { k: 'unsup' }; kept = false; }
         }
@@ -700,14 +708,14 @@
       }
       const w = heavy.size > 0 ? heavy.get(ast) || LIGHT : LIGHT;
       if (busy.size > 0 && depth + w > maxDepth) {
-        where.si = si; where.r = r; where.c = c; where.w = w; where.path = Array.from(busy); where.overflow = false;
+        where.si = si; where.r = r; where.c = c; where.w = w; where.path = Array.from(busy.keys()); where.overflow = false;
         throw TOODEEP;
       }
       const d0 = depth, at0 = busy.size;
-      busy.add(key);
+      busy.set(key, lvl + 1);
       depth += w;
       const level = ++lvl;
-      circAt[lvl] = circs;
+      lowMet[lvl] = Infinity;
       if (resume.size > 0) { const m = resume.get(key); if (m !== undefined) resume.delete(key); takenAt[lvl] = m === undefined ? null : m; }
       else takenAt[lvl] = null;
       keptLen[lvl] = 0;
@@ -723,8 +731,8 @@
           // read by others: it is set aside as for TOODEEP and worked out again from the top, with the
           // whole stack, then the cells above it again (see top()).
           else if (stackOut(e) && (unwound(at0, level, d0 + w), at0 > 0)) {
-            keepAll(key); { const n = keptLen[lvl]; if (n > 0) { const a = keptAt[lvl]; for (let i = 0; i < n; i++) a[i] = undefined; keptLen[lvl] = 0; } takenAt[lvl] = null; lvl--; busy.delete(key); depth -= w; }
-            where.si = si; where.r = r; where.c = c; where.w = w; where.path = Array.from(busy); where.overflow = true;
+            keepAll(key); { const n = keptLen[lvl]; if (n > 0) { const a = keptAt[lvl]; for (let i = 0; i < n; i++) a[i] = undefined; keptLen[lvl] = 0; } takenAt[lvl] = null; if (lowMet[lvl] < lowMet[lvl - 1]) lowMet[lvl - 1] = lowMet[lvl]; lvl--; busy.delete(key); depth -= w; }
+            where.si = si; where.r = r; where.c = c; where.w = w; where.path = Array.from(busy.keys()); where.overflow = true;
             throw TOODEEP;
           }
           // Another RangeError, or the stack run out with the whole stack (the cell asked for): a limit
@@ -733,13 +741,13 @@
           else if (e instanceof Unsupported || e instanceof RangeError || stackOut(e)) { unsupported = true; if (e === TOOLARGE) large.add(key); }
           // A cell in the first half of the depth works out the deep cell itself and goes again.
           else if (e === TOODEEP && d0 <= halfDepth && setAside(at0)) continue;
-          else { if (e === TOODEEP) keepAll(key); { const n = keptLen[lvl]; if (n > 0) { const a = keptAt[lvl]; for (let i = 0; i < n; i++) a[i] = undefined; keptLen[lvl] = 0; } takenAt[lvl] = null; lvl--; busy.delete(key); depth -= w; } throw e; }
+          else { if (e === TOODEEP) keepAll(key); { const n = keptLen[lvl]; if (n > 0) { const a = keptAt[lvl]; for (let i = 0; i < n; i++) a[i] = undefined; keptLen[lvl] = 0; } takenAt[lvl] = null; if (lowMet[lvl] < lowMet[lvl - 1]) lowMet[lvl - 1] = lowMet[lvl]; lvl--; busy.delete(key); depth -= w; } throw e; }
         }
         break;
       }
       // The cell is no longer being worked out. Not in a finally (one handler a level makes TOODEEP's
       // way out of a long chain cheaper) and not in a function (no call where the stack may be full).
-      { const n = keptLen[lvl]; if (n > 0) { const a = keptAt[lvl]; for (let i = 0; i < n; i++) a[i] = undefined; keptLen[lvl] = 0; } takenAt[lvl] = null; lvl--; busy.delete(key); depth -= w; }
+      { const n = keptLen[lvl]; if (n > 0) { const a = keptAt[lvl]; for (let i = 0; i < n; i++) a[i] = undefined; keptLen[lvl] = 0; } takenAt[lvl] = null; if (lowMet[lvl] < lowMet[lvl - 1]) lowMet[lvl - 1] = lowMet[lvl]; lvl--; busy.delete(key); depth -= w; }
       if (unsupported) v = storedResult(si, r, c, rw, key);
       if (v === null || v === undefined) v = 0;
       cache.set(key, v);
@@ -849,40 +857,45 @@
     // error) without a read. A call is kept when no read during it met a busy or held cell, and its
     // cell was not started again with walks kept (whose earlier reads this cannot see). arity(n):
     // whether n arguments are right; with fewer or more, f reads nothing before its #VALUE!, and
-    // neither does this.
-    function memoized(name, f, early, arity) {
+    // neither does this. whole(i): whether f reads every cell of argument i, a range, unless it
+    // answers from what is kept (which holds no cell being worked out).
+    function memoized(name, f, early, arity, whole) {
       return (a, si) => {
         let key = null;
         if (fast && arity(a.length)) {
           try { key = callKey(name, a, si, early); } catch (e) { if (e instanceof XlErr) key = null; else throw e; }
           if (key !== null) { const m = memo.get(key); if (m !== undefined) { hits.memo++; if (m.err !== null) throw m.err; return m.v; } }
         }
-        // Past the cycle budget, a walk whose ranges hold a cell being worked out stops before it reads:
-        // it would meet that cell (see CYCLEREADS).
-        if (cycleReads > cycleMax && busy.size > 0 && rangesHoldBusy(a, si)) throw TOOLARGE;
+        // Past the cycle budget, a walk with a range it reads whole that holds a cell being worked out
+        // stops at its first read of that range: it would go on to meet that cell, so its cell is in a
+        // circle (see CYCLEREADS), and the cells before it are not read for nothing.
+        const d0 = doomed;
+        doomed = cycleReads > cycleMax && busy.size > 0 ? rangesHoldBusy(a, si, whole) : null;
+        if (doomed !== null) { doomed.lvl = lvl; doomed.walking = walking + 1; }
         const c0 = circs, l = lvl, r0 = nread;
         const keep = () => key !== null && circs === c0 && (takenAt[l] === null || takenAt[l] === undefined) && memo.size < MEMOS;
         let v;
         if (walking === 0) { outerR0 = r0; outerC0 = c0; }
         walking++;
         try { v = f(a, si); } catch (e) {
-          walking--;
+          walking--; doomed = d0;
           if (walking === 0 && circs !== c0) cycleReads += nread - r0;
           if (e instanceof XlErr && keep()) memo.set(key, { v: null, err: e });
           throw e;
         }
-        walking--;
+        walking--; doomed = d0;
         if (walking === 0 && circs !== c0) cycleReads += nread - r0;
         else if (keep()) memo.set(key, { v, err: null });
         return v;
       };
     }
-    // Whether a range argument of a call (a reference to more than one cell) holds a cell being
-    // worked out or held (see top).
-    function rangesHoldBusy(a, si) {
+    // The first range argument of a call (a reference to more than one cell) that the call reads
+    // whole (whole(i)) and that holds a cell being worked out or held (see top), or null.
+    function rangesHoldBusy(a, si, whole) {
       const many = busy.size + held.size;
-      for (const n of a) {
-        if (n.k !== 'ref' || n.single || cellLikeName(n)) continue;
+      for (let i = 0; i < a.length; i++) {
+        const n = a[i];
+        if (n.k !== 'ref' || n.single || cellLikeName(n) || !whole(i)) continue;
         const ti = sheetIndex(n.sheet, si);
         if (ti < 0) continue;
         const r2 = n.r2 === -1 ? Math.max(0, usedRows(ti) - 1) : n.r2;
@@ -893,17 +906,20 @@
         if (h * w < many) {
           for (let r = n.r1; r < n.r1 + h; r++) for (let c = n.c1; c < n.c1 + w; c++) {
             const key = cellKey(ti, r, c);
-            if (busy.has(key) || held.has(key)) return true;
+            if (busy.has(key) || held.has(key)) return g;
           }
           continue;
         }
-        for (const set of [busy, held]) for (const key of set) {
+        for (const set of [busy.keys(), held]) for (const key of set) {
           const c = key % 16384, rest = (key - c) / 16384, r = rest % 1048576, ks = (rest - r) / 1048576;
-          if (ks === ti && r >= n.r1 && r <= r2 && c >= n.c1 && c <= n.c2) return true;
+          if (ks === ti && r >= n.r1 && r <= r2 && c >= n.c1 && c <= n.c2) return g;
         }
       }
-      return false;
+      return null;
     }
+    // The range of the walk under way that is to stop at its first read (see memoized), with the
+    // level and walk count of the call that reads it, or null.
+    let doomed = null;
     // Calls of the functions that walk ranges (see memoized) under way.
     let walking = 0;
 
@@ -1533,7 +1549,7 @@
     // The calls kept (see memoized). These read their arguments in order, ranges walked as they come:
     // a call is kept only with ranges and literals.
     const any = () => true;
-    for (const name of ['SUM', 'PRODUCT', 'AVERAGE', 'MIN', 'MAX', 'MEDIAN', 'STDEV', 'STDEV.S', 'STDEV.P', 'STDEVP', 'VAR', 'VAR.S', 'VAR.P', 'VARP', 'COUNT', 'COUNTA', 'COUNTBLANK', 'SUMPRODUCT', 'LARGE', 'SMALL']) FN[name] = memoized(name, FN[name], false, any);
+    for (const name of ['SUM', 'PRODUCT', 'AVERAGE', 'MIN', 'MAX', 'MEDIAN', 'STDEV', 'STDEV.S', 'STDEV.P', 'STDEVP', 'VAR', 'VAR.S', 'VAR.P', 'VARP', 'COUNT', 'COUNTA', 'COUNTBLANK', 'SUMPRODUCT', 'LARGE', 'SMALL']) FN[name] = memoized(name, FN[name], false, any, any);
     // These read each scalar argument before any range is walked: a reference to one cell may be read first.
     // [arity, kind of each argument (see callKey)].
     const early = {
@@ -1546,9 +1562,13 @@
       VLOOKUP: [(n) => n === 3 || n === 4, (i) => 'xrnb'[i]],
       HLOOKUP: [(n) => n === 3 || n === 4, (i) => 'xrnb'[i]],
     };
-    for (const name of Object.keys(early)) FN[name] = memoized(name, FN[name], early[name][1], early[name][0]);
+    // The range each reads whole: the first one its criteria are tested on, and MATCH's (it reads
+    // every cell before it looks); a lookup stops at its hit, and a sum range is read where the
+    // criteria match.
+    const whole = { COUNTIF: 0, SUMIF: 0, AVERAGEIF: 0, COUNTIFS: 0, SUMIFS: 1, MATCH: 1, VLOOKUP: -1, HLOOKUP: -1 };
+    for (const name of Object.keys(early)) FN[name] = memoized(name, FN[name], early[name][1], early[name][0], (i) => i === whole[name]);
     // These walk ranges too, and are not kept (their results can be long texts): counted for CYCLEREADS only.
-    for (const name of ['AVERAGEIF', 'TEXTJOIN', 'CONCATENATE', 'CONCAT', 'AND', 'OR', 'XOR']) if (!(name in early)) FN[name] = memoized(name, FN[name], false, () => false);
+    for (const name of ['AVERAGEIF', 'TEXTJOIN', 'CONCATENATE', 'CONCAT', 'AND', 'OR', 'XOR']) if (!(name in early)) FN[name] = memoized(name, FN[name], false, () => false, (i) => name !== 'TEXTJOIN' || i >= 2);
 
     // A cell asked for from outside. When a cell deep in its chain would go past MAXDEPTH, the work
     // stops there (TOODEEP) and that cell is worked out first, from here, with the cells above it held
