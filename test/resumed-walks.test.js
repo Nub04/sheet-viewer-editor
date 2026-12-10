@@ -56,3 +56,41 @@ test("a SUM over the ends of 100-cell chains takes time in proportion to its row
   for (let k = 0; k < 3; k++) { one = Math.min(one, time(1500)); two = Math.min(two, time(3000)); }
   assert.ok(two / one < 2.6, `1,500 rows ${one.toFixed(0)} ms, 3,000 rows ${two.toFixed(0)} ms: ${(two / one).toFixed(2)} times`);
 });
+
+test("approximate MATCH over a 2-D range wider than the used area counts every position of each row", () => {
+  // Rows of four positions, two of them used: 1 2 | 3 4. 3.5 is past 3, the third value, at position 4 + 1.
+  const e = Formula.createEngine([{ name: "S", cells: [["1", "2"], ["3", "4"]] }, { name: "F", cells: [["=MATCH(3.5,S!A1:D2,1)", "=MATCH(2,S!A1:D2)", "=MATCH(4,S!A1:D2,1)"]] }]);
+  assert.deepEqual([0, 1, 2].map((c) => e.value(1, 0, c)), [5, 2, 6]);
+});
+
+test("a 30,000-row chain asked for from the bottom, then every row, takes about a second", () => {
+  const n = 30000;
+  const cells = Array.from({ length: n }, (_, r) => [r === 0 ? "1" : `=A${r}+1`]);
+  const e = Formula.createEngine([{ name: "S", cells }]);
+  const t = Date.now();
+  assert.equal(e.value(0, n - 1, 0), n);
+  for (let r = 0; r < n; r++) assert.equal(e.value(0, r, 0), r + 1);
+  assert.ok(Date.now() - t < 1500, `${Date.now() - t} ms`);
+});
+
+test("each cell gives its depth back: a SUM over 100,000 formulas asked for first takes about as long as the formulas one by one", () => {
+  // If depth were not given back, it would grow with each cell worked out, and every formula the
+  // SUM reads would be past the bound and set aside on its own, the SUM's cell started again each
+  // time: its REPT, before the SUM, would then be made 100,000 times.
+  const n = 100000;
+  const cells = Array.from({ length: n }, (_, r) => [`=B${r + 1}+1`, String(r)]);
+  cells[0].push(`=LEN(REPT("ab",5000))*0+SUM(A1:A${n})`);
+  let sumFirst = Infinity, cellsFirst = Infinity;
+  for (let k = 0; k < 3; k++) {
+    let e = Formula.createEngine([{ name: "S", cells }]);
+    let t = process.hrtime.bigint();
+    assert.equal(e.value(0, 0, 2), n * (n + 1) / 2);
+    sumFirst = Math.min(sumFirst, Number(process.hrtime.bigint() - t) / 1e6);
+    e = Formula.createEngine([{ name: "S", cells }]);
+    t = process.hrtime.bigint();
+    for (let r = 0; r < n; r++) e.value(0, r, 0);
+    e.value(0, 0, 2);
+    cellsFirst = Math.min(cellsFirst, Number(process.hrtime.bigint() - t) / 1e6);
+  }
+  assert.ok(sumFirst / cellsFirst < 2, `SUM first ${sumFirst.toFixed(0)} ms, cells first ${cellsFirst.toFixed(0)} ms`);
+});
