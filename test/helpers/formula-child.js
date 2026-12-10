@@ -55,9 +55,17 @@ function generated(seed, rounds) {
   return { fails, rounds: asideRounds };
 }
 
-const chunks = [];
-process.stdin.on("data", (c) => chunks.push(c));
-process.stdin.on("end", () => {
-  const job = JSON.parse(Buffer.concat(chunks).toString());
-  process.stdout.write(JSON.stringify(job.generated !== undefined ? generated(job.generated, job.rounds) : run(job)));
-});
+// stdin and stdout through fs, not process.stdin and process.stdout: making those streams takes
+// more stack than some tests give the process (--stack-size=80 on macOS arm64 ran out in Node's own
+// start of process.stdin, before any formula was read).
+const fs = require("fs");
+const job = JSON.parse(fs.readFileSync(0, "utf8"));
+const out = Buffer.from(JSON.stringify(job.generated !== undefined ? generated(job.generated, job.rounds) : run(job)));
+for (let at = 0; at < out.length; ) {
+  try {
+    at += fs.writeSync(1, out, at);
+  } catch (err) {
+    // A pipe that is full for now: try again.
+    if (err.code !== "EAGAIN") throw err;
+  }
+}
