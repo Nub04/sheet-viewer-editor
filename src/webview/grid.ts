@@ -32,6 +32,7 @@ interface Pos {
 interface FormulaEngine {
   value(sheet: number, row: number, col: number): unknown;
   isStored(sheet: number, row: number, col: number): boolean;
+  tooLarge(sheet: number, row: number, col: number): boolean;
 }
 interface SheetFormulaGlobal {
   createEngine(
@@ -146,13 +147,14 @@ function displayValue(r: number, c: number, raw: string): string {
 }
 
 const STORED_TITLE = "Stored result from the file; not recalculated here";
+const LARGE_TITLE = "Stored result from the file; too large to work out here";
 
 /** Marks a cell that shows the result the file stores, as the engine could not work it out (call after displayValue). */
 function markStored(td: HTMLElement, r: number, c: number, raw: string): void {
   const stored = !!engine && formulas && typeof raw === "string" && raw[0] === "=" && engine.isStored(active, r, c);
   td.classList.toggle("stored", stored);
-  if (stored) td.title = STORED_TITLE;
-  else if (td.title === STORED_TITLE) td.title = "";
+  if (stored) td.title = engine!.tooLarge(active, r, c) ? LARGE_TITLE : STORED_TITLE;
+  else if (td.title === STORED_TITLE || td.title === LARGE_TITLE) td.title = "";
 }
 
 /** The kind of date a formula cell shows (see Sheet.kf), or 0. */

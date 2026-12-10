@@ -1,0 +1,80 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const Formula = require("../media/formula.js");
+
+// A formula whose ranges hold too many cells is not worked out here: it shows the result the file
+// stores, marked, or #NAME? when the file stores none. The count is the cells its ranges hold, each
+// to the last row and column of its sheet that hold anything: the same whatever is asked for first.
+
+const stored = (value) => (si, r, c, raw) => (raw.includes("stored") || value === undefined ? value : undefined);
+
+test("a formula over more cells than the limit shows the stored result, marked; one at the limit is worked out; in any order", () => {
+  // 10 rows of 10 numbers: A1:J10 holds 100 cells, A1:J10 twice 200.
+  const cells = Array.from({ length: 10 }, (_, r) => Array.from({ length: 10 }, (_, c) => String(r * 10 + c)));
+  cells[0].push("=SUM(A1:J10)", "=SUM(A1:J10,A1:J10)", "=SUM(A1:J10,A1:J10)+0*LEN(\"no stored\")", "=K1+1", "=L1+1");
+  const sheets = [{ name: "S", cells }];
+  for (const order of [[10, 11, 12, 13, 14], [14, 13, 12, 11, 10]]) {
+    const e = Formula.createEngine(sheets, { maxReads: 150, fallback: (si, r, c, raw) => (raw.includes("no stored") ? undefined : 7) });
+    const shown = {};
+    for (const c of order) shown[c] = [Formula.display(e.value(0, 0, c)), e.isStored(0, 0, c), e.tooLarge(0, 0, c)];
+    assert.deepEqual(shown[10], ["4950", false, false], "100 cells: worked out");
+    assert.deepEqual(shown[11], ["7", true, true], "200 cells: the stored result, marked as too large");
+    assert.deepEqual(shown[12], ["#NAME?", false, true], "200 cells and nothing stored: #NAME?, as for a formula that cannot be worked out");
+    assert.deepEqual(shown[13], ["4951", false, false]);
+    assert.deepEqual(shown[14], ["8", false, false], "a formula that reads the stored result uses it");
+  }
+});
+
+test("the count is each range to its sheet's used area: a whole column of a short sheet is a few cells", () => {
+  const cells = Array.from({ length: 20 }, (_, r) => [String(r), r === 0 ? "=SUM(A:A)+SUM(A1:A1048576)" : ""]);
+  const e = Formula.createEngine([{ name: "S", cells }], { maxReads: 40, fallback: () => 7 });
+  assert.equal(e.value(0, 0, 1), 380);
+  assert.equal(e.tooLarge(0, 0, 1), false);
+});
+
+test("the limit is 20,000,000 cells, the most a workbook holds: a formula reading 25,500,000 shows its stored result", () => {
+  // 100 rows of 1,000 numbers (100,000 cells), read 255 times by one SUM; and once by another.
+  const cells = Array.from({ length: 100 }, () => Array.from({ length: 1000 }, () => "1"));
+  cells[0].push(`=SUM(${Array(255).fill("A1:ALL100").join(",")})`, "=SUM(A1:ALL100)");
+  const e = Formula.createEngine([{ name: "S", cells }], { fallback: () => 9 });
+  const t = Date.now();
+  assert.equal(e.value(0, 0, 1000), 9);
+  assert.equal(e.tooLarge(0, 0, 1000), true);
+  assert.ok(Date.now() - t < 100, `not worked out at all: ${Date.now() - t} ms`);
+  assert.equal(e.value(0, 0, 1001), 100000);
+});
+
+test("in circular references through ranges, a walk that meets a cell being worked out past the budget stops and shows the stored result; every other cell is as without the budget", () => {
+  // Each row counts a column that holds itself: every walk meets its own cell (#CIRC!), so none is
+  // kept, and each reads the column again.
+  const n = 400;
+  const cells = Array.from({ length: n }, () => [`=COUNT(A$1:A$${n})`]);
+  const free = Formula.createEngine([{ name: "S", cells }], { cycleReads: 1e12, fallback: () => 5 });
+  const e = Formula.createEngine([{ name: "S", cells }], { cycleReads: 4000, fallback: () => 5 });
+  let large = 0;
+  for (let r = 0; r < n; r++) {
+    const want = Formula.display(free.value(0, r, 0));
+    const got = Formula.display(e.value(0, r, 0));
+    assert.equal(free.tooLarge(0, r, 0), false);
+    if (e.tooLarge(0, r, 0)) {
+      large++;
+      assert.equal(got, "5", `row ${r + 1}: the stored result`);
+      assert.equal(e.isStored(0, r, 0), true);
+    } else assert.equal(got, want, `row ${r + 1}: as without the budget`);
+  }
+  assert.equal(e.tooLarge(0, 0, 0), false, "the first walks are inside the budget");
+  assert.ok(large > n / 2, `${large} rows past the budget`);
+  assert.ok(e.stats().cycleReads > 4000, JSON.stringify(e.stats()));
+});
+
+test("the cycle budget bounds the time: 10,000 rows each counting their own column", () => {
+  // Without the budget this sheet ran out of a 768 MB heap (measured); with it, about 1.6 seconds.
+  const n = 10000;
+  const cells = Array.from({ length: n }, () => [`=COUNT(A$1:A$${n})`]);
+  const e = Formula.createEngine([{ name: "S", cells }], { fallback: () => 5 });
+  const t = Date.now();
+  for (let r = 0; r < n; r++) e.value(0, r, 0);
+  assert.ok(Date.now() - t < 5000, `${Date.now() - t} ms`);
+  assert.equal(e.tooLarge(0, n - 1, 0), true);
+  assert.equal(e.value(0, n - 1, 0), 5);
+});

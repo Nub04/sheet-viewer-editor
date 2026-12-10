@@ -1,0 +1,126 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const Formula = require("../media/formula.js");
+
+// The engine's speed-ups (a memo of whole calls, a running SUM, a group index for COUNTIF, SUMIF,
+// COUNTIFS and SUMIFS, a first-match index for exact lookups) must give what the walk gives.
+
+// A small seeded random generator, so a failure can be run again.
+function rng(seed) {
+  return () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+
+test("every speed-up gives what the walk gives: cycles, errors, stored and unworked cells, case and type traps, any order", () => {
+  const COLS = "ABCDEFGH", ROWS = 60;
+  const vals = ["0", "1", "2", "5", "-0", "2.5", "a", "A", "ß", "SS", "ss", "5", " 5", "5.0", "TRUE", "true", "FALSE", "#N/A", "", "", "abc", "ABC"];
+  const hits = { memo: 0, prefix: 0, group: 0, lookup: 0 };
+  let compared = 0;
+  for (let s = 1; s <= 12; s++) {
+    const rnd = rng(s * 7919), ri = (k) => Math.floor(rnd() * k), pick = (a) => a[ri(a.length)];
+    const cell = () => `${pick(COLS)}${1 + ri(ROWS)}`;
+    const crit = () => pick([cell(), '"a"', "5", '"5"', '">2"', '"a*"', "TRUE", '""', '"ss"', "1", '"#n/a"']);
+    const p = s % 2 ? 0.05 : 0.3;
+    const cells = [];
+    for (let r = 0; r < ROWS; r++) {
+      const row = [];
+      for (let c = 0; c < COLS.length; c++) {
+        const k = pick(COLS);
+        row.push(rnd() >= p ? pick(vals) : pick([`=SUM(${k}$1:${k}${r + 1})`, `=SUM(${k}1:${k}60)`, `=COUNTIF(${k}1:${k}60,${crit()})`, `=SUMIF(${k}1:${k}60,${crit()},B1:B60)`,
+          `=COUNTIFS(${k}1:${k}60,${crit()},C1:C60,${crit()})`, `=SUMIFS(B1:B60,${k}1:${k}60,${crit()})`, `=VLOOKUP(${cell()},${k}1:H60,2,FALSE)`, `=MATCH(${cell()},${k}1:${k}60,0)`,
+          `=${cell()}+1`, "=1/0", "=ZZZ(1)", "=ZZZ(2)", "=MOD(5,1E999)", `=SUM(${k}1:${k}60,${cell()})`,
+          // One cell where a range goes, and cells where a number or TRUE/FALSE goes: the call stops at them.
+          `=COUNTIF(${cell()},${cell()})`, `=SUMIF(${k}1:${k}60,${crit()},${cell()})`, `=VLOOKUP(${cell()},${k}1:H60,${cell()},${cell()})`, `=MATCH(${cell()},${k}1:${k}60,${cell()})`,
+          `=COUNTIFS(${k}1:${k}60,${crit()},${cell()},${crit()})`, `=SUMIFS(B1:B60,${k}1:${k}60,${cell()},C1:C60,${crit()})`, `=HLOOKUP(${cell()},A${1 + ri(50)}:H60,${cell()},${cell()})`]));
+      }
+      cells.push(row);
+    }
+    // A table: the same formula down a column, as the indexes are for.
+    const k = pick(COLS.slice(0, 4)), t = s % 6;
+    for (let r = 0; r < ROWS; r++) cells[r][7] = [`=COUNTIF(${k}$1:${k}$60,E${r + 1})`, `=SUMIF(${k}$1:${k}$60,E${r + 1},B$1:B$60)`, `=SUMIFS(B$1:B$60,${k}$1:${k}$60,E${r + 1})`, `=VLOOKUP(E${r + 1},${k}$1:F$60,2,FALSE)`, `=MATCH(E${r + 1},${k}$1:${k}$60,0)`, `=SUM(B$1:B${r + 1})`][t];
+    const sheets = [{ name: "S", cells }];
+    const fallback = (si, r, c, raw) => (raw.includes("ZZZ(1)") ? "7" : undefined);
+    const all = [];
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS.length; c++) all.push([r, c]);
+    const shuffled = all.slice();
+    for (let i = shuffled.length - 1; i > 0; i--) { const j = ri(i + 1); [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]]; }
+    for (const order of [all, all.slice().reverse(), shuffled]) {
+      for (const maxDepth of [undefined, 9]) {
+        const fast = Formula.createEngine(sheets, { fallback, maxDepth });
+        const walk = Formula.createEngine(sheets, { fallback, maxDepth, fast: false });
+        for (const [r, c] of order) {
+          const a = Formula.display(fast.value(0, r, c)) + (fast.isStored(0, r, c) ? "*" : "");
+          const b = Formula.display(walk.value(0, r, c)) + (walk.isStored(0, r, c) ? "*" : "");
+          assert.equal(a, b, `seed ${s} ${COLS[c]}${r + 1} ${cells[r][c]}`);
+          compared++;
+        }
+        const st = fast.stats();
+        for (const key in hits) hits[key] += st[key];
+        const ws = walk.stats();
+        assert.deepEqual([ws.memo, ws.prefix, ws.group, ws.lookup, ws.slots, ws.memos], [0, 0, 0, 0, 0, 0]);
+      }
+    }
+  }
+  assert.ok(compared > 30000, `${compared}`);
+  for (const key in hits) assert.ok(hits[key] > 0, `${key} never answered: ${JSON.stringify(hits)}`);
+});
+
+test("a call's key reads no cell the call would not: one cell where a range goes, a column number that is text", () => {
+  // A1 cannot be worked out and has no stored result: read by another formula, it makes that one unworkable too.
+  // COUNTIF(B1,A1) gives #VALUE! at B1, before it reads A1; VLOOKUP gives #VALUE! at the column "x", before A1.
+  const table = Array.from({ length: 40 }, (_, r) => ["", String(r), String(r * 2)]);
+  table[0] = ["=ZZZ(2)", "5", "x"];
+  table[1] = ["", "5", "x", "=COUNTIF(B1,A1)", "=VLOOKUP(1,B3:C40,C1,A1)", "=SUMIF(B3:B40,1,B1)", "=MATCH(1,B3:B40,C1)", "=COUNTIFS(B3:B40,1,B1,A1)"];
+  for (const fast of [true, false]) {
+    const e = Formula.createEngine([{ name: "S", cells: table }], { fast });
+    assert.deepEqual([3, 4, 5, 6, 7].map((c) => Formula.display(e.value(0, 1, c))), ["#VALUE!", "#VALUE!", "#VALUE!", "#VALUE!", "#VALUE!"], `fast ${fast}`);
+    assert.deepEqual([3, 4, 5, 6, 7].map((c) => e.isStored(0, 1, c)), [false, false, false, false, false]);
+  }
+});
+
+test("a number criterion counts TRUE as 1 and FALSE as 0, as the walk does, with the index too", () => {
+  const cells = Array.from({ length: 40 }, (_, r) => [["1", "TRUE", "0", "FALSE", "x"][r % 5], `=COUNTIF(A$1:A$40,${r % 2})`]);
+  const e = Formula.createEngine([{ name: "S", cells }]);
+  const w = Formula.createEngine([{ name: "S", cells }], { fast: false });
+  for (let r = 0; r < 40; r++) assert.equal(e.value(0, r, 1), w.value(0, r, 1));
+  assert.equal(e.value(0, 1, 1), 16);
+});
+
+test("an exact lookup over a column holding NaN finds what the walk finds", () => {
+  const cells = Array.from({ length: 40 }, (_, r) => [r === 20 ? "=MOD(5,1E999)" : String(100 + r), String(r), `=VLOOKUP(${r === 39 ? 3 : 100 + r},A$1:B$40,2,FALSE)`]);
+  const e = Formula.createEngine([{ name: "S", cells }]);
+  const w = Formula.createEngine([{ name: "S", cells }], { fast: false });
+  for (let r = 0; r < 40; r++) assert.equal(e.value(0, r, 2), w.value(0, r, 2), `row ${r + 1}`);
+  assert.equal(e.value(0, 39, 2), 20);
+});
+
+test("past the cap on what the indexes hold, the walk: the same values, and no more held", () => {
+  const n = 2000;
+  const cells = Array.from({ length: n }, (_, r) => [String(r % 7), String(r), `=SUM(B$1:B${r + 1})`, `=COUNTIF(A$1:A$${n},A${r + 1})`, `=VLOOKUP(${r},B$1:B$${n},1,FALSE)`]);
+  const e = Formula.createEngine([{ name: "S", cells }], { slots: 500 });
+  const w = Formula.createEngine([{ name: "S", cells }], { fast: false });
+  for (let r = 0; r < n; r++) for (const c of [2, 3, 4]) assert.equal(e.value(0, r, c), w.value(0, r, c));
+  assert.ok(e.stats().slots <= 500, JSON.stringify(e.stats()));
+});
+
+// The shapes of real tables, 5,000 rows, every formula top to bottom and then bottom to top. The
+// walk alone took 1.5 to 5.6 s each, top to bottom.
+const shapes = {
+  running: (r, v) => [v, `=SUM(A$1:A${r + 1})`],
+  sumif: (r, v, n) => [String(r % 50), v, String(r % 50), `=SUMIF(A$1:A$${n},C${r + 1},B$1:B$${n})`],
+  countif: (r, v, n) => [String(r % 50), `=COUNTIF(A$1:A$${n},A${r + 1})`],
+  share: (r, v, n) => [v, `=A${r + 1}/SUM(A$1:A$${n})`],
+  vlookup: (r, v, n) => [String(r), v, `=VLOOKUP(${(r * 31) % n},A$1:B$${n},2,FALSE)`],
+};
+for (const [name, row] of Object.entries(shapes)) {
+  test(`a ${name} table of 5,000 rows is worked out in well under a second, either way down`, () => {
+    const n = 5000;
+    const cells = Array.from({ length: n }, (_, r) => row(r, String((r * 7919) % 1000 / 10), n));
+    const col = cells[0].length - 1;
+    for (const down of [true, false]) {
+      const e = Formula.createEngine([{ name: "S", cells }]);
+      const t = Date.now();
+      for (let k = 0; k < n; k++) e.value(0, down ? k : n - 1 - k, col);
+      assert.ok(Date.now() - t < 500, `${Date.now() - t} ms`);
+    }
+  });
+}

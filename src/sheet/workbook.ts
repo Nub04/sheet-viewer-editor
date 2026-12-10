@@ -50,6 +50,8 @@ interface FormulaEngine {
   value(sheet: number, row: number, col: number): unknown;
   /** True when the cell shows the result the file stores, as it could not be worked out here. */
   isStored(sheet: number, row: number, col: number): boolean;
+  /** True when that is because the formula reads too many cells (or #NAME?, with none stored). */
+  tooLarge(sheet: number, row: number, col: number): boolean;
 }
 /** The cells of one sheet whose text is not what they hold, for the formula engine (see keptValues). */
 export interface KeptValues {

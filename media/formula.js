@@ -19,6 +19,10 @@
   // a sheet of such formulas take about three times as long.
   class Unsupported {}
   const UNSUPPORTED = new Unsupported();
+  // A formula too large to work out here (see MAXREADS and CYCLEREADS): as Unsupported, it shows the
+  // result the file stores, marked so, or #NAME? when the file stores none.
+  class TooLarge extends Unsupported {}
+  const TOOLARGE = new TooLarge();
   class Unworked extends XlErr { constructor() { super(NAME); } }
   // The longest text a formula makes, as in Excel: a longer result is #VALUE!. Each function that makes
   // a text longer than its arguments checks the length before it builds the text, where it can.
@@ -344,6 +348,22 @@
   const MAXDEPTH = 600, MAXTREE = 400, FIXED = 2, FNLEVELS = 3;
   // Most formulas are small, and count as LIGHT; a larger one has its own count (createEngine's heavy).
   const LIGHT = 8;
+  // The speed-ups (see createEngine's fast): ranges of fewer cells than SMALL take the walk; the
+  // prefixes and indexes hold SLOTS places at most (about 16 MB of values, and their maps); the memo
+  // keeps MEMOS calls at most.
+  const SMALL = 32, SLOTS = 2000000, MEMOS = 100000;
+  // A formula whose ranges hold more than MAXREADS cells, each range counted to the last row and
+  // column of its sheet that hold anything, is not worked out: the most cells a workbook holds
+  // (MAX_WORKBOOK_CELLS in limits.ts), so a formula may read a whole workbook once, and none may read
+  // more. A function of the formula's text and the workbook only, the same in every order.
+  const MAXREADS = 20000000;
+  // In circular references through ranges, a range's walk meets a cell being worked out (#CIRC!),
+  // and what it read cannot be kept for the next call (see fast): each call walks again. The cells
+  // such walks read, over one engine (one pass over the workbook), are counted, each read once: the
+  // reads of an outermost walk (with the walks inside it) that met such a cell. Past CYCLEREADS, a
+  // walk that meets a cell being worked out stops there, and its formula shows the stored result.
+  // Unlike MAXREADS this depends on the order the cells are asked for in.
+  const CYCLEREADS = 10000000;
   const DEEPTREE = {};
   // The levels ev() goes down to work out the tree n: a run of one level's operators (A1+A2+A3) is a
   // single level, worked out in a loop (see ev). Past MAXTREE the count stops.
@@ -496,6 +516,35 @@
       resume.set(key, m);
     }
 
+    // Exact speed-ups, kept with the engine (a new engine is made after each change of a cell): a
+    // memo of whole calls, a running SUM down a column, a group index for COUNTIF, SUMIF, COUNTIFS
+    // and SUMIFS, and a first-match index for exact VLOOKUP, HLOOKUP and MATCH. Each gives what the
+    // walk gives, and reads no cell the walk would not, in no other order. They rest on one rule, the
+    // one item 1's kept walks rest on too: a cell's value, once in the cache, never changes, and only
+    // a read that meets a busy or held cell (#CIRC!, which the cache does not keep) depends on when it
+    // is made. A kept walk is used only by the same cell, with the same cells busy and held, so it may
+    // hold such reads; what is kept here serves other cells, so it holds none: nothing is kept from
+    // work during which any read met a busy or held cell (circs, counted in cellValue, moved).
+    // opts.fast === false: none of them (for tests, which compare with the walk).
+    const fast = opts.fast !== false;
+    // opts.slots: another SLOTS, for tests.
+    const slotsMax = opts.slots || SLOTS;
+    let circs = 0;
+    const hits = { memo: 0, prefix: 0, group: 0, lookup: 0 };
+    const memo = new Map(), prefixes = new Map(), snaps = new Map(), looks = new Map(), seen = new Set();
+    // The places the prefixes and indexes hold, all together (a value or a sum each): past SLOTS (slotsMax), the walk.
+    let slots = 0;
+    // Cells read (cellValue calls), and those read by walks that met a cell being worked out (see CYCLEREADS).
+    // widest: the most cells one formula's ranges held so far (see stats).
+    // outerR0: nread when the outermost walk under way began (see memoized).
+    let nread = 0, cycleReads = 0, widest = 0, outerR0 = 0;
+    // opts.maxReads, opts.cycleReads: other limits, for tests.
+    const maxReads = opts.maxReads || MAXREADS, cycleMax = opts.cycleReads || CYCLEREADS;
+    // The formulas not worked out as too large (cellKey).
+    const large = new Set();
+    // The ranges of each formula that has any (by tree), and the cells they hold for the sheet last asked.
+    const rangesOf = new Map();
+
     const sheetIndex = (name, cur) => {
       if (name == null) return cur;
       const lc = name.toLowerCase();
@@ -566,7 +615,35 @@
       return typeof fb === 'string' && Object.prototype.hasOwnProperty.call(ERRCODES, fb) ? E(fb) : fb;
     }
 
+    // The range references in a formula's tree (not one cell), kept for readsOf.
+    function noteRanges(ast) {
+      let list = null;
+      const todo = [ast];
+      while (todo.length > 0) {
+        const n = todo.pop();
+        if (n.k === 'ref') { if (!n.single) (list || (list = [])).push(n); }
+        else if (n.k === 'fn') { for (const x of n.args) todo.push(x); }
+        else { if (n.a) todo.push(n.a); if (n.b) todo.push(n.b); }
+      }
+      if (list !== null) rangesOf.set(ast, { list, si: -1, n: 0 });
+    }
+    // The cells a formula's ranges hold (rg: see rangesOf) in sheet si, each to its sheet's used area.
+    function readsOf(rg, si) {
+      if (rg.si === si) return rg.n;
+      let n = 0;
+      for (const x of rg.list) {
+        const ti = sheetIndex(x.sheet, si);
+        if (ti < 0) continue;
+        const g = { si: ti, r1: x.r1, c1: x.c1, r2: x.r2 === -1 ? Math.max(0, usedRows(ti) - 1) : x.r2, c2: x.c2 };
+        const b = boxOf(g, rowsOf(g), colsOf(g));
+        n += b[0] * b[1];
+      }
+      rg.si = si; rg.n = n;
+      return n;
+    }
+
     function cellValue(si, r, c) {
+      nread++;
       const key = cellKey(si, r, c);
       // A cached value is never undefined (see below), so one lookup tells.
       const hit = cache.get(key);
@@ -585,7 +662,7 @@
       }
       // No formula is worked out, so none reads another: this runs for the cell asked for only.
       if (opts.storedOnly) { const s = storedResult(si, r, c, rw, key); cache.set(key, s); return s; }
-      if (busy.has(key) || (held.size > 0 && held.has(key))) return E(CIRC);
+      if (busy.has(key) || (held.size > 0 && held.has(key))) { circs++; if (walking > 0 && cycleReads + (nread - outerR0) > cycleMax) throw TOOLARGE; return E(CIRC); }
       let ast = asts.get(rw);
       if (!ast) {
         let kept = true;
@@ -600,7 +677,20 @@
             throw TOODEEP;
           } else { ast = { k: 'unsup' }; kept = false; }
         }
-        if (kept) asts.set(rw, ast);
+        if (kept) { asts.set(rw, ast); noteRanges(ast); }
+      }
+      // Too large to work out (see MAXREADS): what the file stores, before any cell is read.
+      if (rangesOf.size > 0) {
+        const rg = rangesOf.get(ast);
+        const n = rg === undefined ? 0 : readsOf(rg, si);
+        if (n > widest) widest = n;
+        if (n > maxReads) {
+          const v = storedResult(si, r, c, rw, key);
+          large.add(key);
+          cache.set(key, v);
+          if (v instanceof Unworked && busy.size > 0) throw UNSUPPORTED;
+          return v;
+        }
       }
       const w = heavy.size > 0 ? heavy.get(ast) || LIGHT : LIGHT;
       if (busy.size > 0 && depth + w > maxDepth) {
@@ -633,7 +723,7 @@
           // Another RangeError, or the stack run out with the whole stack (the cell asked for): a limit
           // of JavaScript's, not of the formula: the engine cannot work it out, and the cell shows the
           // file's result.
-          else if (e instanceof Unsupported || e instanceof RangeError || stackOut(e)) unsupported = true;
+          else if (e instanceof Unsupported || e instanceof RangeError || stackOut(e)) { unsupported = true; if (e === TOOLARGE) large.add(key); }
           // A cell in the first half of the depth works out the deep cell itself and goes again.
           else if (e === TOODEEP && d0 <= halfDepth && setAside(at0)) continue;
           else { if (e === TOODEEP) keepAll(key); { const n = keptLen[lvl]; if (n > 0) { const a = keptAt[lvl]; for (let i = 0; i < n; i++) a[i] = undefined; keptLen[lvl] = 0; } takenAt[lvl] = null; lvl--; busy.delete(key); depth -= w; } throw e; }
@@ -691,6 +781,253 @@
     }
     const sumInit = () => ({ r: 0, c: 0, seen: 0, t: 0, n: 0 });
     const lookInit = () => ({ i: 0, hit: -1 });
+
+    // ---- the memo of whole calls
+    // A value as part of a memo key, or null for an error (such a call is not kept).
+    function valKey(v) {
+      if (v === null) return 'Z';
+      if (typeof v === 'number') return Object.is(v, -0) ? 'N-0' : 'N' + v;
+      if (typeof v === 'string') return 'S' + v.length + ':' + v;
+      if (typeof v === 'boolean') return v ? 'T' : 'F';
+      return null;
+    }
+    // The key of a call of `name` with the arguments `a`, or null when it is not kept. A range is
+    // its sheet and corners; a literal its value. With early (functions that read each scalar
+    // argument, in order, before any range: COUNTIF, MATCH...), a reference to one cell is read here,
+    // in that order, and the key has its value; else the call is kept only if every argument is a
+    // range or a literal, as reading a cell before the function would change the order of the reads.
+    // A call over fewer than SMALL cells is not worth keeping.
+    // early: false (the nums family: ranges and literals only), or, for a function that reads its
+    // scalar arguments before it walks a range, kind(i) for argument i, in the order the function
+    // takes them: 'r' a range, 'x' any value, 'c' a criterion, 'n' a number, 'b' true/false. The key
+    // reads a reference to one cell only where the function would read it, in the same order: it
+    // stops (null) before a range argument that is not a range (the function reads that one cell and
+    // gives #VALUE!) and after a value the function would refuse before reading the next argument.
+    function callKey(name, a, si, early) {
+      let k = name, cells = 0;
+      for (let i = 0; i < a.length; i++) {
+        const n = a[i];
+        const kind = early ? early(i) : 'x';
+        if (n.k === 'ref' && !n.single) {
+          if (kind !== 'r' && early) return null;
+          const g = ev(n, si);
+          const b = boxOf(g, rowsOf(g), colsOf(g));
+          cells += b[0] * b[1];
+          k += '\u0001R' + g.si + ',' + g.r1 + ',' + g.c1 + ',' + g.r2 + ',' + g.c2;
+          continue;
+        }
+        if (kind === 'r') return null;
+        let v;
+        if (n.k === 'lit') v = n.v;
+        else if (n.k === 'empty') v = null;
+        else if (early && n.k === 'ref') v = ev(n, si);
+        else return null;
+        if (early && !takes(kind, v)) return null;
+        const t = n.k === 'empty' ? 'E' : valKey(v);
+        if (t === null) return null;
+        k += '\u0001' + t;
+      }
+      return cells >= SMALL && k.length <= 1024 ? k : null;
+    }
+    // Whether a function takes v as an argument of this kind (see callKey) without an error.
+    function takes(kind, v) {
+      try {
+        if (kind === 'c') critPred(scalar(v));
+        else if (kind === 'n') num(v);
+        else if (kind === 'b') bool(v);
+        return true;
+      } catch (e) { if (e instanceof XlErr) return false; throw e; }
+    }
+    // f, for `name`, with its calls kept: a call with the key of one kept gives its result (or
+    // error) without a read. A call is kept when no read during it met a busy or held cell, and its
+    // cell was not started again with walks kept (whose earlier reads this cannot see). arity(n):
+    // whether n arguments are right; with fewer or more, f reads nothing before its #VALUE!, and
+    // neither does this.
+    function memoized(name, f, early, arity) {
+      return (a, si) => {
+        let key = null;
+        if (fast && arity(a.length)) {
+          try { key = callKey(name, a, si, early); } catch (e) { if (e instanceof XlErr) key = null; else throw e; }
+          if (key !== null) { const m = memo.get(key); if (m !== undefined) { hits.memo++; if (m.err !== null) throw m.err; return m.v; } }
+        }
+        const c0 = circs, l = lvl, r0 = nread;
+        const keep = () => key !== null && circs === c0 && (takenAt[l] === null || takenAt[l] === undefined) && memo.size < MEMOS;
+        let v;
+        if (walking === 0) outerR0 = r0;
+        walking++;
+        try { v = f(a, si); } catch (e) {
+          walking--;
+          if (walking === 0 && circs !== c0) cycleReads += nread - r0;
+          if (e instanceof XlErr && keep()) memo.set(key, { v: null, err: e });
+          throw e;
+        }
+        walking--;
+        if (walking === 0 && circs !== c0) cycleReads += nread - r0;
+        else if (keep()) memo.set(key, { v, err: null });
+        return v;
+      };
+    }
+    // Calls of the functions that walk ranges (see memoized) under way.
+    let walking = 0;
+
+    // ---- a running SUM
+    // SUM over one range of SMALL cells or more, from the sums of its first rows kept for each
+    // corner and width (pre[i]: the sum of the numbers in the first i rows, added in the walk's order,
+    // from 0, as nums and reduce add them; err: the first error, in row errRow). Rows already summed
+    // are not read again: each of their cells is in the cache, read without meeting a busy or held
+    // cell, so the walk would read the same values. A row is kept only when no read in it met one.
+    // undefined: the walk.
+    function prefixSum(n, si) {
+      if (n.k !== 'ref' || n.single) return undefined;
+      const g = ev(n, si);
+      const [h, w] = boxOf(g, rowsOf(g), colsOf(g));
+      if (h * w < SMALL) return undefined;
+      const key = g.si + ',' + g.r1 + ',' + g.c1 + ',' + w;
+      let P = prefixes.get(key);
+      if (P === undefined) {
+        if (slots >= slotsMax) return undefined;
+        P = { pre: [0], err: null, errRow: -1 };
+        prefixes.set(key, P);
+      }
+      hits.prefix++;
+      if (P.err !== null && P.errRow < h) throw P.err;
+      if (h < P.pre.length) return P.pre[h];
+      let t = P.pre[P.pre.length - 1], grow = true;
+      for (let i = P.pre.length - 1; i < h; i++) {
+        const c0 = circs;
+        for (let j = 0; j < w; j++) {
+          const v = cellValue(g.si, g.r1 + i, g.c1 + j);
+          if (v instanceof XlErr) { if (grow && circs === c0) { P.err = v; P.errRow = i; } throw v; }
+          if (typeof v === 'number') t += v;
+        }
+        if (grow && circs === c0 && slots < slotsMax) { P.pre.push(t); slots++; } else grow = false;
+      }
+      return t;
+    }
+
+    // ---- the group index (COUNTIF, SUMIF, COUNTIFS, SUMIFS)
+    // A criterion that is a plain value: { text } (its folded text: the cells whose text, or shown
+    // value, is that text without case), or { num, loose } (the numbers, and texts that read as
+    // numbers, equal to it; loose: a number criterion, which TRUE and FALSE match as 1 and 0 too), as
+    // critPred reads it. null for every other criterion (operators, wildcards, ~, blanks, TRUE,
+    // FALSE, errors): those take the walk.
+    function plainCrit(c) {
+      if (typeof c === 'number') return c === c ? { text: undefined, num: c, loose: true } : null;
+      if (typeof c !== 'string' || c.length > 255) return null;
+      const m = /^(>=|<=|<>|>|<|=)?([\s\S]*)$/.exec(c);
+      if (m[1] !== undefined && m[1] !== '' && m[1] !== '=') return null;
+      const rest = m[2];
+      if (NUMLIT.test(rest.trim())) return { text: undefined, num: parseFloat(rest), loose: false };
+      if (rest === '' || /[*?~]/.test(rest)) return null;
+      return { text: foldedText(rest), num: 0, loose: false };
+    }
+    const NONE = [];
+    // The places (i * w + j, in the walk's order) of snapshot S that criterion pc matches, or null (the walk).
+    function matchesOf(S, pc) {
+      if (pc.text !== undefined) {
+        if (S.text === null) {
+          S.text = new Map();
+          for (let q = 0; q < S.vals.length; q++) {
+            const v = S.vals[q];
+            if (v === null || v === undefined) continue;
+            const t = foldedText(typeof v === 'string' ? v : display(v));
+            const list = S.text.get(t);
+            if (list === undefined) S.text.set(t, [q]); else list.push(q);
+          }
+        }
+        return S.text.get(pc.text) || NONE;
+      }
+      if (S.num === null) {
+        S.num = new Map();
+        for (let q = 0; q < S.vals.length; q++) {
+          const v = S.vals[q];
+          let x;
+          if (typeof v === 'number') x = v;
+          else if (typeof v === 'string' && NUMLIT.test(v.trim())) x = parseFloat(v);
+          else { if (typeof v === 'boolean') S.bools = true; continue; }
+          if (x !== x) continue;
+          const list = S.num.get(x);
+          if (list === undefined) S.num.set(x, [q]); else list.push(q);
+        }
+      }
+      if (pc.loose && S.bools) return null;
+      return S.num.get(pc.num) || NONE;
+    }
+    // At a walk's first start (st.mode undefined), over the range g read in rows x cols places, with
+    // the first criterion crit: mode 2 (st.list: the places it matches, from the index) when g has
+    // a snapshot of its values and crit is plain; else the walk, mode 1 (which keeps a snapshot of
+    // g's values as it reads them: st.vals) when g was walked before, or mode 0.
+    function groupStart(st, g, rows, cols, crit) {
+      st.mode = 0;
+      if (!fast) return;
+      const [h, w] = boxOf(g, rows, cols);
+      if (h * w < SMALL) return;
+      const key = g.si + ',' + g.r1 + ',' + g.c1 + ',' + h + ',' + w;
+      const S = snaps.get(key);
+      if (S !== undefined) {
+        const pc = plainCrit(crit);
+        const list = pc === null ? null : matchesOf(S, pc);
+        if (list !== null) { hits.group++; st.mode = 2; st.list = list; st.w = w; st.k = 0; }
+        return;
+      }
+      if (!seen.has(key)) { seen.add(key); return; }
+      if (slots + h * w > slotsMax) return;
+      st.mode = 1; st.vals = new Array(h * w).fill(null); st.h = h; st.w = w; st.key = key; st.c0 = circs;
+    }
+    // A walk in mode 1 is done: its snapshot is kept, if no read during it met a busy or held cell.
+    function groupEnd(st) {
+      if (st.mode !== 1 || circs !== st.c0 || slots + st.vals.length > slotsMax) return;
+      snaps.set(st.key, { vals: st.vals, text: null, num: null, bools: false });
+      slots += st.vals.length;
+      st.vals = null;
+    }
+
+    // ---- the first-match index (exact VLOOKUP, HLOOKUP and MATCH)
+    // A value's key: two values match exactly (same rank, cmpVals 0) when their keys are the same.
+    // Texts compare lower-cased, as cmpVals compares them; a number is itself (0 and -0 the same,
+    // as in a Map). undefined for one that takes the walk: NaN, which cmpVals finds equal to every number.
+    const lookKey = (v) => (typeof v === 'string' ? v.toLowerCase() : v === null ? 0 : v !== v ? undefined : v);
+    // VLOOKUP's (dir 'v', down the first column) or HLOOKUP's ('h', along the first row) index of
+    // the cells from g's corner: map, each key's first place; k, the places read so far (each in the
+    // cache, read without meeting a busy or held cell). It grows as lookups read on past it.
+    function lookStart(dir, g) {
+      const key = dir + g.si + ',' + g.r1 + ',' + g.c1;
+      let L = looks.get(key);
+      if (L === undefined) {
+        if (!seen.has(key)) { seen.add(key); return undefined; }
+        if (slots >= slotsMax) return undefined;
+        L = { map: new Map(), k: 0, dead: false };
+        looks.set(key, L);
+      }
+      return L.dead ? undefined : L;
+    }
+    // Place i (= L.k) was read, as v, with circs at c0 before: it joins L if the read met no busy or held cell.
+    function lookGrow(L, i, v, c0) {
+      if (circs !== c0 || slots >= slotsMax) return false;
+      if (v !== null && !(v instanceof XlErr)) {
+        const kk = lookKey(v);
+        if (kk === undefined) { L.dead = true; return false; }
+        if (!L.map.has(kk)) { L.map.set(kk, i); slots++; }
+      }
+      L.k = i + 1;
+      return true;
+    }
+    // At an exact lookup's first start, for x over n places: the index L to grow as the walk reads
+    // on (or null). A first place found in L, before n, is the walk's hit (st.hit; st.i = n ends the
+    // walk); with none in L, the walk goes on from L.k (the places before it are in the cache and
+    // none matches x), or ends there if that is past n.
+    function lookFrom(st, dir, g, x, n) {
+      if (!fast || st.i !== 0) return null;
+      const kx = lookKey(x);
+      if (kx === undefined) return null;
+      const L = lookStart(dir, g);
+      if (L === undefined) return null;
+      hits.lookup++;
+      const q = L.map.get(kx);
+      if (q !== undefined || L.k >= n) { if (q !== undefined && q < n) st.hit = q; st.i = n; return null; }
+      st.i = L.k;
+      return L;
+    }
 
     function scalar(x) {
       if (x && x.rng) { if (x.r1 === x.r2 && x.c1 === x.c2) x = cellValue(x.si, x.r1, x.c1); else throw E(VALUE); }
@@ -849,7 +1186,7 @@
     const math1 = (f) => (a, si) => { need(a, 1, 1); const r = f(num(ev(a[0], si))); if (!isFinite(r)) throw E(NUM); return r; };
 
     const FN = {
-      SUM: stat((v) => v.reduce((x, y) => x + y, 0)),
+      SUM: (a, si) => { if (fast && a.length === 1) { const t = prefixSum(a[0], si); if (t !== undefined) return t; } return nums(a, si).reduce((x, y) => x + y, 0); },
       PRODUCT: stat((v) => v.reduce((x, y) => x * y, 1)),
       AVERAGE: stat((v) => { if (!v.length) throw E(DIV0); return mean(v); }),
       // In a loop: Math.min(...v) passes each number as an argument, and fails past about 120,000.
@@ -886,18 +1223,28 @@
         } catch (e) { stop(a, st, e); throw e; }
       },
       COUNTIF: (a, si) => {
-        need(a, 2, 2); const g = rangeOf(a[0], si); const p = critPred(ev(a[1], si));
+        need(a, 2, 2); const g = rangeOf(a[0], si); const crit = scalar(ev(a[1], si)); const p = critPred(crit);
         const st = begin(a, sumInit); if (st.done) return ended(st);
+        if (st.mode === undefined) groupStart(st, g, rowsOf(g), colsOf(g), crit);
+        // The index's places all match; a plain criterion matches no empty cell.
+        if (st.mode === 2) return end(a, st.list.length);
         try {
-          walkAll([g], rowsOf(g), colsOf(g), (i, j, st) => { if (p(at(g, i, j))) st.n++; }, st);
+          walkAll([g], rowsOf(g), colsOf(g), (i, j, st) => { const v = at(g, i, j); if (st.mode === 1 && i < st.h && j < st.w) st.vals[i * st.w + j] = v; if (p(v)) st.n++; }, st);
+          groupEnd(st);
           return end(a, p(null) ? st.n + unvisited(g) : st.n);
         } catch (e) { stop(a, st, e); throw e; }
       },
       SUMIF: (a, si) => {
-        need(a, 2, 3); const g = rangeOf(a[0], si); const p = critPred(ev(a[1], si)); const s = a.length > 2 ? rangeOf(a[2], si) : g;
+        need(a, 2, 3); const g = rangeOf(a[0], si); const crit = scalar(ev(a[1], si)); const p = critPred(crit); const s = a.length > 2 ? rangeOf(a[2], si) : g;
         const st = begin(a, sumInit); if (st.done) return ended(st);
+        if (st.mode === undefined) groupStart(st, g, rowsOf(g), colsOf(g), crit);
         try {
-          walkAll([g, s], rowsOf(g), colsOf(g), (i, j, st) => { if (p(at(g, i, j))) { const v = at(s, i, j); if (typeof v === 'number') st.t += v; } }, st);
+          // The walk reads g at each place, and s where g matches; g's cells are in the cache: only s is read.
+          if (st.mode === 2) for (const list = st.list, w = st.w; st.k < list.length; st.k++) { const q = list[st.k], i = Math.floor(q / w); const v = at(s, i, q - i * w); if (typeof v === 'number') st.t += v; }
+          else {
+            walkAll([g, s], rowsOf(g), colsOf(g), (i, j, st) => { const x = at(g, i, j); if (st.mode === 1 && i < st.h && j < st.w) st.vals[i * st.w + j] = x; if (p(x)) { const v = at(s, i, j); if (typeof v === 'number') st.t += v; } }, st);
+            groupEnd(st);
+          }
           return end(a, st.t);
         } catch (e) { stop(a, st, e); throw e; }
       },
@@ -913,21 +1260,34 @@
       },
       COUNTIFS: (a, si) => {
         need(a, 2); if (a.length % 2) throw E(VALUE);
-        const gs = [], ps = []; for (let i = 0; i < a.length; i += 2) { gs.push(rangeOf(a[i], si)); ps.push(critPred(ev(a[i + 1], si))); }
+        const gs = [], ps = []; let crit;
+        for (let i = 0; i < a.length; i += 2) { gs.push(rangeOf(a[i], si)); const c = scalar(ev(a[i + 1], si)); if (i === 0) crit = c; ps.push(critPred(c)); }
         const rows = rowsOf(gs[0]), cols = colsOf(gs[0]);
         const st = begin(a, sumInit); if (st.done) return ended(st);
+        if (st.mode === undefined) groupStart(st, gs[0], rows, cols, crit);
         try {
-          const seen = walkAll(gs, rows, cols, (i, j, st) => { if (gs.every((g, k) => ps[k](at(g, i, j)))) st.n++; }, st);
+          // As the walk, at the places where the first range matches (its cells are in the cache).
+          if (st.mode === 2) {
+            for (const list = st.list, w = st.w; st.k < list.length; st.k++) { const q = list[st.k], i = Math.floor(q / w), j = q - i * w; if (gs.every((g, k) => k === 0 || ps[k](at(g, i, j)))) st.n++; }
+            return end(a, st.n);
+          }
+          const seen = walkAll(gs, rows, cols, (i, j, st) => { const x = at(gs[0], i, j); if (st.mode === 1 && i < st.h && j < st.w) st.vals[i * st.w + j] = x; if (ps[0](x) && gs.every((g, k) => k === 0 || ps[k](at(g, i, j)))) st.n++; }, st);
+          groupEnd(st);
           return end(a, ps.every((p) => p(null)) ? st.n + rows * cols - seen : st.n);
         } catch (e) { stop(a, st, e); throw e; }
       },
       SUMIFS: (a, si) => {
         need(a, 3); if (!(a.length % 2)) throw E(VALUE);
-        const s = rangeOf(a[0], si); const gs = [], ps = [];
-        for (let i = 1; i < a.length; i += 2) { gs.push(rangeOf(a[i], si)); ps.push(critPred(ev(a[i + 1], si))); }
+        const s = rangeOf(a[0], si); const gs = [], ps = []; let crit;
+        for (let i = 1; i < a.length; i += 2) { gs.push(rangeOf(a[i], si)); const c = scalar(ev(a[i + 1], si)); if (i === 1) crit = c; ps.push(critPred(c)); }
         const st = begin(a, sumInit); if (st.done) return ended(st);
+        if (st.mode === undefined) groupStart(st, gs[0], rowsOf(s), colsOf(s), crit);
         try {
-          walkAll([s, ...gs], rowsOf(s), colsOf(s), (i, j, st) => { if (gs.every((g, k) => ps[k](at(g, i, j)))) { const v = at(s, i, j); if (typeof v === 'number') st.t += v; } }, st);
+          if (st.mode === 2) for (const list = st.list, w = st.w; st.k < list.length; st.k++) { const q = list[st.k], i = Math.floor(q / w), j = q - i * w; if (gs.every((g, k) => k === 0 || ps[k](at(g, i, j)))) { const v = at(s, i, j); if (typeof v === 'number') st.t += v; } }
+          else {
+            walkAll([s, ...gs], rowsOf(s), colsOf(s), (i, j, st) => { const x = at(gs[0], i, j); if (st.mode === 1 && i < st.h && j < st.w) st.vals[i * st.w + j] = x; if (ps[0](x) && gs.every((g, k) => k === 0 || ps[k](at(g, i, j)))) { const v = at(s, i, j); if (typeof v === 'number') st.t += v; } }, st);
+            groupEnd(st);
+          }
           return end(a, st.t);
         } catch (e) { stop(a, st, e); throw e; }
       },
@@ -1051,11 +1411,33 @@
         // Every cell inside the used area is read first, as before; the empty ones past it match nothing.
         // A position counts every cell of the range, row by row: vs[k] is at position pos(k).
         let vs;
-        const st = begin(a, walkInit);
-        if (st.done) vs = ended(st);
-        else try { walkAll([g], rowsOf(g), colsOf(g), (i, j, st) => { st.out.push(at(g, i, j)); }, st); vs = end(a, st.out); } catch (e) { stop(a, st, e); throw e; }
         const cols = colsOf(g), w = boxOf(g, rowsOf(g), cols)[1];
         const pos = (k) => Math.floor(k / w) * cols + (k % w);
+        const st = begin(a, walkInit);
+        // Exact, with a value that is not a pattern: from the index of the whole range's first
+        // places (made after a walk that met no busy or held cell), without a read, as every cell is
+        // in the cache. MATCH reads them all before it looks, so the index is made only when all are.
+        let mkey = null;
+        if (st.mode === undefined && !st.done) {
+          st.mode = 0;
+          const kx = lookKey(x);
+          if (fast && t === 0 && kx !== undefined && !(typeof x === 'string' && /[*?]/.test(x)) && rowsOf(g) * cols >= SMALL) {
+            mkey = 'm' + g.si + ',' + g.r1 + ',' + g.c1 + ',' + g.r2 + ',' + g.c2;
+            const M = looks.get(mkey);
+            if (M !== undefined && !M.dead) { hits.lookup++; const q = M.map.get(kx); if (q === undefined) throw E(NA); return pos(q) + 1; }
+            if (M === undefined && seen.has(mkey) && slots < slotsMax) { st.mode = 1; st.c0 = circs; st.key = mkey; } else seen.add(mkey);
+          }
+        }
+        if (st.done) vs = ended(st);
+        else try {
+          walkAll([g], rowsOf(g), colsOf(g), (i, j, st) => { st.out.push(at(g, i, j)); }, st);
+          if (st.mode === 1 && circs === st.c0) {
+            const L = { map: new Map(), k: 0, dead: false };
+            for (let q = 0; q < st.out.length && !L.dead; q++) lookGrow(L, q, st.out[q], circs);
+            if (!L.dead) looks.set(st.key, L);
+          }
+          vs = end(a, st.out);
+        } catch (e) { stop(a, st, e); throw e; }
         if (t === 0) { const i = vs.findIndex((v) => !(v instanceof XlErr) && v !== null && rank(v) === rank(x === null ? 0 : x) && (typeof x === 'string' && /[*?]/.test(x) ? critPred(x)(v) : looseEq(v, x))); if (i < 0) throw E(NA); return pos(i) + 1; }
         let best = -1;
         for (let i = 0; i < vs.length; i++) { const v = vs[i]; if (v === null || v instanceof XlErr || rank(v) !== rank(x)) continue; const c = cmpVals(v, x); if (t > 0 ? c <= 0 : c >= 0) best = i; else break; }
@@ -1070,7 +1452,13 @@
         const st = begin(a, lookInit);
         if (st.done) hit = ended(st);
         else try {
-          for (; st.i < hr; st.i++) { const v = at(g, st.i, 0); if (v === null || v instanceof XlErr || rank(v) !== rank(x === null ? 0 : x)) continue; const c = cmpVals(v, x); if (approx) { if (c <= 0) st.hit = st.i; else break; } else if (c === 0) { st.hit = st.i; break; } }
+          if (st.L === undefined) st.L = !approx && hr >= SMALL ? lookFrom(st, 'v', g, x, hr) : null;
+          for (; st.i < hr; st.i++) {
+            const c0 = circs;
+            const v = at(g, st.i, 0);
+            if (st.L !== null && (st.L.k !== st.i || !lookGrow(st.L, st.i, v, c0))) st.L = null;
+            if (v === null || v instanceof XlErr || rank(v) !== rank(x === null ? 0 : x)) continue; const c = cmpVals(v, x); if (approx) { if (c <= 0) st.hit = st.i; else break; } else if (c === 0) { st.hit = st.i; break; }
+          }
           hit = end(a, st.hit);
         } catch (e) { stop(a, st, e); throw e; }
         if (hit < 0) throw E(NA); const r = at(g, hit, ci - 1); if (r instanceof XlErr) throw r; return r;
@@ -1083,7 +1471,13 @@
         const st = begin(a, lookInit);
         if (st.done) hit = ended(st);
         else try {
-          for (; st.i < hc; st.i++) { const v = at(g, 0, st.i); if (v === null || v instanceof XlErr || rank(v) !== rank(x === null ? 0 : x)) continue; const c = cmpVals(v, x); if (approx) { if (c <= 0) st.hit = st.i; else break; } else if (c === 0) { st.hit = st.i; break; } }
+          if (st.L === undefined) st.L = !approx && hc >= SMALL ? lookFrom(st, 'h', g, x, hc) : null;
+          for (; st.i < hc; st.i++) {
+            const c0 = circs;
+            const v = at(g, 0, st.i);
+            if (st.L !== null && (st.L.k !== st.i || !lookGrow(st.L, st.i, v, c0))) st.L = null;
+            if (v === null || v instanceof XlErr || rank(v) !== rank(x === null ? 0 : x)) continue; const c = cmpVals(v, x); if (approx) { if (c <= 0) st.hit = st.i; else break; } else if (c === 0) { st.hit = st.i; break; }
+          }
           hit = end(a, st.hit);
         } catch (e) { stop(a, st, e); throw e; }
         if (hit < 0) throw E(NA); const r = at(g, ri - 1, hit); if (r instanceof XlErr) throw r; return r;
@@ -1096,6 +1490,25 @@
       DAY: (a, si) => { need(a, 1, 1); return dateOf(num(ev(a[0], si)) + shift).getUTCDate(); },
       WEEKDAY: (a, si) => { need(a, 1, 2); return dateOf(num(ev(a[0], si)) + shift).getUTCDay() + 1; },
     };
+    // The calls kept (see memoized). These read their arguments in order, ranges walked as they come:
+    // a call is kept only with ranges and literals.
+    const any = () => true;
+    for (const name of ['SUM', 'PRODUCT', 'AVERAGE', 'MIN', 'MAX', 'MEDIAN', 'STDEV', 'STDEV.S', 'STDEV.P', 'STDEVP', 'VAR', 'VAR.S', 'VAR.P', 'VARP', 'COUNT', 'COUNTA', 'COUNTBLANK', 'SUMPRODUCT', 'LARGE', 'SMALL']) FN[name] = memoized(name, FN[name], false, any);
+    // These read each scalar argument before any range is walked: a reference to one cell may be read first.
+    // [arity, kind of each argument (see callKey)].
+    const early = {
+      COUNTIF: [(n) => n === 2, (i) => (i === 0 ? 'r' : 'c')],
+      SUMIF: [(n) => n === 2 || n === 3, (i) => (i === 1 ? 'c' : 'r')],
+      AVERAGEIF: [(n) => n === 2 || n === 3, (i) => (i === 1 ? 'c' : 'r')],
+      COUNTIFS: [(n) => n >= 2 && n % 2 === 0, (i) => (i % 2 === 0 ? 'r' : 'c')],
+      SUMIFS: [(n) => n >= 3 && n % 2 === 1, (i) => (i === 0 || i % 2 === 1 ? 'r' : 'c')],
+      MATCH: [(n) => n === 2 || n === 3, (i) => 'xrn'[i]],
+      VLOOKUP: [(n) => n === 3 || n === 4, (i) => 'xrnb'[i]],
+      HLOOKUP: [(n) => n === 3 || n === 4, (i) => 'xrnb'[i]],
+    };
+    for (const name of Object.keys(early)) FN[name] = memoized(name, FN[name], early[name][1], early[name][0]);
+    // These walk ranges too, and are not kept (their results can be long texts): counted for CYCLEREADS only.
+    for (const name of ['AVERAGEIF', 'TEXTJOIN', 'CONCATENATE', 'CONCAT', 'AND', 'OR', 'XOR']) if (!(name in early)) FN[name] = memoized(name, FN[name], false, () => false);
 
     // A cell asked for from outside. When a cell deep in its chain would go past MAXDEPTH, the work
     // stops there (TOODEEP) and that cell is worked out first, from here, with the cells above it held
@@ -1140,6 +1553,10 @@
       display: (si, r, c) => display(top(si, r, c)),
       // True when the cell shows the result the file stores, as it could not be worked out here.
       isStored: (si, r, c) => { top(si, r, c); return stored.size > 0 && stored.has(cellKey(si, r, c)); },
+      // How often each speed-up answered (for tests).
+      stats: () => ({ ...hits, slots, memos: memo.size, cycleReads, widest }),
+      // True when the cell shows the stored result (or #NAME?) as its formula is too large to work out here.
+      tooLarge: (si, r, c) => { top(si, r, c); return large.size > 0 && large.has(cellKey(si, r, c)); },
       isFormula,
     };
   }
