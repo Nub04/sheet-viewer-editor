@@ -66,13 +66,14 @@ test("every speed-up gives what the walk gives: cycles, errors, stored and unwor
 
 test("a call's key reads no cell the call would not: one cell where a range goes, a column number that is text", () => {
   // A1 cannot be worked out and has no stored result: read by another formula, it makes that one unworkable too.
-  // COUNTIF(B1,A1) gives #VALUE! at B1, before it reads A1; VLOOKUP gives #VALUE! at the column "x", before A1.
+  // VLOOKUP gives #VALUE! at the column "x", before A1, and MATCH at the match type "x". One cell where a range
+  // goes is a range of that cell: COUNTIF(B1,A1) and COUNTIFS(..,B1,A1) read A1, with the key as without.
   const table = Array.from({ length: 40 }, (_, r) => ["", String(r), String(r * 2)]);
   table[0] = ["=ZZZ(2)", "5", "x"];
   table[1] = ["", "5", "x", "=COUNTIF(B1,A1)", "=VLOOKUP(1,B3:C40,C1,A1)", "=SUMIF(B3:B40,1,B1)", "=MATCH(1,B3:B40,C1)", "=COUNTIFS(B3:B40,1,B1,A1)"];
   for (const fast of [true, false]) {
     const e = Formula.createEngine([{ name: "S", cells: table }], { fast });
-    assert.deepEqual([3, 4, 5, 6, 7].map((c) => Formula.display(e.value(0, 1, c))), ["#VALUE!", "#VALUE!", "#VALUE!", "#VALUE!", "#VALUE!"], `fast ${fast}`);
+    assert.deepEqual([3, 4, 5, 6, 7].map((c) => Formula.display(e.value(0, 1, c))), ["#NAME?", "#VALUE!", "0", "#VALUE!", "#NAME?"], `fast ${fast}`);
     assert.deepEqual([3, 4, 5, 6, 7].map((c) => e.isStored(0, 1, c)), [false, false, false, false, false]);
   }
 });

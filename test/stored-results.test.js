@@ -430,3 +430,53 @@ test("in the editor: the init carries the defined names spelled like a cell, and
   assert.equal(plain.posts.filter((p) => p.type === "init").pop().refNames, undefined);
   plain.close();
 });
+
+// ------------------------------------------------------------------ arrays
+
+test("a range where one value belongs (an array formula: SUMPRODUCT((B1:B3>1)*1), SUM((..)*(..))) is not worked out: the stored result, marked", () => {
+  const rows = [
+    ["", "1", "=SUMPRODUCT((B1:B3>1)*1)", "=SUMPRODUCT(--(B1:B3>1))", "=SUM((B1:B3>1)*(B1:B3<9))", "=MATCH(1,(B1:B3=2)*1,0)", "=B1:B3*2", "=IFERROR(B1:B3*2,5)", "=ISERROR(B1:B3)"],
+    ["", "2"],
+    ["", "3"],
+  ];
+  const fc = {};
+  for (let c = 2; c < rows[0].length; c++) fc[`0:${c}`] = [rows[0][c], 9208];
+  const e = engineOver(rows, fc);
+  for (let c = 2; c < rows[0].length; c++) {
+    assert.equal(shown(e, 0, c), "9208", rows[0][c]);
+    assert.equal(e.isStored(0, 0, c), true, rows[0][c]);
+  }
+  // Ranges where ranges belong are still worked out, and a one-cell range is that cell.
+  // A one-cell reference where a range belongs is a range of that cell (it was #VALUE!).
+  const forms = ["=SUMPRODUCT(A1:B1,A1:B1)", "=SUM(A1:B1)", '=COUNTIF(A1:B1,">1")', "=A1:A1*3", "=INDEX(A1:B1,2)", '=COUNTIF(B1,">1")', "=ROWS(A1)", "=SUMPRODUCT(B1,B1)", "=INDEX(B1,1)", "=MATCH(2,B1,0)", '=SUMIF(A1,">0",B1)'];
+  const plain = engineOver([["1", "2", ...forms]], {});
+  assert.deepEqual(forms.map((_, i) => shown(plain, 0, i + 2)), ["5", "3", "1", "3", "2", "1", "1", "4", "2", "1", "2"]);
+  for (let i = 0; i < forms.length; i++) assert.equal(plain.isStored(0, 0, i + 2), false, forms[i]);
+});
+
+test("an array formula keeps the result the file stores in every save: in place, rewritten, .ods and .csv", () => {
+  const ws = XLSX.utils.aoa_to_sheet([[1, 5, { t: "n", v: 9208, f: "SUMPRODUCT((B1:B3>1)*1)" }, { t: "n", v: 77, f: "SUM((B1:B3>1)*(B1:B3<9))" }], [2, 6], [3, 7]]);
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, ws, "Sheet1");
+  const bytes = new Uint8Array(XLSX.write(book, { type: "array", bookType: "xlsx" }));
+  const open = () => {
+    const m = reader.readWorkbook(bytes, "xlsx");
+    if (m.xlsx) m.xlsx.snapshot = wb.snapshotOf(m.sheets);
+    return m;
+  };
+  const cachedC1D1 = (out) => {
+    const s = XLSX.read(out, { type: "array", cellFormula: true }).Sheets.Sheet1;
+    return [s.C1.v, s.D1.v];
+  };
+  // In place: an edit elsewhere; rewritten: a row inserted (a rebuild), so the results are written again.
+  const edited = open();
+  edited.sheets[0].cells[0][0] = "4";
+  assert.deepEqual(cachedC1D1(wb.serializeModel(edited).bytes), [9208, 77]);
+  const moved = open();
+  moved.sheets[0].cells.push(["", "", "", "x"]);
+  moved.sheets[0].shifts = 1;
+  assert.deepEqual(cachedC1D1(wb.serializeModel(moved).bytes), [9208, 77]);
+  assert.deepEqual(cachedC1D1(wb.serializeModel(wb.retarget(open(), "ods")).bytes), [9208, 77]);
+  const csv = new TextDecoder().decode(wb.serializeModel(wb.retarget(open(), "csv", 0)).bytes).split(/\r?\n/)[0];
+  assert.equal(csv, "1,5,9208,77");
+});

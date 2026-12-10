@@ -1118,8 +1118,11 @@
       return L;
     }
 
+    // A range of more than one cell where one value belongs (=B1:B3*2, SUMPRODUCT((B1:B3>1)*1)) is an
+    // array formula, or a reference Excel takes one cell of: not worked out here, so the cell shows the
+    // result the file stores, as for a function the engine does not have.
     function scalar(x) {
-      if (x && x.rng) { if (x.r1 === x.r2 && x.c1 === x.c2) x = cellValue(x.si, x.r1, x.c1); else throw E(VALUE); }
+      if (x && x.rng) { if (x.r1 === x.r2 && x.c1 === x.c2) x = cellValue(x.si, x.r1, x.c1); else throw UNSUPPORTED; }
       if (x instanceof XlErr) throw x;
       return x;
     }
@@ -1266,7 +1269,17 @@
       return { test: globTest(pat) };
     }
     const need = (a, lo, hi) => { if (a.length < lo || (hi !== undefined && a.length > hi)) throw E(VALUE); };
-    const rangeOf = (n, si) => { const g = ev(n, si); if (!g || !g.rng) throw E(VALUE); return g; };
+    // An argument that is not a range where a range belongs (SUMPRODUCT((B1:B3>1)*1), MATCH(1,(A1:A9=2)*1,0)):
+    // an array, which the engine does not work out (see scalar).
+    // A one-cell reference there (COUNTIF(A1,">0"), ROWS(A1)) is a range of that cell.
+    const rangeOf = (n, si) => {
+      if (n.k === 'ref' && n.single && !cellLikeName(n)) {
+        const ti = sheetIndex(n.sheet, si);
+        if (ti < 0) throw E(REF);
+        return { rng: true, si: ti, r1: n.r1, c1: n.c1, r2: n.r1, c2: n.c1 };
+      }
+      const g = ev(n, si); if (!g || !g.rng) throw UNSUPPORTED; return g;
+    };
 
     const stat = (fn) => (a, si) => { const v = nums(a, si); return fn(v); };
     const mean = (v) => v.reduce((x, y) => x + y, 0) / v.length;
