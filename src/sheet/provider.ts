@@ -545,7 +545,7 @@ export class SheetDocument implements vscode.CustomDocument {
     // The file is now in that encoding, so later saves write it the same way.
     if (inPlace && result.encoding && this.model.delimited) this.model.delimited.format.encoding = result.encoding;
     // Each note names the cells it has not named before for this file.
-    for (const name of ["formula", "text", "value", "type", "formulaText", "bool"] as const) {
+    for (const name of ["formula", "text", "value", "type", "formulaText", "bool", "stale"] as const) {
       const note = notes[name];
       if (note) this.noteCells(`${name}:${target.toString()}`, note);
     }

@@ -52,6 +52,11 @@ interface FormulaEngine {
   isStored(sheet: number, row: number, col: number): boolean;
   /** True when that is because the formula reads too many cells (or #NAME?, with none stored). */
   tooLarge(sheet: number, row: number, col: number): boolean;
+  /**
+   * The cells the formula in a cell reads, as written ([sheet, r1, c1, r2, c2]; another formula's
+   * reads are not followed): [] without a formula, null when its text does not tell them.
+   */
+  refsOf(sheet: number, row: number, col: number): [number, number, number, number, number][] | null;
 }
 /** The cells of one sheet whose text is not what they hold, for the formula engine (see keptValues). */
 export interface KeptValues {
@@ -180,6 +185,14 @@ export interface Model {
    * out formulas or runs a workbook writer.
    */
   opened?: { fileType: "ods" | "xls" | "xlsb"; bytes: Uint8Array };
+  /**
+   * The cells of each sheet as opened, for an .ods, .xls or .xlsb file with stored results (an
+   * .xlsx keeps them in xlsx.snapshot): a save tells which stored results it writes read cells
+   * changed since (see staleStored).
+   */
+  openedCells?: string[][][];
+  /** Set by retarget() for a .csv/.tsv: the cells written with the result the file stored (see staleNote). */
+  storedWritten?: string[];
   /** Set by retarget() when an opened workbook is saved as another workbook type. */
   convertedFrom?: FileType;
   /** Set by retarget() on a workbook made from a CSV, TSV or .mat file, which has no formatting a rebuild could drop. */
@@ -224,7 +237,7 @@ export interface CellNote {
   text: (keys: string[]) => string;
 }
 
-export type CellNoteName = "formula" | "text" | "value" | "type" | "formulaText" | "bool" | "char" | "reread";
+export type CellNoteName = "formula" | "text" | "value" | "type" | "formulaText" | "bool" | "char" | "reread" | "stale";
 
 /** The cell reference a CellNote key starts with. */
 function refOf(key: string): string {
@@ -256,6 +269,8 @@ export interface SerializeResult {
   valueWarning?: string;
   /** Set when a .csv/.tsv holds workbook text that starts with "=", which other programs may run as a formula. Shown for each file. */
   formulaTextWarning?: string;
+  /** Set when formula cells were saved with the result the file stored that may be out of date (see staleNote). */
+  staleWarning?: string;
   /** Set when a .csv/.tsv holds one sheet of several (see Model.oneOf). The save must ask first. */
   sheetWarning?: string;
   /**
@@ -1224,8 +1239,16 @@ export function receivedModel(sent: SentModel, bytes: Uint8Array): Model {
     model.xlsx.snapshot = snapshotOf(model.sheets);
   }
   const type = model.fileType;
-  if (type === "ods" || type === "xls" || type === "xlsb") model.opened = { fileType: type, bytes };
+  if (type === "ods" || type === "xls" || type === "xlsb") {
+    model.opened = { fileType: type, bytes };
+    if (model.sheets.some((s) => hasEntries(s.fc))) model.openedCells = snapshotOf(model.sheets);
+  }
   return model;
+}
+
+function hasEntries(o: object | undefined): boolean {
+  for (const _ in o) return true;
+  return false;
 }
 
 /** The cells of each sheet as opened, to compare with on save. A truncated sheet is never saved (see Sheet.truncated), so it needs no copy. */
@@ -1857,8 +1880,9 @@ function applyFormulas(
   invalid: string[],
   asText: Set<string> | null,
   errorResults: string[],
+  storedOut: [number, number, number][],
 ) {
-  const keepsFormula = fileType === "xlsx" || fileType === "xlsm" || fileType === "ods";
+  const keepsFormula = keepsFormulas(fileType);
   // Formulas read from the file are written back even where the syntax check would doubt them.
   const trusted = lazy(() => fileFormulas(sheet));
   for (let r = 0; r < sheet.cells.length; r++) {
@@ -1871,6 +1895,7 @@ function applyFormulas(
         continue;
       }
       const v = engine.value(si, r, c);
+      if (engine.isStored(si, r, c)) storedOut.push([si, r, c]);
       let cell: XLSX.CellObject;
       if (v instanceof Formula.XlErr) {
         const code = Formula.ERRCODES[v.code];
@@ -1966,6 +1991,7 @@ function serializeDelimitedModel(model: Model): SerializeResult {
     model.booleans ?? [],
     (keys) => `Cell(s) ${cellList(keys)} hold true/false values, which the .${model.fileType} file holds as TRUE and FALSE, as Excel writes them.`,
   );
+  const stale = cellNote(model.storedWritten ?? [], (keys) => staleNote(keys, model.fileType));
   let mixed = !!format.mixedUtf8;
   let bytes = encodeText(text, encoding, format.bom, format.strayBytes, mixed);
   // The open stops looking for UTF-8 characters early; when an edit needs one, look in the whole file.
@@ -1988,7 +2014,8 @@ function serializeDelimitedModel(model: Model): SerializeResult {
       sheetWarning,
       formulaTextWarning,
       rereadWarning: reread?.text(reread.keys),
-      cellNotes: { formulaText, bool, reread },
+      staleWarning: stale?.text(stale.keys),
+      cellNotes: { formulaText, bool, reread, stale },
     };
   }
   const utf8 = encodeText(text, "utf-8", format.bom);
@@ -2004,7 +2031,8 @@ function serializeDelimitedModel(model: Model): SerializeResult {
     bytes: utf8,
     sheetWarning,
     formulaTextWarning,
-    cellNotes: { formulaText, bool },
+    staleWarning: stale?.text(stale.keys),
+    cellNotes: { formulaText, bool, stale },
     encoding: "utf-8",
     encodingWarning:
       `This file was read as ${ENCODING_NAMES[encoding]}, which cannot store the characters in cell(s) ${cellList(refs)}. ` +
@@ -2109,6 +2137,7 @@ export function serializeModel(model: Model): SerializeResult {
   const textErrors: string[] = [];
   const errorFormulas: string[] = [];
   const retypedText: string[] = [];
+  const staleCells: string[] = [];
   const notes = () => {
     const from = model.delimited?.delimiter === "\t" ? "tsv" : "csv";
     const cellNotes = {
@@ -2125,6 +2154,7 @@ export function serializeModel(model: Model): SerializeResult {
       }),
       formula: cellNote(invalid, invalidFormulaNote),
       text: cellNote(truncated, truncatedNote),
+      stale: cellNote(staleCells, (keys) => staleNote(keys, model.fileType)),
       char: cellNote(broken, (keys) => brokenNote(keys, model.fileType)),
       value: cellNote(
         [...textErrors.map((r) => `${r}\u0000value`), ...errorFormulas.map((r) => `${r}\u0000formula`)],
@@ -2144,6 +2174,7 @@ export function serializeModel(model: Model): SerializeResult {
       textWarning: all(cellNotes.text),
       charWarning: all(cellNotes.char),
       valueWarning: all(cellNotes.value),
+      staleWarning: all(cellNotes.stale),
     };
   };
   // A restored backup that lost track of moved cells: their original types are not known (see KeptCells).
@@ -2156,7 +2187,7 @@ export function serializeModel(model: Model): SerializeResult {
   const source = model.xlsx;
   if (source && source.fileType === model.fileType) {
     try {
-      const bytes = patchPackage(model, source, invalid, truncated);
+      const bytes = patchPackage(model, source, invalid, truncated, staleCells);
       if (model.sheets.some((sh) => sh.moves?.length)) lineBreaksLost();
       return { bytes, ...notes() };
     } catch (err) {
@@ -2168,10 +2199,11 @@ export function serializeModel(model: Model): SerializeResult {
         `Sheet Editor cannot keep the original formatting of this workbook (${err.message}), ` +
         `so saving rebuilds it from its cell values. ${rewriteNote(model.fileType)}` +
         lost;
-      return { bytes: rewriteWorkbook(model, invalid, truncated, broken, textErrors, errorFormulas, retypedText), warning, ...notes() };
+      staleCells.length = 0;
+      return { bytes: rewriteWorkbook(model, invalid, truncated, broken, textErrors, errorFormulas, retypedText, staleCells), warning, ...notes() };
     }
   }
-  const bytes = rewriteWorkbook(model, invalid, truncated, broken, textErrors, errorFormulas, retypedText);
+  const bytes = rewriteWorkbook(model, invalid, truncated, broken, textErrors, errorFormulas, retypedText, staleCells);
   lineBreaksLost();
   // A workbook always loses its formatting here; a file made from a CSV or .mat has none to lose.
   const warning = model.convertedFrom
@@ -2302,7 +2334,7 @@ function invalidFormulaNote(refs: string[]): string | undefined {
  * original bytes when nothing changed. Throws XlsxPatchError when the
  * original package cannot be patched safely.
  */
-function patchPackage(model: Model, source: XlsxSource, invalid: string[], truncated: string[]): Uint8Array {
+function patchPackage(model: Model, source: XlsxSource, invalid: string[], truncated: string[], staleCells: string[]): Uint8Array {
   // A layout the reader dropped (a name in it too long, see MAX_PART_NAME) comes with no sheet
   // names: then the sheets are counted against the ones opened, and any change rebuilds below.
   const dropped = source.layoutError !== undefined && source.sheetNames.length === 0;
@@ -2319,6 +2351,7 @@ function patchPackage(model: Model, source: XlsxSource, invalid: string[], trunc
 
   const engine = lazy(() => engineOf(model));
   const updates: CellUpdate[] = [];
+  const storedOut: [number, number, number][] = [];
   const sheetCount = Math.max(model.sheets.length, source.snapshot.length);
   for (let si = 0; si < sheetCount; si++) {
     const before = source.snapshot[si] ?? [];
@@ -2334,13 +2367,16 @@ function patchPackage(model: Model, source: XlsxSource, invalid: string[], trunc
         const refused = refusedFormula(text, trusted);
         if (refused) invalid.push(ref());
         const kept = clampText(text, ref, truncated);
-        updates.push({ sheet: si, row: r, col: c, content: cellContent(kept, si, r, c, engine, refused), text: kept });
+        const content = cellContent(kept, si, r, c, engine, refused);
+        if (content.kind === "formula" && engine().isStored(si, r, c)) storedOut.push([si, r, c]);
+        updates.push({ sheet: si, row: r, col: c, content, text: kept });
       }
     }
   }
   if (updates.length === 0) return source.bytes;
 
   if (source.layoutError !== undefined) throw new XlsxPatchError(source.layoutError);
+  for (const [si, r, c] of staleStored(model, engine(), storedOut)) staleCells.push(`${model.sheets[si].name}!${XLSX.utils.encode_cell({ r, c })}`);
   return patchXlsx({
     bytes: source.bytes,
     workbookPart: source.workbookPart,
@@ -2348,6 +2384,107 @@ function patchPackage(model: Model, source: XlsxSource, invalid: string[], trunc
     formulas: source.formulas,
     updates,
   });
+}
+
+/** True for the workbook formats that keep a formula with its result (.xls and .xlsb keep the result only). */
+function keepsFormulas(fileType: FileType): boolean {
+  return fileType === "xlsx" || fileType === "xlsm" || fileType === "ods";
+}
+
+/** The cells of each sheet as opened (see Model.openedCells), or undefined when they are not known. */
+function openedCellsOf(model: Model): string[][][] | undefined {
+  return model.openedCells ?? (model.xlsx && model.xlsx.snapshot.length > 0 ? model.xlsx.snapshot : undefined);
+}
+
+/** Cells a staleness check may look at, at most, for one save: past it, the rest count as out of date. */
+const STALE_LOOKS = 20_000_000;
+/** Formulas deep that the check follows, at most: deeper, a formula counts as out of date. */
+const STALE_DEPTH = 1000;
+
+/**
+ * Of the formula cells `written` ([sheet, row, col]) that a save writes with the result the file
+ * stored, the ones that may be out of date: each reads a cell changed since the file was opened,
+ * directly or through the formulas it reads. A sheet whose rows or columns moved counts as changed
+ * throughout; a formula whose cells cannot be told from its text (a defined name, INDIRECT, OFFSET)
+ * as reading a changed cell when any cell changed. Without the cells as opened, none is listed.
+ */
+function staleStored(model: Model, engine: FormulaEngine, written: [number, number, number][]): [number, number, number][] {
+  const opened = openedCellsOf(model);
+  if (!opened || written.length === 0) return [];
+  // Per sheet: all (rows or columns moved, or a sheet not there when opened), or the changed cells as [row, col] pairs.
+  const changes: { all: boolean; cells: number[] }[] = [];
+  const changesOf = (si: number): { all: boolean; cells: number[] } => {
+    let ch = changes[si];
+    if (ch) return ch;
+    const sheet = model.sheets[si];
+    const before = opened[si];
+    ch = { all: false, cells: [] };
+    if (!sheet) return (changes[si] = ch);
+    if (!before || (sheet.moves?.length ?? 0) > 0) ch.all = true;
+    else {
+      const rows = Math.max(sheet.cells.length, before.length);
+      for (let r = 0; r < rows; r++) {
+        const a = sheet.cells[r] ?? [];
+        const b = before[r] ?? [];
+        if (a === b) continue;
+        const cols = Math.max(a.length, b.length);
+        for (let c = 0; c < cols; c++) if ((a[c] ?? "") !== (b[c] ?? "")) ch.cells.push(r, c);
+      }
+    }
+    return (changes[si] = ch);
+  };
+  if (!model.sheets.some((_, si) => changesOf(si).all || changesOf(si).cells.length > 0)) return [];
+  const known = new Map<number, boolean>();
+  const onPath = new Set<number>();
+  let looks = STALE_LOOKS;
+  // cut: a formula on the path was met again (a circular reference), so a false found under it is not kept.
+  let cut = false;
+  const stale = (si: number, r: number, c: number, depth: number): boolean => {
+    const key = (si * 1048576 + r) * 16384 + c;
+    const was = known.get(key);
+    if (was !== undefined) return was;
+    if (onPath.has(key)) {
+      cut = true;
+      return false;
+    }
+    if (depth > STALE_DEPTH) return true;
+    const refs = engine.refsOf(si, r, c);
+    if (refs === null) return true;
+    onPath.add(key);
+    const cutBefore = cut;
+    cut = false;
+    let out = false;
+    for (const [ti, r1, c1, r2, c2] of refs) {
+      const ch = changesOf(ti);
+      if (ch.all) out = true;
+      for (let k = 0; k < ch.cells.length && !out; k += 2) if (ch.cells[k] >= r1 && ch.cells[k] <= r2 && ch.cells[k + 1] >= c1 && ch.cells[k + 1] <= c2) out = true;
+      const rows = model.sheets[ti]?.cells ?? [];
+      for (let rr = r1; rr <= r2 && rr < rows.length && !out; rr++) {
+        const row = rows[rr];
+        for (let cc = c1; cc <= c2 && cc < (row?.length ?? 0) && !out; cc++) {
+          if (--looks < 0) out = true;
+          else if (Formula.isFormula(row[cc]) && stale(ti, rr, cc, depth + 1)) out = true;
+        }
+      }
+      if (out) break;
+    }
+    onPath.delete(key);
+    if (out || !cut) known.set(key, out);
+    cut = cutBefore || cut;
+    return out;
+  };
+  return written.filter(([si, r, c]) => stale(si, r, c, 0));
+}
+
+/** The note for formula cells saved with the result the file stored (keys: their cells; see staleStored). */
+function staleNote(keys: string[], fileType: FileType): string | undefined {
+  if (keys.length === 0) return undefined;
+  const first = `${refOf(keys[0])}${keys.length > 1 ? ` and ${keys.length - 1} more` : ""}`;
+  return keepsFormulas(fileType)
+    ? `Sheet Editor saved ${keys.length} formula result(s) as the file stored them, as it cannot work those formulas out here, ` +
+        `though cells they read have changed since the file was opened: ${first}. Such a result may be out of date until a spreadsheet program works the formula out again.`
+    : `Sheet Editor saved ${keys.length} formula result(s) as the file stored them, as it cannot work those formulas out here: ${first}. ` +
+        `A .${fileType} file keeps no formula, so each value stays as saved, even after the cells its formula read change.`;
 }
 
 function lazy<T>(make: () => T): () => T {
@@ -2438,10 +2575,12 @@ function rewriteWorkbook(
   textErrors: string[],
   errorFormulas: string[] = [],
   retypedText: string[] = [],
+  staleCells: string[] = [],
 ): Uint8Array {
   const wb = XLSX.utils.book_new();
   const used = new Set<string>();
   const engine = engineOf(model);
+  const storedOut: [number, number, number][] = [];
   const packaged = model.fileType === "xlsx" || model.fileType === "xlsm";
   const fromText = !!model.delimited;
   model.sheets.forEach((sheet, si) => {
@@ -2481,7 +2620,7 @@ function rewriteWorkbook(
       },
     );
     const ws = XLSX.utils.aoa_to_sheet(rows, { dense: true });
-    applyFormulas(ws, sheet, si, engine, model.fileType, invalid, textNotFormulas(sheet), errorFormulas);
+    applyFormulas(ws, sheet, si, engine, model.fileType, invalid, textNotFormulas(sheet), errorFormulas, storedOut);
     // A formula's number result keeps the date format its cell had.
     eachKeptFormula(sheet, (r, c, format) => {
       const cell = ws["!data"]![r]?.[c];
@@ -2495,6 +2634,9 @@ function rewriteWorkbook(
   // Kept date serials count from 1904 in such a workbook.
   if (model.date1904) props.WBProps = { date1904: true };
   if (props.Names || props.WBProps) wb.Workbook = props;
+  // The stored results written that may be out of date: in a format that keeps no formula, all of them.
+  const stale = keepsFormulas(model.fileType) ? staleStored(model, engine, storedOut) : storedOut;
+  for (const [si, r, c] of stale) staleCells.push(`${model.sheets[si].name}!${XLSX.utils.encode_cell({ r, c })}`);
   const out = new Uint8Array(XLSX.write(wb, { type: "array", bookType: model.fileType as XLSX.BookType }));
   // The results written are the engine's, and the stored ones of formulas it cannot work out:
   // Excel works every formula out again when it opens the file, as after a patch.
@@ -2605,10 +2747,17 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
     const cut = model.sheets.some((s) => s.truncated !== undefined);
     const stored = cut ? storedFallback(model) : undefined;
     const unstored: string[] = [];
+    // The cells written with the result the file stored: a .csv/.tsv keeps no formula (see staleNote).
+    const storedWritten: string[] = [];
     const valueOf = (raw: string, ri: number, ci: number) => {
-      if (!stored) return engine().value(si, ri, ci);
+      if (!stored) {
+        const v = engine().value(si, ri, ci);
+        if (engine().isStored(si, ri, ci)) storedWritten.push(`${chosen.name}!${XLSX.utils.encode_cell({ r: ri, c: ci })}`);
+        return v;
+      }
       const v = stored(si, ri, ci, raw);
       if (v === undefined) unstored.push(XLSX.utils.encode_cell({ r: ri, c: ci }));
+      else storedWritten.push(`${chosen.name}!${XLSX.utils.encode_cell({ r: ri, c: ci })}`);
       return v;
     };
     const cells = chosen.cells.map((row, ri) =>
@@ -2647,6 +2796,7 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
       oneOf: others.length > 0 ? { index: si, name: chosen.name, others, noun } : undefined,
       runnable,
       booleans,
+      storedWritten,
     };
   }
   // Another format never patches the original package; the save warns that the rewrite drops formatting.
@@ -2658,7 +2808,9 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
   // A .csv saved as .tsv (or back) holds its "=x" cells as text too, which the other program may run.
   const text = target === "csv" || target === "tsv";
   const runnable = text ? runnableCells(model.sheets[0]?.cells ?? []) : undefined;
-  return { ...model, fileType: target as FileType, mat: undefined, xlsx: undefined, opened: undefined, convertedFrom, delimited, bare, ...(text ? { runnable } : {}) };
+  // The cells as opened go with it, so its save can tell which stored results read cells changed since.
+  const openedCells = openedCellsOf(model);
+  return { ...model, fileType: target as FileType, mat: undefined, xlsx: undefined, opened: undefined, openedCells, convertedFrom, delimited, bare, ...(text ? { runnable } : {}) };
 }
 
 /** The cells, by address, whose text spreadsheet programs run as a formula when they read it from a .csv or .tsv. */

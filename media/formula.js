@@ -1555,6 +1555,32 @@
       isStored: (si, r, c) => { top(si, r, c); return stored.size > 0 && stored.has(cellKey(si, r, c)); },
       // How often each speed-up answered (for tests).
       stats: () => ({ ...hits, slots, memos: memo.size, cycleReads, widest }),
+      // The cells the formula in a cell reads, as written ([sheet, r1, c1, r2, c2], each range to its
+      // sheet's used area; another formula's reads are not followed): [] for a cell without one, null
+      // when they cannot be told from its text (a name, INDIRECT or OFFSET, text that cannot be read).
+      refsOf: (si, r, c) => {
+        const rw = rawAt(si, r, c);
+        if (!isFormula(rw)) return [];
+        let ast = asts.get(rw);
+        if (!ast) { try { ast = parse(rw.slice(1)); } catch (e) { return null; } }
+        const out = [];
+        const todo = [ast];
+        while (todo.length > 0) {
+          const n = todo.pop();
+          if (n.k === 'name' || n.k === 'unsup') return null;
+          if (n.k === 'ref') {
+            if (cellLikeName(n)) return null;
+            const ti = sheetIndex(n.sheet, si);
+            if (ti < 0) continue;
+            const r2 = n.r2 === -1 ? Math.max(0, usedRows(ti) - 1) : n.r2;
+            out.push([ti, n.r1, n.c1, Math.min(r2, Math.max(0, usedRows(ti) - 1)), Math.min(n.c2, Math.max(0, usedCols(ti) - 1))]);
+          } else if (n.k === 'fn') {
+            if (n.name === 'INDIRECT' || n.name === 'OFFSET') return null;
+            for (const x of n.args) todo.push(x);
+          } else { if (n.a) todo.push(n.a); if (n.b) todo.push(n.b); }
+        }
+        return out;
+      },
       // True when the cell shows the stored result (or #NAME?) as its formula is too large to work out here.
       tooLarge: (si, r, c) => { top(si, r, c); return large.size > 0 && large.has(cellKey(si, r, c)); },
       isFormula,
