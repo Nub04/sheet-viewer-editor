@@ -369,10 +369,13 @@
   // and what it read cannot be kept for the next call (see fast): each call walks again. The cells
   // such walks read, over one engine (one pass over the workbook), are counted, each read once: the
   // reads of an outermost walk (with the walks inside it) that met such a cell. Past CYCLEREADS, a
-  // walk stops at its next read when its own cell's work met such a cell, a walk stops where it meets
-  // a cell being worked out, and one whose ranges hold a cell being worked out stops before it reads;
-  // its formula shows the stored result. A cell in no circle is never stopped by it. Which cells of a
-  // circle are stopped depends on the order the cells are asked for in, unlike MAXREADS.
+  // walk stops at its next read when its cell is in a circle (see lowMet), a walk stops where it meets
+  // a cell being worked out, and one with a range it reads whole that holds a cell being worked out
+  // stops at its first read of that range (see memoized); its formula shows the stored result. A cell
+  // in no circle is not stopped by it, but for one case: a call whose criterion or value to look for
+  // is a cell inside that range is stopped at that read; when that cell holds an error, the call
+  // would have ended there without reading the range, so it was in no circle. Which cells of a circle are stopped depends on the order the cells are
+  // asked for in, unlike MAXREADS.
   const CYCLEREADS = 10000000;
   const DEEPTREE = {};
   // The levels ev() goes down to work out the tree n: a run of one level's operators (A1+A2+A3) is a
