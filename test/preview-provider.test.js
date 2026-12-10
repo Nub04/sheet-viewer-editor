@@ -330,6 +330,30 @@ test("a failed Open shows the archive's error cleaned: a member's name with line
   assert.ok([...message].length <= 300, `${[...message].length} characters`);
 });
 
+test("Open refuses an entry over 512 MB before 7-Zip is run for it", { skip: process.platform === "win32" && "the stand-in 7-Zip is a shell script" }, async () => {
+  const dir = fs.mkdtempSync(path.join(tmpRoot, "7z-big-"));
+  const bin = path.join(dir, "bin");
+  fs.mkdirSync(bin);
+  const log = path.join(dir, "calls.log");
+  const listing = ["Path = t.7z", "Type = 7z", "", "----------", "Path = big.bin", "Size = 629145600", "Packed Size = 10", ""].join("\n");
+  fs.writeFileSync(path.join(dir, "listing.txt"), listing);
+  fs.writeFileSync(path.join(bin, "7z"), `#!/bin/sh\necho "$*" >> '${log}'\ncase "$1" in\n  i) exit 0 ;;\n  l) cat '${path.join(dir, "listing.txt")}' ;;\n  e) printf abc ;;\nesac\n`, { mode: 0o755 });
+  const archive = path.join(dir, "t.7z");
+  fs.writeFileSync(archive, "7z stand-in");
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${oldPath}`;
+  try {
+    const { send } = await openPanel(archive);
+    await send({ type: "ready" });
+    notices.length = 0;
+    await send({ type: "openEntry", path: "big.bin" });
+    assert.deepEqual(notices, [["error", "big.bin cannot be opened: it unpacks to more than 512 MB."]]);
+    assert.ok(!fs.readFileSync(log, "utf8").split("\n").some((l) => l.startsWith("e ")), "7-Zip is not run to read it");
+  } finally {
+    process.env.PATH = oldPath;
+  }
+});
+
 test("Extract of a folder selection writes the selected files", async () => {
   const zip = writeZip("c.zip", {
     "folder\\inner\\a.txt": strToU8("A"),

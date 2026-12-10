@@ -511,6 +511,32 @@ async function withStandIn7z(bBytes, fn, { banner = false } = {}) {
 
 const standIn = { skip: process.platform === "win32" && "the stand-in 7-Zip is a shell script" };
 
+test("Open and the preview read a .7z entry held to the per-entry limit, and the listing to 128 MB", standIn, async () => {
+  await withStandIn7z(3, async (file, caps) => {
+    const cp = require("child_process");
+    const execFile = cp.execFile;
+    const lists = [];
+    cp.execFile = (cmd, args, opts, cb) => {
+      if (args[0] === "l") lists.push(opts.maxBuffer);
+      return execFile(cmd, args, opts, cb);
+    };
+    try {
+      const a = await openArchive("7z", file, async () => new Uint8Array());
+      assert.equal((await a.list()).length, 3);
+      assert.equal(Buffer.from(await a.read("a.txt")).toString(), "abc");
+      assert.deepEqual(caps, [512 * 1024 * 1024]);
+      assert.deepEqual(lists, [128 * 1024 * 1024]);
+    } finally {
+      cp.execFile = execFile;
+    }
+  });
+  // An entry that gives more than the limit (its listed size was wrong) fails to read, and says why.
+  await withStandIn7z(5000, async (file) => {
+    const a = await openArchive("7z", file, async () => new Uint8Array(), { entryBytes: 4096, totalBytes: 1 << 20 });
+    await assert.rejects(a.read("b.bin"), /^Error: b\.bin unpacks to more than .* MB, too large to read here\.$/);
+  });
+});
+
 test("Extract from a .7z holds each 7-Zip process, a batch too, to the most one file may take", standIn, async () => {
   await withStandIn7z(3, async (file, caps) => {
     const a = await openArchive("7z", file, async () => new Uint8Array());

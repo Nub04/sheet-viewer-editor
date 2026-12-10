@@ -474,6 +474,10 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
     const entry = await this.findEntry(archive, entryPath);
     const segments = safeSegments(entryPath);
     if (!segments || entry.dir || entry.special) throw new Error(`${shownPath(entryPath)} cannot be opened.`);
+    // As for Extract: an entry past the per-entry limit is not read (7-Zip or bsdtar would be run for it).
+    if (entry.size > ZIP_BUDGET.entryBytes) {
+      throw new Error(`${shownPath(entryPath)} cannot be opened: it unpacks to more than ${countText(ZIP_BUDGET.entryBytes / (1024 * 1024))} MB.`);
+    }
     const key = createHash("sha1").update(archiveUri.toString()).digest("hex").slice(0, 12);
     const target = vscode.Uri.joinPath(this.cacheRoot(), key, ...segments);
     await vscode.workspace.fs.writeFile(target, await archive.read(entryPath));

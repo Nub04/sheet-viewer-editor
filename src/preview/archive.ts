@@ -390,8 +390,15 @@ const BATCH_CAP_FLOOR = 1024 * 1024;
 /** The code of execFile's error for a process that wrote more than its maxBuffer. */
 const OUTPUT_TOO_LARGE = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
 
-/** Run a tool and collect stdout; the error message is the last stderr line. */
-function run(cmd: string, args: string[], maxBuffer = 1 << 30): Promise<Buffer> {
+/**
+ * The most a 7-Zip or bsdtar listing may write. 7-Zip's list took 171 bytes an entry for names
+ * of about 16 characters, so this holds about 750,000 such entries; a longer listing is refused,
+ * not held (it was up to 1 GB).
+ */
+const LIST_MAX_BYTES = 128 * 1024 * 1024;
+
+/** Run a tool and collect stdout, at most `maxBuffer` bytes; the error message is the last stderr line. */
+function run(cmd: string, args: string[], maxBuffer: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, { encoding: "buffer", maxBuffer, timeout: 120_000, windowsHide: true }, (err, stdout, stderr) => {
       if (err) {
@@ -411,6 +418,29 @@ async function available(cmd: string, args: string[]): Promise<boolean> {
     return true;
   } catch (err: any) {
     return err.code !== "ENOENT";
+  }
+}
+
+/** A listing by 7-Zip or bsdtar, refused past LIST_MAX_BYTES. */
+async function listing(cmd: string, args: string[]): Promise<string> {
+  try {
+    return (await run(cmd, args, LIST_MAX_BYTES)).toString("utf8");
+  } catch (err) {
+    if ((err as { code?: unknown })?.code !== OUTPUT_TOO_LARGE) throw err;
+    throw new Error(`This archive's list of entries is longer than ${LIST_MAX_BYTES / 1024 / 1024} MB, too long to show here.`);
+  }
+}
+
+/**
+ * One entry copied out by 7-Zip or bsdtar, at most `limit` bytes (the per-entry limit, 512 MB):
+ * past it the tool is stopped and the read fails, keeping the code readOrSkip looks for.
+ */
+async function member(path: string, cmd: string, args: string[], limit: number): Promise<Buffer> {
+  try {
+    return await run(cmd, args, limit);
+  } catch (err) {
+    if ((err as { code?: unknown })?.code !== OUTPUT_TOO_LARGE) throw err;
+    throw Object.assign(new Error(`${shownPath(path)} unpacks to more than ${limit / 1024 / 1024} MB, too large to read here.`), { code: OUTPUT_TOO_LARGE });
   }
 }
 
@@ -457,7 +487,7 @@ function parseBsdtarList(text: string): ArchiveEntry[] {
 }
 
 class SevenZipArchive extends BaseArchive {
-  /** Extract copies each entry out of 7-Zip's output: as for a zip, at most 512 MB each (see ZIP_BUDGET). Open and the preview read as before. */
+  /** Each entry is copied out of 7-Zip's output: as for a zip, at most 512 MB each (see ZIP_BUDGET). */
   protected readonly memberLimit: number;
   constructor(
     private bin: string,
@@ -469,14 +499,11 @@ class SevenZipArchive extends BaseArchive {
     this.memberLimit = budget.entryBytes;
   }
   protected async listEntries() {
-    return parse7zList((await run(this.bin, ["l", "-slt", "--", this.file])).toString("utf8"));
+    return parse7zList(await listing(this.bin, ["l", "-slt", "--", this.file]));
   }
+  /** An entry that gives more than its limit (its listed size was wrong) fails, not holds more. */
   async read(path: string) {
-    return run(this.bin, ["e", "-so", "-spd", "--", this.file, path]);
-  }
-  /** For Extract: an entry that gives more than its limit (its listed size was wrong) fails, not holds more. */
-  protected readOne(path: string) {
-    return run(this.bin, ["e", "-so", "-spd", "--", this.file, path], this.memberLimit);
+    return member(path, this.bin, ["e", "-so", "-spd", "--", this.file, path], this.memberLimit);
   }
 
   /**
@@ -551,14 +578,11 @@ class BsdtarArchive extends BaseArchive {
     this.memberLimit = budget.entryBytes;
   }
   protected async listEntries() {
-    return parseBsdtarList((await run("bsdtar", ["-tvf", this.file])).toString("utf8"));
+    return parseBsdtarList(await listing("bsdtar", ["-tvf", this.file]));
   }
+  /** Held to memberLimit, as for 7-Zip. */
   async read(path: string) {
-    return run("bsdtar", ["-xOf", this.file, "--", literal(path)]);
-  }
-  /** For Extract: held to memberLimit, as for 7-Zip. */
-  protected readOne(path: string) {
-    return run("bsdtar", ["-xOf", this.file, "--", literal(path)], this.memberLimit);
+    return member(path, "bsdtar", ["-xOf", this.file, "--", literal(path)], this.memberLimit);
   }
 }
 
