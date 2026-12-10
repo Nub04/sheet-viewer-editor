@@ -558,12 +558,20 @@ test("every list in the reader's answer counts against the answer's size, named 
     lineBreaksLost: true,
   };
   const answer = wb.readerAnswer({ reply: serialize({ model, strings: [] }) }, 256);
-  const back = wb.receivedModel(answer.sent, new Uint8Array(4));
-  assert.deepEqual(Object.keys(back).sort(), ["date1904", "fileType", "lineBreaksLost", "names", "sheets"]);
+  const bytes = new Uint8Array(4);
+  const back = wb.receivedModel(answer.sent, bytes);
+  // opened: the bytes the host itself sent to the reader (an .xls is backed up from them), added by
+  // the host, never taken from the reader's answer (see the refusals below).
+  assert.deepEqual(Object.keys(back).sort(), ["date1904", "fileType", "lineBreaksLost", "names", "opened", "sheets"]);
+  assert.equal(back.opened.bytes, bytes);
+  assert.equal(back.opened.fileType, "xls");
   assert.deepEqual(Object.keys(back.sheets[0]).sort(), ["cells", "editable", "fc", "name"]);
   assert.deepEqual(back.names, [{ Name: "n", Ref: "S!A1", Sheet: 0 }]);
   for (const odd of [
     { ...model, keptLost: true },
+    { ...model, opened: { fileType: "xls", bytes: new Uint8Array(4) } },
+    { ...model, openedCells: [[["a"]]] },
+    { ...model, openedLost: true },
     { ...model, convertedFrom: "csv" },
     { ...model, runnable: ["A1"] },
     { ...model, sheets: [sheet({ moves: [{ kind: "row", at: 0, count: 1 }], shifts: 1 })] },
