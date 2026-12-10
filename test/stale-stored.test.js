@@ -252,3 +252,40 @@ test("rows moved: every stored result on the sheet counts, even one whose cells 
   assert.equal(m.sheets[0].cells[0][1], "=FOOBAR(A1)");
   assert.deepEqual(wb.serializeModel(wb.retarget(m, "xlsm")).cellNotes.stale.keys, ["S!B1"]);
 });
+
+test("a restored backup in the older form (a save of the edited file): every cell counts as changed since the file was opened", async () => {
+  const sp = require("./helpers/sheet-provider");
+  const fs = require("fs");
+  sp.resetFake();
+  const ods = new Uint8Array(XLSX.write(XLSX.read(book(ROWS), { type: "array", cellFormula: true }), { type: "array", bookType: "ods" }));
+  // The older form: the edited workbook saved as it is (A1 100), with no copy of the file as opened.
+  const m = opened(ods, "ods");
+  m.sheets[0].cells[0][0] = "100";
+  const old = path.join(sp.tmp, "old-form.backup");
+  fs.writeFileSync(old, wb.serializeModel(m).bytes);
+  const file = path.join(sp.tmp, "old-form.ods");
+  fs.writeFileSync(file, ods);
+  const s = await sp.open(undefined, "old-form.ods", { file, backupId: sp.Uri.file(old).toString() });
+  assert.equal(s.doc.model.sheets[0].cells[0][0], "100");
+  assert.equal(s.doc.model.openedLost, true);
+  await s.save();
+  const told = sp.fake.warnings.filter((w) => /formula result\(s\) as the file stored them/.test(w.message));
+  assert.equal(told.length, 1);
+  assert.match(told[0].message, /saved 3 formula result\(s\) .*: S!B1 and 2 more\./);
+  s.close();
+  // A backup in this version's form holds the file as opened: only what changed counts.
+  const t = await sp.open(ods, "new-form.ods");
+  await t.edit(0, 0, 0, "100");
+  const dest = sp.Uri.file(path.join(sp.tmp, "new-form.backup"));
+  const backup = await t.provider.backupCustomDocument(t.doc, { destination: dest });
+  t.close();
+  sp.resetFake();
+  const u = await sp.open(undefined, "new-form.ods", { file: t.file, backupId: backup.id });
+  assert.equal(u.doc.model.openedLost, undefined);
+  await u.save();
+  const again = sp.fake.warnings.filter((w) => /formula result\(s\) as the file stored them/.test(w.message));
+  assert.match(again[0].message, /saved 2 formula result\(s\) .*: S!B1 and 1 more\./);
+  u.close();
+  await backup.delete();
+  sp.resetFake();
+});

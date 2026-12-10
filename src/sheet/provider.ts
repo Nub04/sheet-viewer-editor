@@ -356,6 +356,8 @@ export class SheetDocument implements vscode.CustomDocument {
       cancelled?.dispose();
     }
     if (!model || unread) return SheetDocument.unreadDocument(uri, unread!, hashOf(bytes));
+    // A backup in an older form is a save of the edited workbook: its cells are not the file's as opened.
+    if (restored && !workbook().isBackupForm(bytes)) model.openedLost = true;
     const doc = new SheetDocument(uri, model);
     doc.checked = doc.changes;
     if (restored) {

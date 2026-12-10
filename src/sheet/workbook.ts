@@ -191,6 +191,12 @@ export interface Model {
    * changed since (see staleStored).
    */
   openedCells?: string[][][];
+  /**
+   * Set when the cells as opened are not the file's: a hot-exit backup in an older form (a save
+   * of the edited workbook, without the file as opened) was restored. Every cell then counts as
+   * changed since the file was opened (see staleStored).
+   */
+  openedLost?: boolean;
   /** Set by retarget() for a .csv/.tsv: the cells written with the result the file stored (see staleNote). */
   storedWritten?: string[];
   /** Set by retarget() when an opened workbook is saved as another workbook type. */
@@ -1324,6 +1330,11 @@ export function backupBytes(model: Model): Uint8Array {
   return out;
 }
 
+/** Whether `bytes` are a backup in this version's form (see backupBytes), which holds the file as it was opened. */
+export function isBackupForm(bytes: Uint8Array): boolean {
+  return startsWith(bytes, BACKUP_MAGIC) || startsWith(bytes, CSV_BACKUP_MAGIC);
+}
+
 /**
  * The saved grid and the file of an .xlsx/.xlsm/.ods/.xls/.xlsb backup; undefined for bytes that
  * are not one, such as a backup an earlier version wrote as a normal save of the file.
@@ -2452,8 +2463,8 @@ function lowerBound(a: number[], x: number): number {
  * Of the formula cells `written` ([sheet, row, col]) that a save writes with the result the file
  * stored, the ones that may be out of date (stale): each reads a cell changed since the file was
  * opened, directly or through the formulas it reads, however long the chain. A sheet whose rows
- * or columns moved, or whose cells as opened are not known (a sheet added since), counts as
- * changed throughout; a formula
+ * or columns moved, or whose cells as opened are not known (a sheet added since, or a backup that
+ * does not hold the file as opened: see Model.openedLost), counts as changed throughout; a formula
  * whose cells cannot be told from its text (a defined name, INDIRECT, OFFSET) as reading a changed
  * cell when any cell changed. Formulas that read each other in a circle, with no changed cell
  * among what they read, are not stale. Without the cells as opened, none is listed.
@@ -2481,7 +2492,7 @@ export function staleStored(
     const before = opened[si];
     ch = { all: false, cells: cellIndex() };
     if (!sheet) return (changes[si] = ch);
-    if (!before || (sheet.moves?.length ?? 0) > 0) ch.all = true;
+    if (!before || model.openedLost || (sheet.moves?.length ?? 0) > 0) ch.all = true;
     else {
       const rows = Math.max(sheet.cells.length, before.length);
       for (let r = 0; r < rows; r++) {
