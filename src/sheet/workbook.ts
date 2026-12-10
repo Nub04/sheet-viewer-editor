@@ -1282,8 +1282,9 @@ export function backupBytes(model: Model): Uint8Array {
     // Defined names are saved too: a row or column move adjusts them, and the package still holds the old ones.
     // The moves too: they say where each cell the rewrite keeps (see KeptCells) is now.
     // And what was cut (see readOnlyReason), so a restore keeps the workbook read-only whatever a later read gives.
+    // And the stored results where the formulas are now (fc, null for none): the read's are where they were opened.
     JSON.stringify({
-      sheets: model.sheets.map((s) => ({ cells: s.cells, shifts: s.shifts ?? 0, moves: s.moves ?? [], ...(s.truncated !== undefined && { truncated: s.truncated }) })),
+      sheets: model.sheets.map((s) => ({ cells: s.cells, shifts: s.shifts ?? 0, moves: s.moves ?? [], fc: s.fc ?? null, ...(s.truncated !== undefined && { truncated: s.truncated }) })),
       names: model.names,
       ...(model.namesCut !== undefined && { namesCut: model.namesCut }),
     }),
@@ -1344,6 +1345,16 @@ export class BackupRefused extends Error {
   }
 }
 
+/** Stored results as a backup holds them (see Sheet.fc): an object of "row:col" to [formula, value]. */
+function isStoredResults(fc: unknown): fc is Record<string, [string, unknown]> {
+  if (fc === null || typeof fc !== "object" || Array.isArray(fc)) return false;
+  for (const [key, v] of Object.entries(fc)) {
+    if (!/^\d+:\d+$/.test(key) || !Array.isArray(v) || v.length !== 2 || typeof v[0] !== "string") return false;
+    if (v[1] !== null && typeof v[1] === "object") return false;
+  }
+  return true;
+}
+
 export function restoredBackup(model: Model, saved: unknown): Model {
   const savedSheets = (saved as { sheets?: unknown })?.sheets;
   if (!Array.isArray(savedSheets) || savedSheets.length !== model.sheets.length) {
@@ -1352,6 +1363,11 @@ export function restoredBackup(model: Model, saved: unknown): Model {
   savedSheets.forEach((entry: { cells?: unknown; shifts?: unknown; moves?: unknown; truncated?: unknown }, i) => {
     if (!isGrid(entry?.cells)) throw new Error("This Sheet Editor backup is damaged and cannot be restored.");
     const sheet = model.sheets[i];
+    // The stored results as the backup has them, each [formula, value] at its "row:col"; a backup
+    // without them (before 0.5.6) keeps the read's.
+    const fc = (entry as { fc?: unknown }).fc;
+    if (fc === null) sheet.fc = undefined;
+    else if (isStoredResults(fc)) sheet.fc = fc;
     const recorded = typeof entry.truncated === "string" ? entry.truncated : undefined;
     const cells = entry.cells;
     if (sheet.truncated !== undefined) {

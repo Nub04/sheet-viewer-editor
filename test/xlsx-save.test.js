@@ -557,6 +557,47 @@ test("taking an .ods, .xls or .xlsb backup works out no formula", () => {
   assert.equal(engines, 1, "one engine, the save's");
 });
 
+test("a backup after rows or columns move keeps each stored result with its formula: values and marks", async () => {
+  // C2 and D2 are formulas the engine cannot work out (an intersection, an unknown function): they
+  // show the file's results, 42 and 7, marked.
+  const book = (type) => {
+    const ws = XLSX.utils.aoa_to_sheet([["x", "y"], [1, 2, { t: "n", v: 42, f: "B3 B5" }, { t: "n", v: 7, f: "FOOBAR(A1)" }]]);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "S");
+    return new Uint8Array(XLSX.write(wb, { type: "array", bookType: type }));
+  };
+  const Formula = require(path.join(path.dirname(h.workbookFile), "formula.js"));
+  const shown = (model) => {
+    const e = h.workbook.engineOf(model);
+    const out = [];
+    model.sheets[0].cells.forEach((row, r) => row.forEach((raw, c) => {
+      if (typeof raw === "string" && raw[0] === "=") out.push(`${r}:${c} ${raw} ${Formula.display(e.value(0, r, c))}${e.isStored(0, r, c) ? " stored" : ""}`);
+    }));
+    return out;
+  };
+  const moves = {
+    "row inserted": { type: "structural", sheet: 0, op: "addRow", index: 0 },
+    "column inserted": { type: "structural", sheet: 0, op: "addCol", index: 0 },
+    "row deleted": { type: "structural", sheet: 0, op: "delRow", index: 0 },
+  };
+  for (const type of ["ods", "xlsx"]) {
+    for (const [name, move] of Object.entries(moves)) {
+      const s = await h.open(book(type), `moved.${type}`);
+      await s.send(move);
+      const live = shown(s.doc.model);
+      assert.equal(live.filter((t) => t.endsWith(" stored")).length, 2, `${type} ${name}: ${live}`);
+      assert.deepEqual(shown(readModel(h.workbook.backupBytes(s.doc.model), type)), live, `${type} ${name}`);
+      s.close();
+    }
+  }
+  // A backup whose stored results are not [formula, value] pairs is restored without them.
+  const model = readModel(book("ods"), "ods");
+  const parts = h.workbook.backupParts(h.workbook.backupBytes(model), "ods");
+  parts.saved.sheets[0].fc = { "1:2": "B3 B5" };
+  const restored = h.workbook.restoredBackup(readModel(book("ods"), "ods"), parts.saved);
+  assert.deepEqual(restored.sheets[0].fc, readModel(book("ods"), "ods").sheets[0].fc);
+});
+
 test("a cut sheet stays cut through an .ods backup, and a backup written as a plain .ods still opens", () => {
   const model = readModel(otherBook("ods"), "ods");
   model.sheets[0].truncated = "Shows 1 row of 9.";
