@@ -231,9 +231,9 @@ test("past its limit the check stops: what it has not answered is counted as not
   const m = opened(chain(1200));
   m.sheets[0].cells[0][6] = "x";
   const e = wb.engineOf(m);
-  // F1's check takes some 2,400 steps (each formula of the chain, and the range it reads).
-  assert.deepEqual(wb.staleStored(m, e, [[0, 0, 5]], 100), { stale: [], unchecked: [[0, 0, 5]] });
-  assert.deepEqual(wb.staleStored(m, e, [[0, 0, 5]], 100000), { stale: [], unchecked: [] });
+  // No formula reads G1: that is known at once, with no walk, whatever the limit.
+  assert.deepEqual(wb.staleStored(m, e, [[0, 0, 5]], 100), { stale: [], unchecked: [] });
+  // E1 changed: F1's check takes some 2,400 steps (each formula of the chain, and the range it reads).
   m.sheets[0].cells[0][4] = "=2";
   assert.deepEqual(wb.staleStored(m, e, [[0, 0, 5]], 100), { stale: [], unchecked: [[0, 0, 5]] });
   assert.deepEqual(wb.staleStored(m, e, [[0, 0, 5]], 100000), { stale: [[0, 0, 5]], unchecked: [] });

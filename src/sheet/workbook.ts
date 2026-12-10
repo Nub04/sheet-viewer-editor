@@ -2486,6 +2486,20 @@ export function staleLeft(
     return v;
   };
   const maybe = left.filter(mayShow);
+  // The formulas that read a changed cell, followed forward from the changed cells: those of
+  // `written` and `maybe` among them are stale when they show their stored result.
+  const reading = formulasReadingChanged(model, engine);
+  if (reading !== null) {
+    const stale: [number, number, number][] = [];
+    const unchecked: [number, number, number][] = [];
+    for (const cell of [...written, ...maybe]) {
+      if (!reading.has(keyOfCell(...cell))) continue;
+      const v = shows(cell);
+      if (v === true) stale.push(cell);
+      else if (v === null) unchecked.push(cell);
+    }
+    return { stale, unchecked };
+  }
   // A first walk of a tenth of the steps. When it runs out (many formulas that read formulas, most of
   // them worked out here), those found within the budget not to show their stored result are left
   // out, and it walks again with all the steps.
@@ -2533,6 +2547,106 @@ export function mayShowStored(model: Model, engine: FormulaEngine): (cell: [numb
     const refs = engine.refsOf(si, r, c);
     return refs === null || readsFormula(refs);
   };
+}
+
+const keyOfCell = (si: number, r: number, c: number) => (si * 1048576 + r) * 16384 + c;
+
+/**
+ * The formula cells (keyOfCell) that read a cell changed since the file was opened, directly or
+ * through other formulas, followed forward from the changed cells; a formula whose cells its text
+ * does not tell counts as reading one when any cell changed (as in staleStored). Null when the cells
+ * as opened are not known, a sheet counts as changed throughout, or the work would pass STALE_LOOKS
+ * steps: then the caller walks back from each formula instead (staleStored).
+ */
+function formulasReadingChanged(model: Model, engine: FormulaEngine): Set<number> | null {
+  const opened = openedCellsOf(model);
+  if (!opened || model.openedLost) return null;
+  let looks = STALE_LOOKS;
+  // Each sheet's changed cells, and its formula cells.
+  const todo: [number, number, number][] = [];
+  const formulas: [number, number, number][] = [];
+  for (let si = 0; si < model.sheets.length; si++) {
+    const sheet = model.sheets[si];
+    const before = opened[si];
+    if (!before || (sheet.moves?.length ?? 0) > 0) return null;
+    const rows = Math.max(sheet.cells.length, before.length);
+    for (let r = 0; r < rows; r++) {
+      const a = sheet.cells[r] ?? [];
+      const b = before[r] ?? [];
+      const cols = Math.max(a.length, b.length);
+      for (let c = 0; c < cols; c++) {
+        if (a !== b && (a[c] ?? "") !== (b[c] ?? "")) todo.push([si, r, c]);
+        if (Formula.isFormula(a[c])) formulas.push([si, r, c]);
+      }
+    }
+    looks -= rows;
+  }
+  const reading = new Set<number>();
+  if (todo.length === 0) return reading;
+  // What each formula reads, by sheet and column: [r1, r2, formula] for each column a range covers.
+  const readers = new Map<number, number[]>();
+  const add = (key: number, r1: number, r2: number, f: number) => {
+    let list = readers.get(key);
+    if (!list) readers.set(key, (list = []));
+    list.push(r1, r2, f);
+  };
+  for (const [si, r, c] of formulas) {
+    const f = keyOfCell(si, r, c);
+    const refs = engine.refsOf(si, r, c);
+    if (refs === null) {
+      // Reads a changed cell, as one changed.
+      if (!reading.has(f)) {
+        reading.add(f);
+        todo.push([si, r, c]);
+      }
+      continue;
+    }
+    for (const [ti, r1, c1, r2, c2] of refs) {
+      if ((looks -= c2 - c1 + 1) < 0) return null;
+      for (let cc = c1; cc <= c2; cc++) add(ti * 16384 + cc, r1, r2, f);
+    }
+  }
+  // Forward from each changed cell, then from each formula found to read one.
+  while (todo.length > 0) {
+    const [si, r, c] = todo.pop()!;
+    const list = readers.get(si * 16384 + c);
+    if (!list) continue;
+    if ((looks -= list.length / 3) < 0) return null;
+    for (let i = 0; i < list.length; i += 3) {
+      if (r < list[i] || r > list[i + 1]) continue;
+      const f = list[i + 2];
+      if (reading.has(f)) continue;
+      reading.add(f);
+      const fc = f % 16384;
+      const rest = (f - fc) / 16384;
+      todo.push([Math.floor(rest / 1048576), rest % 1048576, fc]);
+    }
+  }
+  return reading;
+}
+
+/** True when a formula of `model` reads a cell of `changed` (by sheet) itself, or its text does not tell what it reads. */
+function readsChanged(model: Model, engine: FormulaEngine, changed: (si: number) => CellIndex): boolean {
+  for (let si = 0; si < model.sheets.length; si++) {
+    const rows = model.sheets[si].cells;
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      for (let c = 0; c < row.length; c++) {
+        if (!Formula.isFormula(row[c])) continue;
+        const refs = engine.refsOf(si, r, c);
+        if (refs === null) return true;
+        for (const [ti, r1, c1, r2, c2] of refs) {
+          const ix = changed(ti);
+          for (let k = lowerBound(ix.cols, c1); k < ix.cols.length && ix.cols[k] <= c2; k++) {
+            const at = ix.rows.get(ix.cols[k])!;
+            const i = lowerBound(at, r1);
+            if (i < at.length && at[i] <= r2) return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 
 /** Cells of a sheet by column: each column's rows, in order, and the columns, in order. */
@@ -2617,6 +2731,9 @@ export function staleStored(
     return (changes[si] = ch);
   };
   if (!model.sheets.some((_, si) => changesOf(si).all || changesOf(si).cells.cols.length > 0)) return none;
+  // When no formula reads a changed cell itself (each one's cells told by its text), none reads one
+  // through others either: nothing is stale, and no walk is needed (an edit no formula reads).
+  if (!model.sheets.some((_, si) => changesOf(si).all) && !readsChanged(model, engine, (ti) => changesOf(ti).cells)) return none;
   // Per sheet: its formula cells.
   const formulas: CellIndex[] = [];
   const formulasOf = (si: number): CellIndex => {

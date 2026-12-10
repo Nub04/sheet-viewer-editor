@@ -175,6 +175,29 @@ test("8,000 running sums, worked out here, and one stored result: a walk that ru
   assert.deepEqual(wb.staleLeft(read, wb.engineOf(read), [], leftOf(read), undefined, 60000).stale, [[0, n - 1, 2]]);
 });
 
+test("growing ranges (COUNTIF(B$1:B9,\">\"&B9)) over a computed column: an edit in the last row works out the one count that reads it", () => {
+  const n = 3000;
+  const cells = [];
+  for (let r = 1; r <= n; r++) cells.push([String((r * 7919) % 100003), `=A${r}*2`, `=COUNTIF(B$1:B${r},">"&B${r})`, ""]);
+  const fc = {};
+  cells.forEach((row, r) => row.forEach((t, c) => { if (Formula.isFormula(t)) fc[`${r}:${c}`] = [t, 1]; }));
+  const model = { fileType: "xlsx", sheets: [{ name: "S", cells, editable: true, fc }], openedCells: [cells.map((row) => row.slice())] };
+  const left = [];
+  cells.forEach((row, r) => row.forEach((t, c) => { if (Formula.isFormula(t)) left.push([0, r, c]); }));
+  cells[n - 1][0] = "7";
+  const { asked, engine } = counted(model);
+  // Walked back from each count, the ranges hold 4,500,000 formula cells, and worked out, the counts
+  // read as many: past both limits, most were counted as not checked.
+  assert.deepEqual(wb.staleLeft(model, engine, [], left.filter(([, r, c]) => !(r === n - 1 && c === 1)), undefined, 60000), { stale: [], unchecked: [] });
+  assert.equal(asked.storedWithin, 1);
+  // Edited in the first row, every count reads it.
+  cells[n - 1][0] = model.openedCells[0][n - 1][0];
+  cells[0][0] = "7";
+  const all = wb.staleLeft(model, wb.engineOf(model), [], left.slice(2), 1000000, 60000);
+  assert.equal(all.stale.length, 0);
+  assert.ok(all.unchecked.length > 1000, `${all.unchecked.length}`);
+});
+
 // ------------------------------------------------------------------ the prefilter never misses one
 
 /** Every formula cell of `model`: where isStored is true, mayShowStored must be. */
