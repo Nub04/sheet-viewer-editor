@@ -95,10 +95,19 @@ test("an exact lookup over a column holding NaN finds what the walk finds", () =
 
 test("past the cap on what the indexes hold, the walk: the same values, and no more held", () => {
   const n = 2000;
-  const cells = Array.from({ length: n }, (_, r) => [String(r % 7), String(r), `=SUM(B$1:B${r + 1})`, `=COUNTIF(A$1:A$${n},A${r + 1})`, `=VLOOKUP(${r},B$1:B$${n},1,FALSE)`]);
+  const cells = Array.from({ length: n }, (_, r) => [String(r % 7), String(r), `=SUM(B$1:B${r + 1})`, `=COUNTIF(A$1:A$${n},A${r + 1})`, `=VLOOKUP(${r},B$1:B$${n},1,FALSE)`, `=MATCH(${n - 1 - r},B$1:B$${n},0)`]);
   const e = Formula.createEngine([{ name: "S", cells }], { slots: 500 });
   const w = Formula.createEngine([{ name: "S", cells }], { fast: false });
-  for (let r = 0; r < n; r++) for (const c of [2, 3, 4]) assert.equal(e.value(0, r, c), w.value(0, r, c));
+  for (let r = 0; r < n; r++) for (const c of [2, 3, 4, 5]) assert.equal(e.value(0, r, c), w.value(0, r, c), `${"CDEF"[c - 2]}${r + 1}`);
+  assert.ok(e.stats().slots <= 500, JSON.stringify(e.stats()));
+});
+
+test("an exact MATCH index that the cap cuts short is not kept: values past its end are still found", () => {
+  // The second call over B builds the index; the cap stops it at 500 of 2,000 places.
+  const n = 2000;
+  const cells = Array.from({ length: n }, (_, r) => [String(r), String(r), `=MATCH(${n - 1 - r},B$1:B$${n},0)`]);
+  const e = Formula.createEngine([{ name: "S", cells }], { slots: 500 });
+  for (let r = 0; r < 20; r++) assert.equal(e.value(0, r, 2), n - r, `C${r + 1}`);
   assert.ok(e.stats().slots <= 500, JSON.stringify(e.stats()));
 });
 

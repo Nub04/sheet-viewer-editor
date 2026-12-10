@@ -1452,10 +1452,13 @@
         if (st.done) vs = ended(st);
         else try {
           walkAll([g], rowsOf(g), colsOf(g), (i, j, st) => { st.out.push(at(g, i, j)); }, st);
+          // Kept only whole: an index cut short by the cap would miss values past its end.
           if (st.mode === 1 && circs === st.c0) {
             const L = { map: new Map(), k: 0, dead: false };
-            for (let q = 0; q < st.out.length && !L.dead; q++) lookGrow(L, q, st.out[q], circs);
-            if (!L.dead) looks.set(st.key, L);
+            const s0 = slots;
+            let whole = true;
+            for (let q = 0; q < st.out.length && whole; q++) whole = lookGrow(L, q, st.out[q], circs);
+            if (whole && !L.dead) looks.set(st.key, L); else slots = s0;
           }
           vs = end(a, st.out);
         } catch (e) { stop(a, st, e); throw e; }
