@@ -758,3 +758,36 @@ test("entries after a __proto__ entry in one batch are read, including length an
     [["100", "h"], ["__proto__", "pppp"], ["buffer", "F"], ["byteLength", "B"], ["length", "L"], ["x.txt", "x"]],
   );
 });
+
+test("Open and the preview read a .rar entry through bsdtar held to the per-entry limit", standIn, async () => {
+  // A stand-in bsdtar alone on PATH (no 7-Zip): lists a.txt and b.bin, 3 bytes each, and gives
+  // "abc" for a.txt and 5,000 bytes for b.bin (its listing was wrong).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sve-bsdtar-"));
+  const oldPath = process.env.PATH;
+  try {
+    const bin = path.join(dir, "bin");
+    fs.mkdirSync(bin);
+    const listing = ["-rw-r--r--  0 u      g           3 Jan  1 00:00 a.txt", "-rw-r--r--  0 u      g           3 Jan  1 00:00 b.bin", ""].join("\n");
+    fs.writeFileSync(path.join(dir, "listing.txt"), listing);
+    const head = ["/usr/bin/head", "/bin/head", "/usr/sbin/head"].find((p) => fs.existsSync(p));
+    const script = [
+      "#!/bin/sh",
+      'case "$1" in',
+      "  --version) exit 0 ;;",
+      `  -tvf) cat '${path.join(dir, "listing.txt")}' ;;`,
+      `  -xOf) for a in "$@"; do case "$a" in a.txt) printf abc ;; b.bin) ${head} -c 5000 /dev/zero ;; esac; done ;;`,
+      "esac",
+      "",
+    ].join("\n");
+    fs.writeFileSync(path.join(bin, "bsdtar"), script, { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, "cat"), `#!/bin/sh\nexec ${["/usr/bin/cat", "/bin/cat"].find((p) => fs.existsSync(p))} "$@"\n`, { mode: 0o755 });
+    process.env.PATH = bin;
+    const a = await openArchive("rar", path.join(dir, "t.rar"), async () => new Uint8Array(), { entryBytes: 4096, totalBytes: 1 << 20 });
+    assert.deepEqual((await a.list()).map((e) => e.path), ["a.txt", "b.bin"]);
+    assert.equal(Buffer.from(await a.read("a.txt")).toString(), "abc");
+    await assert.rejects(a.read("b.bin"), /^Error: b\.bin unpacks to more than .* MB, too large to read here\.$/);
+  } finally {
+    process.env.PATH = oldPath;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -837,6 +837,30 @@ function zeros(name, rows, cols) {
   return element(mi.MATRIX, concat([element(mi.UINT32, flags), element(mi.INT32, dims), element(mi.INT8, Buffer.from(name)), element(mi.DOUBLE, new Uint8Array(rows * cols * 8))]));
 }
 const { parseMat } = loadMatTs("src/sheet/mat.ts");
+/**
+ * The limits at 1/64 of the extension's (512 MB an element, 1,024 MB a file; 20,000,000 cells a
+ * variable, 20,000,000 cells and 2,097,152 rows all of them), so the tests hold little.
+ */
+const SMALL = { elementBytes: 8 * 1024 * 1024, fileBytes: 16 * 1024 * 1024, sheetCells: 312_500, cells: 312_500, rows: 32_768 };
+
+test("the .mat limits the extension reads with", () => {
+  const limits = loadMatTs("src/sheet/limits.ts");
+  assert.deepEqual(
+    [limits.MAX_MAT_ELEMENT_BYTES, limits.MAX_MAT_FILE_INFLATE_BYTES, limits.MAX_SHEET_CELLS, limits.MAX_WORKBOOK_CELLS, limits.MAX_WORKBOOK_ROWS],
+    [512 * 1024 * 1024, 1024 * 1024 * 1024, 20_000_000, 20_000_000, 2_097_152],
+  );
+  // With the extension's limits: a variable that says it has 20,000,001 cells (its data is not
+  // there; it is not read) is past what the grid shows.
+  const flags = new Uint8Array(8);
+  new DataView(flags.buffer).setUint32(0, CLASSES.double.cls, true);
+  const dims = new Uint8Array(8);
+  new DataView(dims.buffer).setInt32(0, 1, true);
+  new DataView(dims.buffer).setInt32(4, 20_000_001, true);
+  const big = element(mi.MATRIX, concat([element(mi.UINT32, flags), element(mi.INT32, dims), element(mi.INT8, Buffer.from("b")), element(mi.DOUBLE, new Uint8Array(0))]));
+  const [b] = parseMat(file(big)).variables;
+  assert.equal(b.editable, false);
+  assert.match(b.note, /^1×20000001 double array, more than the 20,000,000 cells the grid shows, shown read-only/);
+});
 
 test("a variable with a size below 0 is shown read-only, with no cells, and kept as it is", () => {
   const el = matrix("neg", "double", [[1, 2]], { patch: () => {} });
@@ -852,39 +876,39 @@ test("a variable with a size below 0 is shown read-only, with no cells, and kept
 });
 
 test("all the variables of a file together show at most 20,000,000 cells: the rest are read-only and kept", () => {
-  // 1,000 x 20,000 zeros: 20,000,000 cells, all a file may show, in 160 KB of zlib.
-  const big = compressed(zeros("big", 1000, 20000));
+  // 100 x 3,125 zeros: 312,500 cells, all a file may show at the tests' scale (see SMALL).
+  const big = compressed(zeros("big", 100, 3125));
   const small = matrix("small", "double", [[1], [2]]);
-  const [b, s] = parseMat(file(big, small)).variables;
+  const [b, s] = parseMat(file(big, small), SMALL).variables;
   assert.equal(b.editable, true);
-  assert.equal(b.data.length, 1000);
+  assert.equal(b.data.length, 100);
   assert.equal(s.editable, false);
   assert.deepEqual(s.data, []);
-  assert.match(s.note, /20,000,000 cells and 2,097,152 rows/);
+  assert.match(s.note, /312,500 cells and 32,768 rows/);
   assert.ok(same(s.raw, small));
 });
 
 test("all the variables of a file together show at most 2,097,152 rows, however few their cells", () => {
-  // Two columns of 1,100,000 zeros: 2,200,000 rows, far under 20,000,000 cells.
-  const first = compressed(zeros("first", 1_100_000, 1));
-  const second = compressed(zeros("second", 1_100_000, 1));
-  const [a, b] = parseMat(file(first, second)).variables;
+  // Two columns of 17,000 zeros: 34,000 rows, far under 312,500 cells (see SMALL).
+  const first = compressed(zeros("first", 17_000, 1));
+  const second = compressed(zeros("second", 17_000, 1));
+  const [a, b] = parseMat(file(first, second), SMALL).variables;
   assert.equal(a.editable, true);
-  assert.equal(a.data.length, 1_100_000);
+  assert.equal(a.data.length, 17_000);
   assert.equal(b.editable, false);
   assert.deepEqual(b.data, []);
-  assert.match(b.note, /20,000,000 cells and 2,097,152 rows/);
+  assert.match(b.note, /312,500 cells and 32,768 rows/);
 });
 
 test("a char array's cells count toward the cells all the variables of a file may show", () => {
-  // 1,000 rows of 20,000 characters: 20,000,000 cells, as many as a file may show.
-  const text = charMatrix("text", Array.from({ length: 1000 }, () => "a".repeat(20000)));
+  // 100 rows of 3,125 characters: 312,500 cells, as many as a file may show (see SMALL).
+  const text = charMatrix("text", Array.from({ length: 100 }, () => "a".repeat(3125)));
   const small = matrix("small", "double", [[1], [2]]);
-  const [t, s] = parseMat(file(compressed(text), small)).variables;
+  const [t, s] = parseMat(file(compressed(text), small), SMALL).variables;
   assert.equal(t.editable, true);
-  assert.equal(t.data.length, 1000);
+  assert.equal(t.data.length, 100);
   assert.equal(s.editable, false);
-  assert.match(s.note, /20,000,000 cells and 2,097,152 rows/);
+  assert.match(s.note, /312,500 cells and 32,768 rows/);
 });
 
 /** A double matrix element with the given sizes, name and no data past what the sizes need (zeros). */
@@ -922,15 +946,17 @@ test("a variable of more than 32 dimensions is not read, and a note shows only t
   assert.match(parseMat(file(neg)).variables[0].note, /size below 0 \(1×1×1×1×… \(6 dimensions\)\)/);
 });
 
-test("the compressed elements of one file unpack to at most 1,024 MB together; the rest are kept unread", () => {
-  // 17 elements of 1 x 8,388,608 zeros: 64 MB and a few bytes each, 1,088 MB in all, in about 1 MB of zlib.
-  const one = compressed(zeros("z", 1, 8_388_608));
-  const vars = parseMat(file(...Array(17).fill(one))).variables;
+test("the compressed elements of one file unpack to at most what the file may (1,024 MB); the rest are kept unread", () => {
+  // 17 elements of 1 x 131,072 zeros: 1 MB and a few bytes each, 17 MB in all.
+  const one = compressed(zeros("z", 1, 131_072));
+  const vars = parseMat(file(...Array(17).fill(one)), SMALL).variables;
   const refused = vars.map((v, i) => [i, v.name === "(unreadable)"]).filter(([, u]) => u).map(([i]) => i);
   assert.deepEqual(refused, [15, 16]);
-  assert.match(vars[15].note, /unpack to more than 1,024 MB together/);
-  assert.match(vars[16].note, /unpack to more than 1,024 MB together/);
+  assert.match(vars[15].note, /unpack to more than 16 MB together/);
+  assert.match(vars[16].note, /unpack to more than 16 MB together/);
   assert.ok(same(vars[16].raw, one));
+  // With the extension's limits all 17 are read.
+  assert.ok(parseMat(file(...Array(17).fill(one))).variables.every((v) => v.name === "z"));
 });
 
 test("Save As .csv of a .mat says that text starting with = may run as a formula", async () => {
@@ -972,28 +998,28 @@ async function compressedZeros(name, n) {
   return el;
 }
 
-test("a compressed element past 512 MB is charged 512 MB: the elements after it are still read", async () => {
-  const big = await compressedZeros("big", 512 * 1024 * 1024 / 8 + 1);
+test("a compressed element past what one may unpack to (512 MB) is charged that: the elements after it are still read", async () => {
+  const big = await compressedZeros("big", 8 * 1024 * 1024 / 8 + 1);
   const small = compressed(matrix("s", "double", [[1, 2]]));
-  const vars = parseMat(file(big, small, small)).variables;
+  const vars = parseMat(file(big, small, small), SMALL).variables;
   assert.equal(vars[0].name, "(unreadable)");
-  assert.match(vars[0].note, /more than 512 MB/);
+  assert.match(vars[0].note, /more than 8 MB/);
   assert.deepEqual(vars.slice(1).map((v) => [v.name, v.editable]), [["s", true], ["s", true]]);
 });
 
 test("a compressed element that fails after unpacking is charged for it too: bad checksums and cut-short streams", () => {
-  // 16 elements of 64 MB of zeros (about 65 KB of zlib) that fail at their end, then a good one.
-  const one = compressed(zeros("z", 1, 8_388_608));
+  // 16 elements of 1 MB of zeros (about 1 KB of zlib) that fail at their end, then a good one.
+  const one = compressed(zeros("z", 1, 131_072));
   const badSum = Uint8Array.from(one);
   badSum[badSum.length - 1] ^= 0xff;
   const cut = Uint8Array.from(one.subarray(0, one.length - 6));
   new DataView(cut.buffer).setUint32(4, cut.length - 8, true);
   const good = compressed(matrix("s", "double", [[1, 2]]));
   for (const [name, bad] of [["bad checksum", badSum], ["cut short", cut]]) {
-    const vars = parseMat(file(...Array(16).fill(bad), good)).variables;
+    const vars = parseMat(file(...Array(16).fill(bad), good), SMALL).variables;
     assert.ok(vars.slice(0, 16).every((v) => v.name === "(unreadable)"), name);
     assert.equal(vars[16].name, "(unreadable)", name);
-    assert.match(vars[16].note, /unpack to more than 1,024 MB together/, name);
+    assert.match(vars[16].note, /unpack to more than 16 MB together/, name);
     assert.ok(same(vars[16].raw, good), name);
   }
 });

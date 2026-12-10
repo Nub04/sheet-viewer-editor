@@ -232,6 +232,7 @@ function readInt32s(view: DataView, off: number, count: number, le: boolean): nu
 interface Shown {
   cells: number;
   rows: number;
+  limits: MatLimits;
 }
 
 /**
@@ -299,14 +300,15 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
 
   // One string per element (one per row of a char array, as long as the row): a matrix
   // too big for the grid stays read-only and is kept as it is.
-  if (rows * cols > MAX_SHEET_CELLS) {
-    v.note = `${rows}×${cols} ${className} array, more than the ${countText(MAX_SHEET_CELLS)} cells the grid shows, shown read-only`;
+  const { sheetCells, cells: fileCells, rows: fileRows } = shown.limits;
+  if (rows * cols > sheetCells) {
+    v.note = `${rows}×${cols} ${className} array, more than the ${countText(sheetCells)} cells the grid shows, shown read-only`;
     return v;
   }
 
   // All the variables of a file together show what all the sheets of a workbook may.
-  if (shown.cells + rows * cols > MAX_WORKBOOK_CELLS || shown.rows + rows > MAX_WORKBOOK_ROWS) {
-    v.note = `${rows}×${cols} ${className} array, past the ${countText(MAX_WORKBOOK_CELLS)} cells and ${countText(MAX_WORKBOOK_ROWS)} rows the grid shows for all the variables of a file, shown read-only`;
+  if (shown.cells + rows * cols > fileCells || shown.rows + rows > fileRows) {
+    v.note = `${rows}×${cols} ${className} array, past the ${countText(fileCells)} cells and ${countText(fileRows)} rows the grid shows for all the variables of a file, shown read-only`;
     return v;
   }
 
@@ -393,7 +395,27 @@ function isHdf5At(bytes: Uint8Array, off: number): boolean {
   );
 }
 
-export function parseMat(bytes: Uint8Array): MatFile {
+/**
+ * What a file's variables may take: how much a compressed element, and a file's together, may
+ * unpack to, and the cells of one variable, and the cells and rows of all of them, the grid
+ * shows. Tests pass smaller ones.
+ */
+export interface MatLimits {
+  elementBytes: number;
+  fileBytes: number;
+  sheetCells: number;
+  cells: number;
+  rows: number;
+}
+const MAT_LIMITS: MatLimits = {
+  elementBytes: MAX_MAT_ELEMENT_BYTES,
+  fileBytes: MAX_MAT_FILE_INFLATE_BYTES,
+  sheetCells: MAX_SHEET_CELLS,
+  cells: MAX_WORKBOOK_CELLS,
+  rows: MAX_WORKBOOK_ROWS,
+};
+
+export function parseMat(bytes: Uint8Array, limits: MatLimits = MAT_LIMITS): MatFile {
   const text = headerText(bytes);
   if (text.startsWith("MATLAB 7.3") || isHdf5At(bytes, 0) || isHdf5At(bytes, 512)) {
     throw new Error(
@@ -410,8 +432,8 @@ export function parseMat(bytes: Uint8Array): MatFile {
   const header = bytes.slice(0, 128);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const variables: MatVariable[] = [];
-  const shown: Shown = { cells: 0, rows: 0 };
-  const inflate: InflateBudget = { left: MAX_MAT_FILE_INFLATE_BYTES };
+  const shown: Shown = { cells: 0, rows: 0, limits };
+  const inflate: InflateBudget = { left: limits.fileBytes, limits };
   let off = 128;
   while (off + 8 <= bytes.length) {
     let tag: Tag;
@@ -432,19 +454,20 @@ export function parseMat(bytes: Uint8Array): MatFile {
 }
 
 class ElementTooLarge extends Error {
-  constructor() {
-    super(`A compressed element unpacks to more than ${MAX_MAT_ELEMENT_BYTES / 1024 / 1024} MB`);
+  constructor(elementBytes: number) {
+    super(`A compressed element unpacks to more than ${countText(elementBytes / 1024 / 1024)} MB`);
   }
 }
 
 /** What the compressed elements of a file may still unpack to (see MAX_MAT_FILE_INFLATE_BYTES). */
 interface InflateBudget {
   left: number;
+  limits: MatLimits;
 }
 
 class FileInflateSpent extends Error {
-  constructor() {
-    super(`The compressed elements of this file unpack to more than ${countText(MAX_MAT_FILE_INFLATE_BYTES / 1024 / 1024)} MB together`);
+  constructor(fileBytes: number) {
+    super(`The compressed elements of this file unpack to more than ${countText(fileBytes / 1024 / 1024)} MB together`);
   }
 }
 
@@ -457,15 +480,16 @@ class FileInflateSpent extends Error {
  * cut-short stream) is charged what it could have unpacked first.
  */
 function inflateElement(compressed: Uint8Array, budget?: InflateBudget): Uint8Array {
-  const cap = budget ? Math.min(MAX_MAT_ELEMENT_BYTES, budget.left) : MAX_MAT_ELEMENT_BYTES;
-  if (cap <= 0) throw new FileInflateSpent();
+  const { elementBytes, fileBytes } = budget ? budget.limits : MAT_LIMITS;
+  const cap = budget ? Math.min(elementBytes, budget.left) : elementBytes;
+  if (cap <= 0) throw new FileInflateSpent(fileBytes);
   let out: Uint8Array;
   try {
     out = inflateSync(compressed, { maxOutputLength: cap });
   } catch (err) {
     if ((err as { code?: unknown })?.code === "ERR_BUFFER_TOO_LARGE") {
       if (budget) budget.left -= cap;
-      throw cap < MAX_MAT_ELEMENT_BYTES ? new FileInflateSpent() : new ElementTooLarge();
+      throw cap < elementBytes ? new FileInflateSpent(fileBytes) : new ElementTooLarge(elementBytes);
     }
     // A stream that fails (damaged, or cut short) may have unpacked as much as deflate gives, about
     // 1,032 bytes a byte, first: it is charged that, up to the cap.
