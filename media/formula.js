@@ -876,11 +876,23 @@
     // Whether a range argument of a call (a reference to more than one cell) holds a cell being
     // worked out or held (see top).
     function rangesHoldBusy(a, si) {
+      const many = busy.size + held.size;
       for (const n of a) {
         if (n.k !== 'ref' || n.single || cellLikeName(n)) continue;
         const ti = sheetIndex(n.sheet, si);
         if (ti < 0) continue;
         const r2 = n.r2 === -1 ? Math.max(0, usedRows(ti) - 1) : n.r2;
+        // The cells being worked out are few against most ranges, and a range is small against a long
+        // chain of them: whichever is fewer is looked through.
+        const g = { si: ti, r1: n.r1, c1: n.c1, r2, c2: n.c2 };
+        const [h, w] = boxOf(g, rowsOf(g), colsOf(g));
+        if (h * w < many) {
+          for (let r = n.r1; r < n.r1 + h; r++) for (let c = n.c1; c < n.c1 + w; c++) {
+            const key = cellKey(ti, r, c);
+            if (busy.has(key) || held.has(key)) return true;
+          }
+          continue;
+        }
         for (const set of [busy, held]) for (const key of set) {
           const c = key % 16384, rest = (key - c) / 16384, r = rest % 1048576, ks = (rest - r) / 1048576;
           if (ks === ti && r >= n.r1 && r <= r2 && c >= n.c1 && c <= n.c2) return true;

@@ -79,3 +79,17 @@ test("the cycle budget bounds the time: 100,000 rows each counting their own col
   assert.equal(e.value(0, n - 1, 0), 5);
   assert.ok(e.stats().cycleReads < 10000000 + 1000, JSON.stringify(e.stats()));
 });
+
+test("past the cycle budget, a long chain of formulas over ranges is still worked out in time", () => {
+  // Sheet S spends the budget; sheet C: C!A_i = SUM(C!$B$1:$B$40, C!A_{i+1}), 20,000 rows.
+  const S = Array.from({ length: 400 }, () => ["=COUNT(A$1:A$400)"]);
+  const n = 20000;
+  const C = Array.from({ length: n }, (_, i) => [i === n - 1 ? "1" : `=SUM($B$1:$B$40,A${i + 2})`, i < 40 ? "1" : ""]);
+  const e = Formula.createEngine([{ name: "S", cells: S }, { name: "C", cells: C }], { cycleReads: 1000, fallback: () => 0 });
+  for (let r = 0; r < 400; r++) e.value(0, r, 0);
+  assert.ok(e.stats().cycleReads > 1000);
+  const t = Date.now();
+  for (let r = 0; r < n; r++) e.value(1, r, 0);
+  assert.ok(Date.now() - t < 3000, `${Date.now() - t} ms`);
+  assert.equal(e.value(1, 0, 0), 40 * (n - 1) + 1);
+});
