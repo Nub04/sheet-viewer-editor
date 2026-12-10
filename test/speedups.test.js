@@ -133,3 +133,25 @@ for (const [name, row] of Object.entries(shapes)) {
     }
   });
 }
+
+test("an index's map counts toward the cap: its keys and their texts; one that does not fit is let go", () => {
+  // A1:B300 hold 600 distinct texts; C1:C3 count one each (the second call makes the snapshot, the third its map).
+  const n = 300;
+  const cells = Array.from({ length: n }, (_, r) => ["t" + r, "u" + r, r < 3 ? `=COUNTIF(A$1:B$${n},"t${r + 5}")` : ""]);
+  const big = Formula.createEngine([{ name: "S", cells }], { slots: 100000 });
+  for (let r = 0; r < 3; r++) assert.equal(big.value(0, r, 2), 1);
+  // 600 places, and 600 keys of 9 words, 3 for the text and 1 for its characters at least.
+  assert.ok(big.stats().slots >= 600 + 600 * 13, JSON.stringify(big.stats()));
+  const small = Formula.createEngine([{ name: "S", cells }], { slots: 1000 });
+  for (let r = 0; r < 3; r++) assert.equal(small.value(0, r, 2), 1);
+  assert.equal(small.stats().slots, 0, JSON.stringify(small.stats()));
+});
+
+test("the memo counts its keys' characters toward its cap", () => {
+  // 200 calls, each with its own criterion of 200 characters, over A1:A40.
+  const cells = Array.from({ length: 200 }, (_, r) => [r < 40 ? "a" + r : "", `=COUNTIF(A$1:A$40,"${("k" + r).padEnd(200, "z")}")`]);
+  const e = Formula.createEngine([{ name: "S", cells }], { memoWords: 2000 });
+  for (let r = 0; r < 200; r++) assert.equal(e.value(0, r, 1), 0);
+  // A key of 200 characters or more takes 8 + 50 words: 2,000 hold 34 of them at most.
+  assert.ok(e.stats().memos <= 34, JSON.stringify(e.stats()));
+});

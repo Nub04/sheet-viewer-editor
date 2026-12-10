@@ -351,10 +351,14 @@
   const MAXDEPTH = 600, MAXTREE = 400, FIXED = 2, FNLEVELS = 3;
   // Most formulas are small, and count as LIGHT; a larger one has its own count (createEngine's heavy).
   const LIGHT = 8;
-  // The speed-ups (see createEngine's fast): ranges of fewer cells than SMALL take the walk; the
-  // prefixes and indexes hold SLOTS places at most (about 16 MB of values, and their maps); the memo
-  // keeps MEMOS calls at most.
-  const SMALL = 32, SLOTS = 2000000, MEMOS = 100000;
+  // The speed-ups (see createEngine's fast): ranges of fewer cells than SMALL take the walk. What
+  // the prefixes and indexes keep is counted in words of 8 bytes, as measured in V8: a value or a sum
+  // 1, a new key of an index's map 6 to 12 and its text a word for each 4 characters (see WORDS),
+  // another place under a key 1; together they keep SLOTS words at most (64 MB). The memo keeps
+  // MEMOS calls and MEMOWORDS words (16 MB: 8 a call, and its key's characters) at most.
+  const SMALL = 32, SLOTS = 8000000, MEMOS = 100000, MEMOWORDS = 2000000;
+  // The words a key of an index's map takes: the entry (n words), and a text key's own characters.
+  const keyWords = (n, k) => (typeof k === 'string' ? n + 3 + Math.ceil(k.length / 4) : n);
   // A formula whose ranges hold more than MAXREADS cells, each range cut to its sheet's used area
   // (see usedRows: the sheet's rows and its longest row as the model holds them, empty cells inside
   // them counted), is not worked out: the most cells a workbook holds
@@ -536,13 +540,14 @@
     // work during which any read met a busy or held cell (circs, counted in cellValue, moved).
     // opts.fast === false: none of them (for tests, which compare with the walk).
     const fast = opts.fast !== false;
-    // opts.slots: another SLOTS, for tests.
-    const slotsMax = opts.slots || SLOTS;
+    // opts.slots, opts.memoWords: another SLOTS or MEMOWORDS, for tests.
+    const slotsMax = opts.slots || SLOTS, memoMax = opts.memoWords || MEMOWORDS;
     let circs = 0;
     const hits = { memo: 0, prefix: 0, group: 0, lookup: 0 };
     const memo = new Map(), prefixes = new Map(), snaps = new Map(), looks = new Map(), seen = new Set();
-    // The places the prefixes and indexes hold, all together (a value or a sum each): past SLOTS (slotsMax), the walk.
-    let slots = 0;
+    // The words the prefixes and indexes hold, all together (see SLOTS): past slotsMax, the walk.
+    // memoWords: the memo's (see MEMOWORDS).
+    let slots = 0, memoWords = 0;
     // Cells read (cellValue calls), and those read by walks that met a cell being worked out (see CYCLEREADS).
     // widest: the most cells one formula's ranges held so far (see stats).
     // outerR0: nread when the outermost walk under way began (see memoized).
@@ -877,19 +882,19 @@
         doomed = cycleReads > cycleMax && busy.size > 0 ? rangesHoldBusy(a, si, whole) : null;
         if (doomed !== null) { doomed.lvl = lvl; doomed.walking = walking + 1; }
         const c0 = circs, l = lvl, r0 = nread;
-        const keep = () => key !== null && circs === c0 && (takenAt[l] === null || takenAt[l] === undefined) && memo.size < MEMOS;
+        const keep = () => key !== null && circs === c0 && (takenAt[l] === null || takenAt[l] === undefined) && memo.size < MEMOS && memoWords + keyWords(5, key) <= memoMax;
         let v;
         if (walking === 0) { outerR0 = r0; outerC0 = c0; }
         walking++;
         try { v = f(a, si); } catch (e) {
           walking--; doomed = d0;
           if (walking === 0 && circs !== c0) cycleReads += nread - r0;
-          if (e instanceof XlErr && keep()) memo.set(key, { v: null, err: e });
+          if (e instanceof XlErr && keep()) { memo.set(key, { v: null, err: e }); memoWords += keyWords(5, key); }
           throw e;
         }
         walking--; doomed = d0;
         if (walking === 0 && circs !== c0) cycleReads += nread - r0;
-        else if (keep()) memo.set(key, { v, err: null });
+        else if (keep()) { memo.set(key, { v, err: null }); memoWords += keyWords(5, key); }
         return v;
       };
     }
@@ -980,22 +985,29 @@
     }
     const NONE = [];
     // The places (i * w + j, in the walk's order) of snapshot S that criterion pc matches, or null (the walk).
+    // A map that does not fit in what is left of SLOTS is not made: the snapshot is let go, with its
+    // maps, and its range takes the walk from then on.
     function matchesOf(S, pc) {
+      if (S.dead) return null;
       if (pc.text !== undefined) {
         if (S.text === null) {
-          S.text = new Map();
+          const m = new Map();
+          let n = 0;
           for (let q = 0; q < S.vals.length; q++) {
             const v = S.vals[q];
             if (v === null || v === undefined) continue;
             const t = foldedText(typeof v === 'string' ? v : display(v));
-            const list = S.text.get(t);
-            if (list === undefined) S.text.set(t, [q]); else list.push(q);
+            const list = m.get(t);
+            if (list === undefined) { m.set(t, [q]); n += keyWords(9, t); } else { list.push(q); n++; }
+            if (slots + n > slotsMax) return letGo(S);
           }
+          S.text = m; S.words += n; slots += n;
         }
         return S.text.get(pc.text) || NONE;
       }
       if (S.num === null) {
-        S.num = new Map();
+        const m = new Map();
+        let n = 0;
         for (let q = 0; q < S.vals.length; q++) {
           const v = S.vals[q];
           let x;
@@ -1003,9 +1015,11 @@
           else if (typeof v === 'string' && NUMLIT.test(v.trim())) x = parseFloat(v);
           else { if (typeof v === 'boolean') S.bools = true; continue; }
           if (x !== x) continue;
-          const list = S.num.get(x);
-          if (list === undefined) S.num.set(x, [q]); else list.push(q);
+          const list = m.get(x);
+          if (list === undefined) { m.set(x, [q]); n += 9; } else { list.push(q); n++; }
+          if (slots + n > slotsMax) return letGo(S);
         }
+        S.num = m; S.words += n; slots += n;
       }
       if (pc.loose && S.bools) return null;
       return S.num.get(pc.num) || NONE;
@@ -1022,6 +1036,7 @@
       const key = g.si + ',' + g.r1 + ',' + g.c1 + ',' + h + ',' + w;
       const S = snaps.get(key);
       if (S !== undefined) {
+        if (S.dead) return;
         const pc = plainCrit(crit);
         const list = pc === null ? null : matchesOf(S, pc);
         if (list !== null) { hits.group++; st.mode = 2; st.list = list; st.w = w; st.k = 0; }
@@ -1031,10 +1046,16 @@
       if (slots + h * w > slotsMax) return;
       st.mode = 1; st.vals = new Array(h * w).fill(null); st.h = h; st.w = w; st.key = key; st.c0 = circs;
     }
+    // Snapshot S's maps would not fit (see matchesOf): S keeps nothing from now on; null.
+    function letGo(S) {
+      slots -= S.vals.length + S.words;
+      S.vals = NONE; S.text = null; S.num = null; S.dead = true; S.words = 0;
+      return null;
+    }
     // A walk in mode 1 is done: its snapshot is kept, if no read during it met a busy or held cell.
     function groupEnd(st) {
       if (st.mode !== 1 || circs !== st.c0 || slots + st.vals.length > slotsMax) return;
-      snaps.set(st.key, { vals: st.vals, text: null, num: null, bools: false });
+      snaps.set(st.key, { vals: st.vals, text: null, num: null, bools: false, dead: false, words: 0 });
       slots += st.vals.length;
       st.vals = null;
     }
@@ -1064,7 +1085,11 @@
       if (v !== null && !(v instanceof XlErr)) {
         const kk = lookKey(v);
         if (kk === undefined) { L.dead = true; return false; }
-        if (!L.map.has(kk)) { L.map.set(kk, i); slots++; }
+        if (!L.map.has(kk)) {
+          const n = keyWords(6, kk);
+          if (slots + n > slotsMax) return false;
+          L.map.set(kk, i); slots += n;
+        }
       }
       L.k = i + 1;
       return true;
