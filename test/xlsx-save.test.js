@@ -433,7 +433,9 @@ test("Save As .csv writes text that starts with = as its text, not as a formula 
   const s = await h.open(book(), "a.xlsx");
   const csv = Buffer.from(await s.saveAs("a.csv")).toString("utf8");
   assert.equal(csv.split("\n")[1], "007,12345678901234567890,=not a formula,2023-03-15,=A1 note");
-  const notes = h.fake.warnings.filter((w) => !w.modal && /formula/.test(w.message));
+  // C5 =FAKEFN(A5) is written with its stored result, which a .csv keeps as a value: that has its own note (see stale-stored.test.js).
+  const stale = /formula result\(s\) as the file stored them/;
+  const notes = h.fake.warnings.filter((w) => !w.modal && /formula/.test(w.message) && !stale.test(w.message));
   assert.equal(notes.length, 1, "one note after the save");
   assert.match(notes[0].message, /C2, E2/);
   assert.match(notes[0].message, /may (read|run) them as formulas/);
@@ -446,7 +448,7 @@ test("Save As .csv writes text that starts with = as its text, not as a formula 
   const c = await h.open(new TextEncoder().encode("=1+1,a\n"), "c.csv");
   await c.edit(0, 0, 1, "b");
   await c.saveAs("d.csv");
-  assert.equal(h.fake.warnings.filter((w) => /formula/.test(w.message)).length, 0);
+  assert.equal(h.fake.warnings.filter((w) => /formula/.test(w.message) && !stale.test(w.message)).length, 0);
 });
 
 test("Save As .tsv of a .csv, and .csv of a .tsv, says that text starting with = may run as a formula", async () => {

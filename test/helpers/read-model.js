@@ -23,6 +23,7 @@ function readInProcess(bytes, fileType) {
   const model = reader.readWorkbook(backup ? backup.packageBytes : bytes, fileType);
   // As the extension host does when the model arrives (see receivedModel).
   if (model.xlsx) model.xlsx.snapshot = wb.snapshotOf(model.sheets);
+  if (["ods", "xls", "xlsb"].includes(model.fileType) && model.sheets.some((s) => Object.keys(s.fc ?? {}).length > 0)) model.openedCells = wb.snapshotOf(model.sheets);
   return backup ? wb.restoredBackup(model, backup.saved) : model;
 }
 
