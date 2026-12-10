@@ -1023,3 +1023,31 @@ test("a compressed element that fails after unpacking is charged for it too: bad
     assert.ok(same(vars[16].raw, good), name);
   }
 });
+
+test("a file of more variables than a workbook has sheets: the first 65,534 are read, a last sheet says how many are not, and a save keeps them", async () => {
+  // 65,540 variables of one number each, named v0 to v65539.
+  const vars = Array.from({ length: 65_540 }, (_, i) => matrix(`v${i}`, "double", [[i]]));
+  const bytes = file(...vars);
+  const parsed = parseMat(bytes);
+  assert.equal(parsed.variables.length, 65_534);
+  assert.equal(parsed.unread, 6);
+  assert.ok(same(parsed.tail, concat(vars.slice(65_534))), "the variables not read are the file's last bytes, kept as they are");
+  // At the tests' scale: 5 variables at most, so 4 are read and the other 4 listed as not read.
+  const few = parseMat(file(...vars.slice(0, 8)), { ...SMALL, variables: 5 });
+  assert.deepEqual([few.variables.map((v) => v.name), few.unread], [["v0", "v1", "v2", "v3"], 4]);
+  // Exactly 5: all are read, and no sheet says otherwise.
+  assert.deepEqual([parseMat(file(...vars.slice(0, 5)), { ...SMALL, variables: 5 }).variables.length, parseMat(file(...vars.slice(0, 5)), { ...SMALL, variables: 5 }).unread], [5, 0]);
+
+  const s = await h.open(bytes, "a.mat");
+  const model = s.doc.model;
+  assert.equal(model.sheets.length, 65_535);
+  const last = model.sheets[65_534];
+  assert.equal(last.name, "(not read)");
+  assert.equal(last.editable, false);
+  assert.match(last.note, /^This file has 6 more variables, which are not read: a file shows at most 65,535 sheets here\. They are kept as they are, and saved back unchanged\.$/);
+  await s.edit(0, 0, 0, "42");
+  const saved = readMat(await s.save());
+  assert.equal(saved.length, 65_540);
+  assert.equal(saved[0].name, "v0");
+  assert.deepEqual(saved.slice(65_534).map((v) => v.name), ["v65534", "v65535", "v65536", "v65537", "v65538", "v65539"]);
+});

@@ -96,6 +96,14 @@ export const MAX_MAT_ELEMENT_BYTES = 512 * 1024 * 1024;
 export const MAX_MAT_FILE_INFLATE_BYTES = 1024 * 1024 * 1024;
 
 /**
+ * Most variables read from one .mat file: each is a sheet, and a workbook holds at most
+ * MAX_WORKBOOK_SHEETS. A file of tiny variables could otherwise hold millions, each made a sheet.
+ * With more, the first MAX_MAT_VARIABLES - 1 are read and a last sheet says how many are not; those
+ * are kept as they are, and saved back unchanged.
+ */
+export const MAX_MAT_VARIABLES = 65_535;
+
+/**
  * The heap limit, in MB, of the child process that reads a workbook with SheetJS (.xlsx,
  * .xlsm, .xlsb, .xls, .ods, and the package of an .xlsx/.xlsm backup). Its ceiling is a
  * quarter of the machine's memory, at least READ_HEAP_MIN_MB and at most READ_HEAP_MAX_MB.

@@ -3,7 +3,7 @@
 // other variable (cell, struct, object, sparse, complex, N-D) is kept as its
 // original bytes, so it survives a save untouched.
 import { inflateSync } from "zlib";
-import { MAX_MAT_ELEMENT_BYTES, MAX_MAT_FILE_INFLATE_BYTES, MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_ROWS, countText } from "./limits";
+import { MAX_MAT_ELEMENT_BYTES, MAX_MAT_FILE_INFLATE_BYTES, MAX_MAT_VARIABLES, MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_ROWS, countText } from "./limits";
 import { shownText } from "../shown";
 
 // Data types (miTYPE)
@@ -116,8 +116,13 @@ export interface MatFile {
   header: Uint8Array;
   littleEndian: boolean;
   variables: MatVariable[];
-  /** Bytes after the last element, too few to hold a tag (MATLAB writes none). Written back as they were. */
+  /**
+   * Bytes after the last element read: too few to hold a tag (MATLAB writes none), or the elements
+   * after the most variables read (see MAX_MAT_VARIABLES). Written back as they were.
+   */
   tail: Uint8Array;
+  /** How many elements the tail holds that were not read, as more than MAX_MAT_VARIABLES - 1 followed. */
+  unread: number;
 }
 
 interface Tag {
@@ -401,6 +406,8 @@ function isHdf5At(bytes: Uint8Array, off: number): boolean {
  * shows. Tests pass smaller ones.
  */
 export interface MatLimits {
+  /** Most variables read (see MAX_MAT_VARIABLES). */
+  variables?: number;
   elementBytes: number;
   fileBytes: number;
   sheetCells: number;
@@ -408,6 +415,7 @@ export interface MatLimits {
   rows: number;
 }
 const MAT_LIMITS: MatLimits = {
+  variables: MAX_MAT_VARIABLES,
   elementBytes: MAX_MAT_ELEMENT_BYTES,
   fileBytes: MAX_MAT_FILE_INFLATE_BYTES,
   sheetCells: MAX_SHEET_CELLS,
@@ -434,8 +442,17 @@ export function parseMat(bytes: Uint8Array, limits: MatLimits = MAT_LIMITS): Mat
   const variables: MatVariable[] = [];
   const shown: Shown = { cells: 0, rows: 0, limits };
   const inflate: InflateBudget = { left: limits.fileBytes, limits };
-  let off = 128;
+  const most = limits.variables ?? MAX_MAT_VARIABLES;
+  let off = 128, unread = 0;
   while (off + 8 <= bytes.length) {
+    // One sheet is left for the note, when more elements follow than fit.
+    if (variables.length === most - 1) {
+      const left = elementsFrom(view, off, littleEndian, bytes.length);
+      if (left > 1) {
+        unread = left;
+        break;
+      }
+    }
     let tag: Tag;
     try {
       tag = readTag(view, off, littleEndian);
@@ -450,7 +467,25 @@ export function parseMat(bytes: Uint8Array, limits: MatLimits = MAT_LIMITS): Mat
     off = end;
   }
   const tail = off < bytes.length ? bytes.slice(off) : new Uint8Array(0);
-  return { header, littleEndian, variables, tail };
+  return { header, littleEndian, variables, tail, unread };
+}
+
+/** How many elements start at `off` and after it, read as parseMat reads them (their tags only). */
+function elementsFrom(view: DataView, off: number, littleEndian: boolean, length: number): number {
+  let n = 0;
+  while (off + 8 <= length) {
+    let tag: Tag;
+    try {
+      tag = readTag(view, off, littleEndian);
+    } catch {
+      break;
+    }
+    n++;
+    const end = tag.type === miCOMPRESSED ? tag.dataOffset + tag.nbytes : tag.nextOffset;
+    if (end <= off) break;
+    off = end;
+  }
+  return n;
 }
 
 class ElementTooLarge extends Error {

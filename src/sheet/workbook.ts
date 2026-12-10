@@ -19,7 +19,7 @@ import {
   withFullCalcOnLoad,
 } from "./xlsxPatch";
 import { DATE_PART, ELAPSED, PLACES, SECONDS, TIME_PART, dateText } from "./dateText";
-import { MAX_DEFINED_NAMES, MAX_PART_NAME, MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_SHEETS, countText } from "./limits";
+import { MAX_DEFINED_NAMES, MAX_MAT_VARIABLES, MAX_PART_NAME, MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_SHEETS, countText } from "./limits";
 import { ReadOptions, readInChild } from "./readProcess";
 import { shownText } from "../shown";
 
@@ -1741,6 +1741,11 @@ function parseMatModel(bytes: Uint8Array): Model {
     editable: v.editable,
     note: v.note,
   }));
+  // The variables after the most read (see MAX_MAT_VARIABLES): listed as not read, on a last sheet.
+  if (file.unread > 0) {
+    const note = `This file has ${countText(file.unread)} more variables, which are not read: a file shows at most ${countText(MAX_MAT_VARIABLES)} sheets here. They are kept as they are, and saved back unchanged.`;
+    sheets.push({ name: "(not read)", cells: [[note]], editable: false, note });
+  }
   if (sheets.length === 0) {
     sheets.push({
       name: "(no variables)",
