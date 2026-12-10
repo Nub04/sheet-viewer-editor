@@ -142,3 +142,17 @@ test("a formula whose cells were asked for first (refsOf) is still held to the l
   assert.equal(e.value(0, 0, 1), 7);
   assert.equal(e.tooLarge(0, 0, 1), true);
 });
+
+test("past the cycle budget, a formula whose walk reads a chain set aside for depth, ending in a circle, is not stopped", () => {
+  // Sheet S spends the budget. On C: A1 = COUNT(B1:B3), B1 = D1, B2 1, B3 2; D_k = D_{k+1}, and the
+  // last D reads D40: a circle at the end of a chain deeper than the depth bound. A1 is in no circle.
+  const S = Array.from({ length: 200 }, () => ["=COUNT(A$1:A$200)"]);
+  for (const n of [60, 120]) {
+    const C = Array.from({ length: n }, (_, i) => [i === 0 ? "=COUNT(B1:B3)" : "", i === 0 ? "=D1" : i === 1 ? "1" : i === 2 ? "2" : "", "", i < n - 1 ? `=D${i + 2}` : "=D40"]);
+    const e = Formula.createEngine([{ name: "S", cells: S }, { name: "C", cells: C }], { cycleReads: 100, maxDepth: 40, fallback: () => 0 });
+    for (let r = 0; r < 200; r++) e.value(0, r, 0);
+    assert.ok(e.stats().cycleReads > 100);
+    assert.equal(e.value(1, 0, 0), 3, `n ${n}`);
+    assert.equal(e.tooLarge(1, 0, 0), false, `n ${n}`);
+  }
+});

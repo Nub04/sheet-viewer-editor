@@ -416,8 +416,11 @@
     // The levels of the formulas heavier than LIGHT, by tree; depth: the levels of the cells in busy.
     const heavy = new Map();
     let depth = 0;
-    // Cells worked out in a part of the chain set aside (see top()): as busy as the cells in busy.
-    const held = new Set();
+    // Cells worked out in a part of the chain set aside (see top()): as busy as the cells in busy,
+    // each with the level it is held at (see lowMet): 0 when top() holds it; just above the cell
+    // set aside (at0 + 1.5) when setAside() does, so only that cell and those below it in the
+    // deep cell's own work read it in a circle.
+    const held = new Map();
     const TOODEEP = new TooDeep();
     // opts.maxDepth: another MAXDEPTH, for tests (a small one sets cells aside every few calls).
     const maxDepth = opts.maxDepth || MAXDEPTH;
@@ -440,7 +443,8 @@
     // cell, and the states and results of its walks so far, as [key, state] pairs (see keepAll).
     let lvl = 0;
     // lowMet[l]: the lowest level of a cell being worked out that the work of the cell at level l met
-    // (0 for a held cell, below every level; Infinity for none). The cells at levels lowMet[l] to l
+    // (Infinity for none). A held cell has the level it is held at (see held): 0 when top() holds
+    // it, below every level; between the cell set aside and the deep cell when setAside() does. The cells at levels lowMet[l] to l
     // read each other in a circle, so the cell at level l is in one when lowMet[l] <= l.
     const takenAt = [], keptAt = [], keptLen = [], lowMet = [Infinity];
     // A walk's state for this cell and `key` (a function's arguments or a tree node: one per call
@@ -480,7 +484,7 @@
       // As in top(): parts[k] holds the cells left when cell k of aside (si, r, c) stopped; the first
       // part is this cell's own.
       const aside = [], parts = [];
-      const hold = () => { const path = where.path; where.path = null; const part = path.length > at0 + 1 ? path.slice(at0 + 1) : []; for (const k of part) held.add(k); parts.push(part); };
+      const hold = () => { const path = where.path; where.path = null; const part = path.length > at0 + 1 ? path.slice(at0 + 1) : []; for (const k of part) held.set(k, at0 + 1.5); parts.push(part); };
       hold();
       let si = where.si, r = where.r, c = where.c;
       try {
@@ -683,8 +687,8 @@
       if (opts.storedOnly) { const s = storedResult(si, r, c, rw, key); cache.set(key, s); return s; }
       if (busy.has(key) || (held.size > 0 && held.has(key))) {
         circs++;
-        const m = busy.get(key);
-        if ((m === undefined ? 0 : m) < lowMet[lvl]) lowMet[lvl] = m === undefined ? 0 : m;
+        const m = busy.has(key) ? busy.get(key) : held.get(key);
+        if (m < lowMet[lvl]) lowMet[lvl] = m;
         if (walking > 0 && cycleReads + (nread - outerR0) > cycleMax) throw TOOLARGE; return E(CIRC); }
       let ast = asts.get(rw);
       if (!ast) {
@@ -919,7 +923,7 @@
           }
           continue;
         }
-        for (const set of [busy.keys(), held]) for (const key of set) {
+        for (const set of [busy.keys(), held.keys()]) for (const key of set) {
           const c = key % 16384, rest = (key - c) / 16384, r = rest % 1048576, ks = (rest - r) / 1048576;
           if (ks === ti && r >= n.r1 && r <= r2 && c >= n.c1 && c <= n.c2) return g;
         }
@@ -1614,7 +1618,7 @@
             if (e !== TOODEEP) throw e;
             const path = where.path;
             where.path = null;
-            for (const k of path) held.add(k);
+            for (const k of path) held.set(k, 0);
             aside.push(si, r, c, path);
             si = where.si; r = where.r; c = where.c;
             continue;
