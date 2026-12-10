@@ -289,3 +289,24 @@ test("a restored backup in the older form (a save of the edited file): every cel
   await backup.delete();
   sp.resetFake();
 });
+
+test("save in place: formulas worked out here take none of the check's steps, so a stored result is still checked", () => {
+  // B: a running total of the B cells above, 8,000 rows (worked out here; a walk of them would take
+  // some 32,000,000 steps). C8000 = FOOBAR(A1), stored. D1, which nothing reads, changes.
+  const n = 8000;
+  const s = { D1: { t: "s", v: "x" }, "!ref": `A1:D${n}` };
+  for (let r = 1; r <= n; r++) {
+    s[`A${r}`] = { t: "n", v: 1 };
+    s[`B${r}`] = { t: "n", v: 0, f: r === 1 ? "A1" : `SUM(B$1:B${r - 1})+A${r}` };
+  }
+  s[`C${n}`] = { t: "n", v: 7, f: "FOOBAR(A1)" };
+  const bytes = sheetsBook([["S", s]]);
+  let m = opened(bytes);
+  m.sheets[0].cells[0][3] = "y";
+  let r = wb.serializeModel(m);
+  assert.equal(r.cellNotes.stale, undefined);
+  m = opened(bytes);
+  m.sheets[0].cells[0][0] = "2";
+  r = wb.serializeModel(m);
+  assert.deepEqual(r.cellNotes.stale.keys, [`S!C${n}`]);
+});

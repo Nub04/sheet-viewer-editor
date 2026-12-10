@@ -2389,8 +2389,8 @@ function patchPackage(model: Model, source: XlsxSource, invalid: string[], trunc
   if (source.layoutError !== undefined) throw new XlsxPatchError(source.layoutError);
   // A formula cell the patch leaves as it was keeps the result the file stores, which may be out of
   // date as well: those that show their stored result here, and read a changed cell, are named too.
-  // Those that show it are found first (most formulas are worked out here, and then there is
-  // nothing to follow), so only their cells are followed.
+  // Those that show it are found first, which works every such formula out; only they are then
+  // followed, so formulas worked out here take none of the check's steps.
   const left: [number, number, number][] = [];
   model.sheets.forEach((sheet, si) => {
     for (const key in sheet.fc ?? {}) {
@@ -2399,10 +2399,10 @@ function patchPackage(model: Model, source: XlsxSource, invalid: string[], trunc
       if (Formula.isFormula(text) && text === (source.snapshot[si]?.[r]?.[c] ?? "")) left.push([si, r, c]);
     }
   });
-  const found = staleStored(model, engine(), [...storedOut, ...left]);
   const shown = ([si, r, c]: [number, number, number]) => engine().isStored(si, r, c);
-  const stale = found.stale.filter(shown).sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
-  staleCells.push(...staleKeys(model, stale, found.unchecked.filter(shown).length));
+  const found = staleStored(model, engine(), [...storedOut, ...left.filter(shown)]);
+  const stale = found.stale.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+  staleCells.push(...staleKeys(model, stale, found.unchecked.length));
   return patchXlsx({
     bytes: source.bytes,
     workbookPart: source.workbookPart,
