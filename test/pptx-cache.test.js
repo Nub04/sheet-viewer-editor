@@ -305,3 +305,16 @@ test("the scan hook runs once on the deck an export reads; its result reaches li
   d.open({ key: key("scan-reject"), ext: "pptx", force: false, read: reader().read }, q);
   assert.equal(await q.ended, "done");
 });
+
+test("the cache holds its module while an export runs, and lets it go when one fails with nothing exported", posixOnly, async () => {
+  const cache = newCache("notInstalled");
+  assert.equal(cache.holding, false);
+  const a = recorder();
+  const sub = cache.open({ key: key("held"), ext: "pptx", force: false, read: reader().read }, a);
+  // Running, before any slide or manifest: held.
+  assert.equal(cache.holding, true);
+  assert.equal(await a.ended, "fail");
+  await sleep(50);
+  assert.equal(cache.holding, false);
+  sub.close();
+});
