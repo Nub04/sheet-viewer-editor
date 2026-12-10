@@ -27,7 +27,11 @@ export interface Archive {
    * and tar readers read that same copy, so its declared size bounds what they return.
    */
   entry(path: string): Promise<ArchiveEntry | undefined>;
-  read(path: string): Promise<Uint8Array>;
+  /**
+   * `limit`: the most the read may hold, for a reader that copies the entry out (7-Zip,
+   * bsdtar), below its own per-entry limit; past it the read fails (isTooLarge).
+   */
+  read(path: string, limit?: number): Promise<Uint8Array>;
   /**
    * Read many entries in as few passes over the archive as possible. `each` runs
    * for every requested file entry that exists, in archive order, except those
@@ -54,7 +58,7 @@ abstract class BaseArchive implements Archive {
   private index?: Map<string, ArchiveEntry>;
 
   protected abstract listEntries(): Promise<ArchiveEntry[]>;
-  abstract read(path: string): Promise<Uint8Array>;
+  abstract read(path: string, limit?: number): Promise<Uint8Array>;
 
   list(): Promise<ArchiveEntry[]> {
     if (!this.listing) {
@@ -406,6 +410,8 @@ const BATCH_CAP_FLOOR = 1024 * 1024;
 
 /** The code of execFile's error for a process that wrote more than its maxBuffer. */
 const OUTPUT_TOO_LARGE = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+/** True for a read that failed as the entry gives more than the read may hold. */
+export const isTooLarge = (err: unknown): boolean => (err as { code?: unknown })?.code === OUTPUT_TOO_LARGE;
 
 /**
  * The most a 7-Zip or bsdtar listing may write. 7-Zip's list took 171 bytes an entry for names
@@ -519,8 +525,8 @@ class SevenZipArchive extends BaseArchive {
     return parse7zList(await listing(this.bin, ["l", "-slt", "--", this.file]));
   }
   /** An entry that gives more than its limit (its listed size was wrong) fails, not holds more. */
-  async read(path: string) {
-    return member(path, this.bin, ["e", "-so", "-spd", "--", this.file, path], this.memberLimit);
+  async read(path: string, limit = this.memberLimit) {
+    return member(path, this.bin, ["e", "-so", "-spd", "--", this.file, path], Math.min(limit, this.memberLimit));
   }
 
   /**
@@ -598,8 +604,8 @@ class BsdtarArchive extends BaseArchive {
     return parseBsdtarList(await listing("bsdtar", ["-tvf", this.file]));
   }
   /** Held to memberLimit, as for 7-Zip. */
-  async read(path: string) {
-    return member(path, "bsdtar", ["-xOf", this.file, "--", literal(path)], this.memberLimit);
+  async read(path: string, limit = this.memberLimit) {
+    return member(path, "bsdtar", ["-xOf", this.file, "--", literal(path)], Math.min(limit, this.memberLimit));
   }
 }
 

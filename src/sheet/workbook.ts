@@ -910,7 +910,9 @@ export async function parseModel(bytes: Uint8Array, fileType: FileType, options:
   const own = parseOwnFormat(bytes, fileType);
   if (own) return own;
   const backup = backupParts(bytes, fileType);
-  const source = backup ? backup.packageBytes : bytes;
+  // A copy of the backup's file, in a buffer of its own: a view would keep the whole backup, grid
+  // JSON and all, while the file is open. (A Buffer's slice() is a view, so not that.)
+  const source = backup ? new Uint8Array(backup.packageBytes) : bytes;
   const model = receivedModel(await readInChild(source, fileType as LibraryFileType, options), source);
   return backup ? restoredBackup(model, backup.saved) : model;
 }

@@ -543,7 +543,9 @@ test("an .ods, .xls or .xlsb backup is restored through the editor with its edit
     s.close();
     const again = await h.open(undefined, `restore.${type}`, { file: s.file, backupId: backup.id });
     assert.equal(again.doc.model.sheets[0].cells[0][1], "41", type);
-    assert.deepEqual(again.doc.model.opened.bytes, s.doc.model.opened.bytes, type);
+    assert.ok(Buffer.from(again.doc.model.opened.bytes).equals(Buffer.from(s.doc.model.opened.bytes)), type);
+    // Its own copy of the file, not a view of the whole backup (grid JSON and all).
+    assert.equal(again.doc.model.opened.bytes.buffer.byteLength, again.doc.model.opened.bytes.length, type);
     again.close();
     await backup.delete();
   }

@@ -283,6 +283,39 @@ test("an entry 7-Zip writes to its output, a Node Buffer, is posted as a plain U
   }
 });
 
+test("the preview reads a .7z entry with the preview's 32 MB limit, not the 512 MB one Open has", { skip: process.platform === "win32" && "the stand-in 7-Zip is a shell script" }, async () => {
+  // Listed at 3 bytes, the entry gives 40 MB (a wrong listing).
+  const dir = fs.mkdtempSync(path.join(tmpRoot, "7z-cap-"));
+  const bin = path.join(dir, "bin");
+  fs.mkdirSync(bin);
+  const listing = ["Path = t.7z", "Type = 7z", "", "----------", "Path = a.bin", "Size = 3", "Packed Size = 3", ""].join("\n");
+  fs.writeFileSync(path.join(dir, "listing.txt"), listing);
+  fs.writeFileSync(path.join(bin, "7z"), `#!/bin/sh\ncase "$1" in\n  i) exit 0 ;;\n  l) cat '${path.join(dir, "listing.txt")}' ;;\n  e) head -c 41943040 /dev/zero ;;\nesac\n`, { mode: 0o755 });
+  const archive = path.join(dir, "t.7z");
+  fs.writeFileSync(archive, "7z stand-in");
+  const oldPath = process.env.PATH;
+  const cp = require("child_process");
+  const execFile = cp.execFile;
+  const caps = [];
+  cp.execFile = (cmd, args, opts, cb) => {
+    if (args[0] === "e") caps.push(opts.maxBuffer);
+    return execFile(cmd, args, opts, cb);
+  };
+  process.env.PATH = `${bin}${path.delimiter}${oldPath}`;
+  try {
+    const { posted, send } = await openPanel(archive);
+    await send({ type: "ready" });
+    posted.length = 0;
+    await send({ type: "entry", path: "a.bin", seq: 1 });
+    assert.equal(posted[0].view, "binary", JSON.stringify(posted[0]));
+    assert.equal(posted[0].note, "too large to preview");
+    assert.deepEqual(caps, [32 * 1024 * 1024]);
+  } finally {
+    cp.execFile = execFile;
+    process.env.PATH = oldPath;
+  }
+});
+
 test("entry replies echo the request number; a missing entry is an entry error, not a panel error", async () => {
   const zip = writeZip("a.zip", { "a.txt": strToU8("hello"), "img/b.png": new Uint8Array([137, 80, 78, 71]) });
   const { posted, send } = await openPanel(zip);

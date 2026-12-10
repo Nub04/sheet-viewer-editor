@@ -4,7 +4,7 @@
 import * as vscode from "vscode";
 import * as path from "path";
 import { createHash } from "crypto";
-import { Archive, openArchive, planExtract, retryingOpener, safeSegments, textPreview, writeEntries } from "./archive";
+import { Archive, isTooLarge, openArchive, planExtract, retryingOpener, safeSegments, textPreview, writeEntries } from "./archive";
 import { extensionOf, isObject, nonce } from "../util";
 import { ZIP_BUDGET } from "../zipGuard";
 import { MAX_POST_CHARS, countText } from "../sheet/limits";
@@ -434,8 +434,16 @@ export class PreviewProvider implements vscode.CustomReadonlyEditorProvider {
       await post({ type: "entry", path: entryPath, view: "binary", size: entry.size, note: "too large to preview" });
       return;
     }
-    const bytes = await archive.read(entryPath);
-    // The 7z and bsdtar readers may return more than the listed size (a repeated name, say).
+    // The 7z and bsdtar readers may give more than the listed size (a repeated name, a wrong
+    // listing): they hold no more than the preview shows, and stop past it.
+    let bytes: Uint8Array;
+    try {
+      bytes = await archive.read(entryPath, MAX_ENTRY_PREVIEW);
+    } catch (err) {
+      if (!isTooLarge(err)) throw err;
+      await post({ type: "entry", path: entryPath, view: "binary", size: entry.size, note: "too large to preview" });
+      return;
+    }
     if (bytes.length > MAX_ENTRY_PREVIEW) {
       await post({ type: "entry", path: entryPath, view: "binary", size: bytes.length, note: "too large to preview" });
       return;
