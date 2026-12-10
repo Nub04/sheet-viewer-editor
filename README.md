@@ -253,10 +253,11 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   Formulas that read each other in a circle through ranges share a budget of
   10,000,000 cell reads each time the grid works the workbook out. Once it is
   spent, a formula in such a circle whose range reads more shows its stored
-  result in the same way. A formula in no circle is worked out, except one
-  whose criterion or value to look for is an error in a cell inside a range it
-  reads that holds a formula of such a circle. The Apache POI test data uses at most 7
-  such reads in a workbook.
+  result in the same way. A formula is in a circle, as Excel counts one, when
+  it reads, directly or through a range or a chain of cells, a cell that reads
+  it back (Excel reports it as a circular reference). A formula in no circle
+  is always worked out, whatever the budget. The Apache POI test data uses at
+  most 7 such reads in a workbook.
 - **CSV / TSV:** every field is kept as the exact text in the file, so leading
   zeros, long IDs, `1.50`, and dates are never converted. A file saved without
   edits is byte-for-byte the same, including its BOM, line endings, and quoting.
