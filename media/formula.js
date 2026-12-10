@@ -295,6 +295,10 @@
     if (h > MAXTREE) throw new ParseError('too deep');
     return FIXED + h;
   }
+  // A cell's key in the engine's maps: one number for the sheet, row and column (at most 65,536
+  // sheets, 1,048,576 rows and 16,384 columns: 50 bits, exact in a double). A number is made and
+  // compared faster than a text such as "0:12:3", which each read built before.
+  const cellKey = (si, r, c) => (si * 1048576 + r) * 16384 + c;
   // Thrown, all the way out, by a cell that would go past MAXDEPTH: the cell is in where.
   class TooDeep {}
 
@@ -310,7 +314,101 @@
     const TOODEEP = new TooDeep();
     // opts.maxDepth: another MAXDEPTH, for tests (a small one sets cells aside every few calls).
     const maxDepth = opts.maxDepth || MAXDEPTH;
-    const where = { si: 0, r: 0, c: 0, path: null };
+    const where = { si: 0, r: 0, c: 0, w: 0, path: null };
+
+    // Walks that survive a restart (see top() and setAside()). A cell set aside by TOODEEP is worked out again from
+    // the start once the cell deeper in its chain is done; without these, each walk of a range it had
+    // begun would read its cells again, so an aggregate over n long chains read about n * n / 2 cells.
+    // A walk keeps its place and what it has added up in a state object; when TOODEEP goes through the
+    // cell, the states of its walks (and the results of the walks it had finished) are kept under the
+    // cell's key, and its next start takes them back and goes on from there. A state moves on only
+    // after every read of a position has returned, so it holds what a walk that was never stopped had
+    // at that place, and the values it was made from are all done (cached) by then. The cell is worked
+    // out again with the same cells busy and held, as top() or setAside() restarts it in the same
+    // place, so it reads the same values in the same order: the result is the same. The kept states go when the cell is
+    // done, and all of them when top() returns.
+    const resume = new Map();
+    // Per level of cells being worked out (lvl, the number in busy): the states taken back for that
+    // cell, and the states and results of its walks so far, as [key, state] pairs (see keepAll).
+    let lvl = 0;
+    const takenAt = [], keptAt = [], keptLen = [];
+    // A walk's state for this cell and `key` (a function's arguments or a tree node: one per call
+    // site, and the cell's key apart), taken back if the cell was stopped before, or undefined.
+    const take = (key) => { const m = takenAt[lvl]; if (m === null || m === undefined) return undefined; const st = m.get(key); if (st !== undefined) m.delete(key); return st; };
+    // Notes a walk's state (stopped by TOODEEP) or result (done), for keepAll if the cell is stopped.
+    const note = (key, st) => { let a = keptAt[lvl]; if (a === undefined) a = keptAt[lvl] = []; const n = keptLen[lvl]; a[n] = key; a[n + 1] = st; keptLen[lvl] = n + 2; };
+    // A walk that can stop and go on, written in each function as
+    //   const st = begin(key, init); if (st.done) return ended(st);
+    //   try { ...work on st...; return end(key, result); } catch (e) { stop(key, st, e); throw e; }
+    // (the work runs in the function's own frame: a helper that called it would add to the stack each
+    // level of a chain takes). st is taken back from a restart, or made by init; a result or an error
+    // value the walk ends with is kept for a restart too.
+    const begin = (key, init) => { const st = take(key); return st === undefined ? init() : st; };
+    const ended = (st) => { if (st.err) throw st.err; return st.value; };
+    const end = (key, v) => { note(key, { done: true, value: v }); return v; };
+    const stop = (key, st, e) => { if (e === TOODEEP) note(key, st); else if (e instanceof XlErr) note(key, { done: true, err: e }); };
+    // TOODEEP has come back to a cell in the first half of the depth, the cell at at0 in where.path
+    // (still busy). The cells between it and the deep cell (where) were left; as top() does, they are
+    // held (as busy as before, so a cycle through them is found the same way) while the deep cell is
+    // worked out from here, with half the depth or more to go. The deep cell may stop deeper again:
+    // each cell stopped at is worked out the same way, and its own chain then holds too. True when the
+    // deep cell is done (or ended in an error value, Unworked included, kept in the cache): this cell's
+    // walks then go on from where they stopped (see begin). False, with where.path the full chain
+    // again, when a deep cell cannot even start here: the TOODEEP goes on out.
+    const halfDepth = maxDepth / 2;
+    function setAside(at0) {
+      if (depth + where.w > maxDepth) return false;
+      // As in top(): parts[k] holds the cells left when cell k of aside (si, r, c) stopped; the first
+      // part is this cell's own.
+      const aside = [], parts = [];
+      const hold = () => { const path = where.path; where.path = null; const part = path.length > at0 + 1 ? path.slice(at0 + 1) : []; for (const k of part) held.add(k); parts.push(part); };
+      hold();
+      let si = where.si, r = where.r, c = where.c;
+      try {
+        for (;;) {
+          try { cellValue(si, r, c); } catch (e) {
+            if (e === TOODEEP) {
+              if (depth + where.w <= maxDepth) { aside.push(si, r, c); hold(); si = where.si; r = where.r; c = where.c; continue; }
+              // Out to a cell higher up, with every cell left on the way in its chain.
+              const path = where.path, out = path.slice(0, at0 + 1);
+              for (const part of parts) for (const k of part) out.push(k);
+              for (let i = at0 + 1; i < path.length; i++) out.push(path[i]);
+              where.path = out;
+              return false;
+            }
+            // Unworked: the cache has it; the cells above meet it again on their way down.
+            if (!(e instanceof Unsupported)) throw e;
+          }
+          // Done: the cell stopped for it goes again, its part no longer held.
+          for (const k of parts.pop()) held.delete(k);
+          if (aside.length === 0) break;
+          c = aside.pop(); r = aside.pop(); si = aside.pop();
+        }
+      } finally {
+        for (const part of parts) for (const k of part) held.delete(k);
+      }
+      // This cell's walks stopped (keptAt) go on from there on its next try.
+      const n = keptLen[lvl];
+      if (n > 0) {
+        let m = takenAt[lvl];
+        if (m === null || m === undefined) m = takenAt[lvl] = new Map();
+        const a = keptAt[lvl];
+        for (let i = 0; i < n; i += 2) { m.set(a[i], a[i + 1]); a[i] = a[i + 1] = undefined; }
+        keptLen[lvl] = 0;
+      }
+      return true;
+    }
+    // TOODEEP goes through the cell `key`: keep the states and results of its walks for its restart.
+    function keepAll(key) {
+      const n = keptLen[lvl];
+      let m = takenAt[lvl];
+      if (n === 0 && (m === null || m === undefined)) return;
+      if (m === null || m === undefined) m = new Map();
+      const a = keptAt[lvl];
+      for (let i = 0; i < n; i += 2) { m.set(a[i], a[i + 1]); a[i] = a[i + 1] = undefined; }
+      keptLen[lvl] = 0;
+      resume.set(key, m);
+    }
 
     const sheetIndex = (name, cur) => {
       if (name == null) return cur;
@@ -369,9 +467,9 @@
     const refNames = opts.refNames ? new Set(Array.from(opts.refNames, refKey)) : null;
     // True when the reference `n` may be a name spelled like a cell (see refNames): one cell, no $.
     const cellLikeName = (n) => refNames !== null && n.single === 2 && refNames.has((numToCol(n.c1) + (n.r1 + 1)).toLowerCase());
-    // The cells, "si:r:c", that show the file's stored result because they could not be worked out.
+    // The cells (cellKey) that show the file's stored result because they could not be worked out.
     const stored = new Set();
-    // `key` is the cell's "si:r:c", shared with the cache.
+    // `key` is the cell's cellKey, shared with the cache.
     function storedResult(si, r, c, rw, key) {
       const fb = opts.fallback ? opts.fallback(si, r, c, rw) : undefined;
       if (fb === undefined || fb === null) return new Unworked();
@@ -383,9 +481,10 @@
     }
 
     function cellValue(si, r, c) {
-      const key = si + ':' + r + ':' + c;
-      if (cache.has(key)) {
-        const hit = cache.get(key);
+      const key = cellKey(si, r, c);
+      // A cached value is never undefined (see below), so one lookup tells.
+      const hit = cache.get(key);
+      if (hit !== undefined) {
         // Read by another formula, a cell that cannot be worked out makes it one too.
         if (hit instanceof Unworked && busy.size > 0) throw UNSUPPORTED;
         return hit;
@@ -408,23 +507,36 @@
       }
       const w = heavy.size > 0 ? heavy.get(ast) || LIGHT : LIGHT;
       if (busy.size > 0 && depth + w > maxDepth) {
-        where.si = si; where.r = r; where.c = c; where.path = Array.from(busy);
+        where.si = si; where.r = r; where.c = c; where.w = w; where.path = Array.from(busy);
         throw TOODEEP;
       }
+      const d0 = depth, at0 = busy.size;
       busy.add(key);
       depth += w;
+      lvl++;
+      if (resume.size > 0) { const m = resume.get(key); if (m !== undefined) resume.delete(key); takenAt[lvl] = m === undefined ? null : m; }
+      else takenAt[lvl] = null;
+      keptLen[lvl] = 0;
       let v;
       let unsupported = false;
-      try {
-        v = ev(ast, si);
-        if (v && v.rng) v = scalar(v);
-      } catch (e) {
-        if (e instanceof XlErr) v = e;
-        // A RangeError is a limit of JavaScript's, not of the formula: the engine cannot work it out,
-        // and the cell shows the file's result. The stack cannot run out (MAXDEPTH, MAXNEST, MAXTREE).
-        else if (e instanceof Unsupported || e instanceof RangeError) unsupported = true;
-        else throw e;
-      } finally { busy.delete(key); depth -= w; }
+      for (;;) {
+        try {
+          v = ev(ast, si);
+          if (v && v.rng) v = scalar(v);
+        } catch (e) {
+          if (e instanceof XlErr) v = e;
+          // A RangeError is a limit of JavaScript's, not of the formula: the engine cannot work it out,
+          // and the cell shows the file's result. The stack cannot run out (MAXDEPTH, MAXNEST, MAXTREE).
+          else if (e instanceof Unsupported || e instanceof RangeError) unsupported = true;
+          // A cell in the first half of the depth works out the deep cell itself and goes again.
+          else if (e === TOODEEP && d0 <= halfDepth && setAside(at0)) continue;
+          else { if (e === TOODEEP) keepAll(key); { const n = keptLen[lvl]; if (n > 0) { const a = keptAt[lvl]; for (let i = 0; i < n; i++) a[i] = undefined; keptLen[lvl] = 0; } takenAt[lvl] = null; lvl--; busy.delete(key); depth -= w; } throw e; }
+        }
+        break;
+      }
+      // The cell is no longer being worked out. Not in a finally (one handler a level makes TOODEEP's
+      // way out of a long chain cheaper) and not in a function (no call where the stack may be full).
+      { const n = keptLen[lvl]; if (n > 0) { const a = keptAt[lvl]; for (let i = 0; i < n; i++) a[i] = undefined; keptLen[lvl] = 0; } takenAt[lvl] = null; lvl--; busy.delete(key); depth -= w; }
       if (unsupported) v = storedResult(si, r, c, rw, key);
       if (v === null || v === undefined) v = 0;
       cache.set(key, v);
@@ -452,31 +564,27 @@
     // Of a walk of rows x cols positions over the cells from (g.r1, g.c1) of g's sheet, the rows and
     // columns from that corner that can hold anything: [rows, cols].
     const boxOf = (g, rows, cols) => [Math.max(0, Math.min(rows, usedRows(g.si) - g.r1)), Math.max(0, Math.min(cols, usedCols(g.si) - g.c1))];
-    function* cellsOf(g) {
-      const [h, w] = boxOf(g, rowsOf(g), colsOf(g));
-      const si = g.si, r1 = g.r1, c1 = g.c1, rEnd = r1 + h, cEnd = c1 + w;
-      for (let r = r1; r < rEnd; r++) for (let c = c1; c < cEnd; c++) yield cellValue(si, r, c);
-    }
-    // The cells of g that cellsOf does not visit: all empty.
+    // The cells of g that a walk does not visit (past its used area): all empty.
     const unvisited = (g) => { const [h, w] = boxOf(g, rowsOf(g), colsOf(g)); return rowsOf(g) * colsOf(g) - h * w; };
     const at = (g, r, c) => cellValue(g.si, g.r1 + r, g.c1 + c);
     // A walk of rows x cols positions over several ranges at once (each read at the same offset from
     // its corner): calls visit(i, j), in row-major order, at each position where any of them can hold
     // anything, and returns how many it visited. Elsewhere every one of them is empty. A position is
     // visited for all ranges or none, so what each range's cells give is what a full walk gives.
-    function walkAll(gs, rows, cols, visit) {
+    // st.r, st.c: the place to go on from (see begin); st.seen counts the positions visited.
+    function walkAll(gs, rows, cols, visit, st) {
       const boxes = gs.map((g) => boxOf(g, rows, cols));
       let h = 0;
       for (const b of boxes) if (b[0] > h) h = b[0];
-      let seen = 0;
-      for (let i = 0; i < h; i++) {
+      for (; st.r < h; st.r++, st.c = 0) {
         let w = 0;
-        for (const b of boxes) if (b[0] > i && b[1] > w) w = b[1];
-        for (let j = 0; j < w; j++) visit(i, j);
-        seen += w;
+        for (const b of boxes) if (b[0] > st.r && b[1] > w) w = b[1];
+        for (; st.c < w; st.c++) { visit(st.r, st.c, st); st.seen++; }
       }
-      return seen;
+      return st.seen;
     }
+    const sumInit = () => ({ r: 0, c: 0, seen: 0, t: 0, n: 0 });
+    const lookInit = () => ({ i: 0, hit: -1 });
 
     function scalar(x) {
       if (x && x.rng) { if (x.r1 === x.r2 && x.c1 === x.c2) x = cellValue(x.si, x.r1, x.c1); else throw E(VALUE); }
@@ -521,9 +629,8 @@
           if (cellLikeName(n)) throw UNSUPPORTED;
           const ti = sheetIndex(n.sheet, si);
           if (ti < 0) throw E(REF);
-          const g = { rng: true, si: ti, r1: n.r1, c1: n.c1, r2: n.r2 === -1 ? Math.max(0, usedRows(ti) - 1) : n.r2, c2: n.c2 };
           if (n.single) { const v = cellValue(ti, n.r1, n.c1); if (v instanceof XlErr) throw v; return v; }
-          return g;
+          return { rng: true, si: ti, r1: n.r1, c1: n.c1, r2: n.r2 === -1 ? Math.max(0, usedRows(ti) - 1) : n.r2, c2: n.c2 };
         }
         case 'neg': return -num(ev(n.a, si));
         case 'pct': return num(ev(n.a, si)) / 100;
@@ -562,20 +669,33 @@
     }
 
     const argv = (a, si, i) => ev(a[i], si);
-    const nums = (args, si) => {
-      const out = [];
-      for (const a of args) {
+    // A walk's place: the argument (ai), and the row and column from the range's corner (r, c).
+    const walkInit = () => ({ ai: 0, r: 0, c: 0, out: [] });
+    // Each argument's values in order, a range's cells row by row inside its used area (see boxOf),
+    // given to each(st, v, a); the walk keeps its place in st (see begin).
+    function eachArg(args, si, st, each) {
+      for (; st.ai < args.length; st.ai++, st.r = 0, st.c = 0) {
+        const a = args[st.ai];
         const x = ev(a, si);
-        if (x && x.rng) { for (const v of cellsOf(x)) { if (v instanceof XlErr) throw v; if (typeof v === 'number') out.push(v); } }
-        else { if (a.k === 'empty') continue; out.push(num(x)); }
+        if (x && x.rng) {
+          const [h, w] = boxOf(x, rowsOf(x), colsOf(x));
+          for (; st.r < h; st.r++, st.c = 0) for (; st.c < w; st.c++) each(st, cellValue(x.si, x.r1 + st.r, x.c1 + st.c), null);
+        } else each(st, x, a);
       }
-      return out;
+    }
+    const numOf = (st, v, a) => {
+      if (a === null) { if (v instanceof XlErr) throw v; if (typeof v === 'number') st.out.push(v); }
+      else if (a.k !== 'empty') st.out.push(num(v));
     };
-    const items = (args, si) => { // all values, flattened, errors preserved
-      const out = [];
-      for (const a of args) { const x = ev(a, si); if (x && x.rng) for (const v of cellsOf(x)) out.push(v); else out.push(x); }
-      return out;
-    };
+    function nums(args, si, key = args) {
+      const st = begin(key, walkInit); if (st.done) return ended(st);
+      try { eachArg(args, si, st, numOf); return end(key, st.out); } catch (e) { stop(key, st, e); throw e; }
+    }
+    const itemOf = (st, v) => { st.out.push(v); };
+    function items(args, si) { // all values, flattened, errors preserved
+      const st = begin(args, walkInit); if (st.done) return ended(st);
+      try { eachArg(args, si, st, itemOf); return end(args, st.out); } catch (e) { stop(args, st, e); throw e; }
+    }
     // The texts joined with d, if the result fits.
     const joined = (texts, d) => { let n = 0; for (const t of texts) n += t.length; fits(n + Math.max(0, texts.length - 1) * d.length); return texts.join(d); };
     const opt = (a, i, d) => (a.length > i && a[i].k !== 'empty' ? true : false);
@@ -634,51 +754,75 @@
       COUNT: (a, si) => { let n = 0; for (const v of items(a, si)) if (typeof v === 'number') n++; return n; },
       COUNTA: (a, si) => items(a, si).filter((v) => v !== null && v !== '').length,
       COUNTBLANK: (a, si) => {
-        let n = 0;
-        for (const x of a) {
-          const v = ev(x, si);
-          if (v && v.rng) { for (const c of cellsOf(v)) if (c === null || c === '') n++; n += unvisited(v); }
-          else if (v === null || v === '') n++;
-        }
-        return n;
+        // st.ai: the argument; the walk of a range keeps its place in st.r, st.c.
+        const st = begin(a, sumInit); if (st.done) return ended(st);
+        try {
+          if (st.ai === undefined) st.ai = 0;
+          for (; st.ai < a.length; st.ai++, st.r = 0, st.c = 0, st.seen = 0) {
+            const v = ev(a[st.ai], si);
+            if (v && v.rng) { walkAll([v], rowsOf(v), colsOf(v), (i, j, st) => { const c = at(v, i, j); if (c === null || c === '') st.n++; }, st); st.n += unvisited(v); }
+            else if (v === null || v === '') st.n++;
+          }
+          return end(a, st.n);
+        } catch (e) { stop(a, st, e); throw e; }
       },
-      LARGE: (a, si) => { need(a, 2, 2); const v = nums([a[0]], si).sort((x, y) => y - x); const k = num(ev(a[1], si)); if (k < 1 || k > v.length) throw E(NUM); return v[k - 1]; },
-      SMALL: (a, si) => { need(a, 2, 2); const v = nums([a[0]], si).sort((x, y) => x - y); const k = num(ev(a[1], si)); if (k < 1 || k > v.length) throw E(NUM); return v[k - 1]; },
+      LARGE: (a, si) => { need(a, 2, 2); const v = nums([a[0]], si, a).sort((x, y) => y - x); const k = num(ev(a[1], si)); if (k < 1 || k > v.length) throw E(NUM); return v[k - 1]; },
+      SMALL: (a, si) => { need(a, 2, 2); const v = nums([a[0]], si, a).sort((x, y) => x - y); const k = num(ev(a[1], si)); if (k < 1 || k > v.length) throw E(NUM); return v[k - 1]; },
       SUMPRODUCT: (a, si) => {
         need(a, 1); const gs = a.map((n) => rangeOf(n, si));
         const r = rowsOf(gs[0]), c = colsOf(gs[0]);
         for (const g of gs) if (rowsOf(g) !== r || colsOf(g) !== c) throw E(VALUE);
-        let s = 0;
-        walkAll(gs, r, c, (i, j) => { let p = 1; for (const g of gs) { const v = at(g, i, j); if (v instanceof XlErr) throw v; p *= typeof v === 'number' ? v : 0; } s += p; });
-        return s;
+        const st = begin(a, sumInit); if (st.done) return ended(st);
+        try {
+          walkAll(gs, r, c, (i, j, st) => { let p = 1; for (const g of gs) { const v = at(g, i, j); if (v instanceof XlErr) throw v; p *= typeof v === 'number' ? v : 0; } st.t += p; }, st);
+          return end(a, st.t);
+        } catch (e) { stop(a, st, e); throw e; }
       },
-      COUNTIF: (a, si) => { need(a, 2, 2); const g = rangeOf(a[0], si); const p = critPred(ev(a[1], si)); let n = 0; for (const v of cellsOf(g)) if (p(v)) n++; if (p(null)) n += unvisited(g); return n; },
+      COUNTIF: (a, si) => {
+        need(a, 2, 2); const g = rangeOf(a[0], si); const p = critPred(ev(a[1], si));
+        const st = begin(a, sumInit); if (st.done) return ended(st);
+        try {
+          walkAll([g], rowsOf(g), colsOf(g), (i, j, st) => { if (p(at(g, i, j))) st.n++; }, st);
+          return end(a, p(null) ? st.n + unvisited(g) : st.n);
+        } catch (e) { stop(a, st, e); throw e; }
+      },
       SUMIF: (a, si) => {
-        need(a, 2, 3); const g = rangeOf(a[0], si); const p = critPred(ev(a[1], si)); const s = a.length > 2 ? rangeOf(a[2], si) : g; let t = 0;
-        walkAll([g, s], rowsOf(g), colsOf(g), (i, j) => { if (p(at(g, i, j))) { const v = at(s, i, j); if (typeof v === 'number') t += v; } });
-        return t;
+        need(a, 2, 3); const g = rangeOf(a[0], si); const p = critPred(ev(a[1], si)); const s = a.length > 2 ? rangeOf(a[2], si) : g;
+        const st = begin(a, sumInit); if (st.done) return ended(st);
+        try {
+          walkAll([g, s], rowsOf(g), colsOf(g), (i, j, st) => { if (p(at(g, i, j))) { const v = at(s, i, j); if (typeof v === 'number') st.t += v; } }, st);
+          return end(a, st.t);
+        } catch (e) { stop(a, st, e); throw e; }
       },
       AVERAGEIF: (a, si) => {
-        need(a, 2, 3); const g = rangeOf(a[0], si); const p = critPred(ev(a[1], si)); const s = a.length > 2 ? rangeOf(a[2], si) : g; let t = 0, n = 0;
-        walkAll([g, s], rowsOf(g), colsOf(g), (i, j) => { if (p(at(g, i, j))) { const v = at(s, i, j); if (typeof v === 'number') { t += v; n++; } } });
-        if (!n) throw E(DIV0); return t / n;
+        need(a, 2, 3); const g = rangeOf(a[0], si); const p = critPred(ev(a[1], si)); const s = a.length > 2 ? rangeOf(a[2], si) : g;
+        let st = begin(a, sumInit);
+        if (st.done) st = ended(st);
+        else try {
+          walkAll([g, s], rowsOf(g), colsOf(g), (i, j, st) => { if (p(at(g, i, j))) { const v = at(s, i, j); if (typeof v === 'number') { st.t += v; st.n++; } } }, st);
+          end(a, st);
+        } catch (e) { stop(a, st, e); throw e; }
+        if (!st.n) throw E(DIV0); return st.t / st.n;
       },
       COUNTIFS: (a, si) => {
         need(a, 2); if (a.length % 2) throw E(VALUE);
         const gs = [], ps = []; for (let i = 0; i < a.length; i += 2) { gs.push(rangeOf(a[i], si)); ps.push(critPred(ev(a[i + 1], si))); }
         const rows = rowsOf(gs[0]), cols = colsOf(gs[0]);
-        let n = 0;
-        const seen = walkAll(gs, rows, cols, (i, j) => { if (gs.every((g, k) => ps[k](at(g, i, j)))) n++; });
-        if (ps.every((p) => p(null))) n += rows * cols - seen;
-        return n;
+        const st = begin(a, sumInit); if (st.done) return ended(st);
+        try {
+          const seen = walkAll(gs, rows, cols, (i, j, st) => { if (gs.every((g, k) => ps[k](at(g, i, j)))) st.n++; }, st);
+          return end(a, ps.every((p) => p(null)) ? st.n + rows * cols - seen : st.n);
+        } catch (e) { stop(a, st, e); throw e; }
       },
       SUMIFS: (a, si) => {
         need(a, 3); if (!(a.length % 2)) throw E(VALUE);
         const s = rangeOf(a[0], si); const gs = [], ps = [];
         for (let i = 1; i < a.length; i += 2) { gs.push(rangeOf(a[i], si)); ps.push(critPred(ev(a[i + 1], si))); }
-        let t = 0;
-        walkAll([s, ...gs], rowsOf(s), colsOf(s), (i, j) => { if (gs.every((g, k) => ps[k](at(g, i, j)))) { const v = at(s, i, j); if (typeof v === 'number') t += v; } });
-        return t;
+        const st = begin(a, sumInit); if (st.done) return ended(st);
+        try {
+          walkAll([s, ...gs], rowsOf(s), colsOf(s), (i, j, st) => { if (gs.every((g, k) => ps[k](at(g, i, j)))) { const v = at(s, i, j); if (typeof v === 'number') st.t += v; } }, st);
+          return end(a, st.t);
+        } catch (e) { stop(a, st, e); throw e; }
       },
       IF: (a, si) => { need(a, 2, 3); if (bool(ev(a[0], si))) return a[1].k === 'empty' ? 0 : ev(a[1], si); return a.length > 2 ? (a[2].k === 'empty' ? 0 : ev(a[2], si)) : false; },
       IFERROR: (a, si) => { need(a, 2, 2); try { const v = ev(a[0], si); return scalar(v); } catch (e) { if (e instanceof XlErr) return ev(a[1], si); throw e; } },
@@ -715,15 +859,22 @@
         // run of k of them is written as k of d, in its place in the range's order.
         // Every value is read first, then each is made text, as before: an error is met only after
         // every cell is read.
-        const parts = [];
-        const blanks = (k) => { if (!skip && k > 0) parts.push(new Blanks(k)); };
-        for (const x of a.slice(2)) {
-          const v = ev(x, si);
-          if (!(v && v.rng)) { parts.push(v); continue; }
-          const rows = rowsOf(v), cols = colsOf(v), [h, w] = boxOf(v, rows, cols);
-          for (let r = 0; r < h; r++) { for (let c = 0; c < w; c++) parts.push(cellValue(v.si, v.r1 + r, v.c1 + c)); blanks(cols - w); }
-          blanks((rows - h) * cols);
-        }
+        let parts;
+        const st = begin(a, walkInit);
+        if (st.done) parts = ended(st);
+        else try {
+          parts = st.out;
+          const blanks = (k) => { if (!skip && k > 0) parts.push(new Blanks(k)); };
+          if (st.ai === 0) st.ai = 2;
+          for (; st.ai < a.length; st.ai++, st.r = 0, st.c = 0) {
+            const v = ev(a[st.ai], si);
+            if (!(v && v.rng)) { parts.push(v); continue; }
+            const rows = rowsOf(v), cols = colsOf(v), [h, w] = boxOf(v, rows, cols);
+            for (; st.r < h; st.r++, st.c = 0) { for (; st.c < w; st.c++) parts.push(cellValue(v.si, v.r1 + st.r, v.c1 + st.c)); blanks(cols - w); }
+            blanks((rows - h) * cols);
+          }
+          end(a, parts);
+        } catch (e) { stop(a, st, e); throw e; }
         const texts = [];
         let count = 0, len = 0;
         for (const p of parts) {
@@ -790,7 +941,10 @@
         need(a, 2, 3); const x = scalar(ev(a[0], si)); const g = rangeOf(a[1], si); const t = a.length > 2 ? num(ev(a[2], si)) : 1;
         // Every cell inside the used area is read first, as before; the empty ones past it match nothing.
         // A position counts every cell of the range, row by row: vs[k] is at position pos(k).
-        const vs = [...cellsOf(g)];
+        let vs;
+        const st = begin(a, walkInit);
+        if (st.done) vs = ended(st);
+        else try { walkAll([g], rowsOf(g), colsOf(g), (i, j, st) => { st.out.push(at(g, i, j)); }, st); vs = end(a, st.out); } catch (e) { stop(a, st, e); throw e; }
         const cols = colsOf(g), w = boxOf(g, rowsOf(g), cols)[1];
         const pos = (k) => Math.floor(k / w) * cols + (k % w);
         if (t === 0) { const i = vs.findIndex((v) => !(v instanceof XlErr) && v !== null && rank(v) === rank(x === null ? 0 : x) && (typeof x === 'string' && /[*?]/.test(x) ? critPred(x)(v) : looseEq(v, x))); if (i < 0) throw E(NA); return pos(i) + 1; }
@@ -804,7 +958,12 @@
         let hit = -1;
         // Past the used rows the first column is empty, and empty cells match nothing.
         const hr = boxOf(g, rowsOf(g), 1)[0];
-        for (let i = 0; i < hr; i++) { const v = at(g, i, 0); if (v === null || v instanceof XlErr || rank(v) !== rank(x === null ? 0 : x)) continue; const c = cmpVals(v, x); if (approx) { if (c <= 0) hit = i; else break; } else if (c === 0) { hit = i; break; } }
+        const st = begin(a, lookInit);
+        if (st.done) hit = ended(st);
+        else try {
+          for (; st.i < hr; st.i++) { const v = at(g, st.i, 0); if (v === null || v instanceof XlErr || rank(v) !== rank(x === null ? 0 : x)) continue; const c = cmpVals(v, x); if (approx) { if (c <= 0) st.hit = st.i; else break; } else if (c === 0) { st.hit = st.i; break; } }
+          hit = end(a, st.hit);
+        } catch (e) { stop(a, st, e); throw e; }
         if (hit < 0) throw E(NA); const r = at(g, hit, ci - 1); if (r instanceof XlErr) throw r; return r;
       },
       HLOOKUP: (a, si) => {
@@ -812,7 +971,12 @@
         if (ri < 1 || ri > rowsOf(g)) throw E(REF);
         let hit = -1;
         const hc = boxOf(g, 1, colsOf(g))[1];
-        for (let j = 0; j < hc; j++) { const v = at(g, 0, j); if (v === null || v instanceof XlErr || rank(v) !== rank(x === null ? 0 : x)) continue; const c = cmpVals(v, x); if (approx) { if (c <= 0) hit = j; else break; } else if (c === 0) { hit = j; break; } }
+        const st = begin(a, lookInit);
+        if (st.done) hit = ended(st);
+        else try {
+          for (; st.i < hc; st.i++) { const v = at(g, 0, st.i); if (v === null || v instanceof XlErr || rank(v) !== rank(x === null ? 0 : x)) continue; const c = cmpVals(v, x); if (approx) { if (c <= 0) st.hit = st.i; else break; } else if (c === 0) { st.hit = st.i; break; } }
+          hit = end(a, st.hit);
+        } catch (e) { stop(a, st, e); throw e; }
         if (hit < 0) throw E(NA); const r = at(g, ri - 1, hit); if (r instanceof XlErr) throw r; return r;
       },
       DATE: (a, si) => { need(a, 3, 3); return serialOf(num(ev(a[0], si)), num(ev(a[1], si)), num(ev(a[2], si))) - shift; },
@@ -849,7 +1013,16 @@
           c = aside.pop(); r = aside.pop(); si = aside.pop();
         }
       } finally {
-        for (let i = 3; i < aside.length; i += 4) for (const k of aside[i]) held.delete(k);
+        // Nothing is being worked out now. A stack that ran out on the way out of a cell (in the
+        // engine's own steps) cannot leave a cell busy, held or counted for the next call.
+        if (held.size > 0) held.clear();
+        if (busy.size > 0 || lvl !== 0) {
+          busy.clear(); depth = 0;
+          for (let i = 1; i <= lvl; i++) { takenAt[i] = null; keptLen[i] = 0; }
+          for (const a of keptAt) if (a !== undefined) a.fill(undefined);
+          lvl = 0;
+        }
+        if (resume.size > 0) resume.clear();
       }
     }
 
@@ -857,7 +1030,7 @@
       value: (si, r, c) => top(si, r, c),
       display: (si, r, c) => display(top(si, r, c)),
       // True when the cell shows the result the file stores, as it could not be worked out here.
-      isStored: (si, r, c) => { top(si, r, c); return stored.size > 0 && stored.has(si + ':' + r + ':' + c); },
+      isStored: (si, r, c) => { top(si, r, c); return stored.size > 0 && stored.has(cellKey(si, r, c)); },
       isFormula,
     };
   }
