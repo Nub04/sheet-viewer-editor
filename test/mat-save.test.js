@@ -933,6 +933,17 @@ test("the compressed elements of one file unpack to at most 1,024 MB together; t
   assert.ok(same(vars[16].raw, one));
 });
 
+test("Save As .csv of a .mat says that text starting with = may run as a formula", async () => {
+  h.fake.warnings.length = 0;
+  const s = await h.open(file(charMatrix("c", ["=HYPERLINK(1)"]), matrix("d", "double", [[-1, 2]])), "a.mat");
+  const csv = Buffer.from(await s.saveAs("a.csv")).toString("utf8");
+  assert.match(csv, /^=HYPERLINK\(1\)/);
+  const notes = h.fake.warnings.filter((w) => !w.modal && /formula/.test(w.message));
+  assert.equal(notes.length, 1, "one note after the save");
+  assert.match(notes[0].message, /A1/);
+  assert.match(notes[0].message, /may run them as formulas/);
+});
+
 /** A compressed 1 x n double variable of zeros, deflated a chunk at a time (n * 8 bytes are never held). */
 async function compressedZeros(name, n) {
   const head = zeros(name, 1, 0);

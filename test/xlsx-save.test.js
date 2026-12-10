@@ -449,6 +449,18 @@ test("Save As .csv writes text that starts with = as its text, not as a formula 
   assert.equal(h.fake.warnings.filter((w) => /formula/.test(w.message)).length, 0);
 });
 
+test("Save As .tsv of a .csv, and .csv of a .tsv, says that text starting with = may run as a formula", async () => {
+  for (const [from, to, text] of [["a.csv", "b.tsv", "=1+1,a,-x\n"], ["c.tsv", "d.csv", "=1+1\ta\t-x\n"]]) {
+    h.fake.warnings.length = 0;
+    const s = await h.open(new TextEncoder().encode(text), from);
+    await s.saveAs(to);
+    const notes = h.fake.warnings.filter((w) => !w.modal && /formula/.test(w.message));
+    assert.equal(notes.length, 1, `${from} to ${to}: one note after the save`);
+    assert.match(notes[0].message, /A1, C1/);
+    assert.match(notes[0].message, /may run them as formulas/);
+  }
+});
+
 test("the note about text that starts with = is not hidden by an earlier note, and comes for each .csv written", async () => {
   h.fake.warnings.length = 0;
   const s = await h.open(book(), "a.xlsx");

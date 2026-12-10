@@ -2586,15 +2586,15 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
       );
     }
     const others = model.sheets.filter((_, i) => i !== si).map((s) => s.name);
-    const runnable: string[] = [];
+    // Text that another program may run as a formula, from any source: a .mat char array can hold "=x" too.
+    const runnable = runnableCells(cells);
     const booleans: string[] = [];
     if (model.fileType !== "mat") {
       // Text "TRUE" is listed among the kept text cells; a cell that shows TRUE and is not there holds true/false.
       const keptText = new Set<string>();
       eachKept(chosen, (r, c) => void keptText.add(`${r}:${c}`), null);
       cells.forEach((row, r) =>
-        row.forEach((v, c) => {
-          if (runsAsFormula(v)) runnable.push(XLSX.utils.encode_cell({ r, c }));
+        row.forEach((_, c) => {
           const raw = chosen.cells[r][c];
           if ((raw === "TRUE" || raw === "FALSE") && !keptText.has(`${r}:${c}`)) booleans.push(XLSX.utils.encode_cell({ r, c }));
         }),
@@ -2620,5 +2620,15 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
   // CSV <-> TSV keeps the encoding and line endings, in a copy: a save may change the copy's encoding.
   const delimited = model.delimited && { ...model.delimited, format: { ...model.delimited.format } };
   const bare = model.bare || model.fileType === "csv" || model.fileType === "tsv" || model.fileType === "mat";
-  return { ...model, fileType: target as FileType, mat: undefined, xlsx: undefined, opened: undefined, convertedFrom, delimited, bare };
+  // A .csv saved as .tsv (or back) holds its "=x" cells as text too, which the other program may run.
+  const text = target === "csv" || target === "tsv";
+  const runnable = text ? runnableCells(model.sheets[0]?.cells ?? []) : undefined;
+  return { ...model, fileType: target as FileType, mat: undefined, xlsx: undefined, opened: undefined, convertedFrom, delimited, bare, ...(text ? { runnable } : {}) };
+}
+
+/** The cells, by address, whose text spreadsheet programs run as a formula when they read it from a .csv or .tsv. */
+function runnableCells(cells: string[][]): string[] {
+  const out: string[] = [];
+  cells.forEach((row, r) => row.forEach((v, c) => void (runsAsFormula(v) && out.push(XLSX.utils.encode_cell({ r, c })))));
+  return out;
 }
