@@ -886,3 +886,38 @@ test("a char array's cells count toward the cells all the variables of a file ma
   assert.equal(s.editable, false);
   assert.match(s.note, /20,000,000 cells and 2,097,152 rows/);
 });
+
+/** A double matrix element with the given sizes, name and no data past what the sizes need (zeros). */
+function sized(name, dims) {
+  const flags = new Uint8Array(8);
+  new DataView(flags.buffer).setUint32(0, CLASSES.double.cls, true);
+  const d = new Uint8Array(dims.length * 4);
+  dims.forEach((n, i) => new DataView(d.buffer).setInt32(i * 4, n, true));
+  const count = dims.reduce((a, b) => a * Math.max(b, 0), 1);
+  return element(mi.MATRIX, concat([element(mi.UINT32, flags), element(mi.INT32, d), element(mi.INT8, Buffer.from(name)), element(mi.DOUBLE, new Uint8Array(count * 8))]));
+}
+
+test("a variable whose name is longer than 63 bytes, MATLAB's limit, is not read, and is kept as it is", () => {
+  const long = sized("n".repeat(64), [1, 1]);
+  const ok = sized("m".repeat(63), [1, 1]);
+  const [a, b] = parseMat(file(compressed(long), ok)).variables;
+  assert.equal(a.name, "(unreadable)");
+  assert.match(a.note, /name is longer than 63 bytes/);
+  assert.equal(a.editable, false);
+  assert.ok(same(a.raw, compressed(long)));
+  assert.equal(b.name.length, 63);
+  assert.equal(b.editable, true);
+});
+
+test("a variable of more than 32 dimensions is not read, and a note shows only the first sizes", () => {
+  const many = sized("many", Array(33).fill(1));
+  const [m] = parseMat(file(many)).variables;
+  assert.equal(m.name, "(unreadable)");
+  assert.match(m.note, /more than 32 dimensions/);
+  assert.ok(same(m.raw, many));
+  const nd = sized("nd", [1, 1, 1, 1, 1, 1, 1, 1, 1, 2]);
+  const [v] = parseMat(file(nd)).variables;
+  assert.equal(v.note, "1×1×1×1×… (10 dimensions) double array (N-D), shown read-only");
+  const neg = sized("neg", [1, 1, 1, 1, 1, -1]);
+  assert.match(parseMat(file(neg)).variables[0].note, /size below 0 \(1×1×1×1×… \(6 dimensions\)\)/);
+});

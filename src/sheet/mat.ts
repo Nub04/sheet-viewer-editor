@@ -234,6 +234,25 @@ interface Shown {
   rows: number;
 }
 
+/**
+ * The longest variable name read, in bytes: MATLAB's and Octave's own limit (namelengthmax). A
+ * longer name is not held: a few KB of zlib could otherwise give names of millions of
+ * characters, each kept for the grid. 4,096 bytes was measured too: 250,000 compressed variables
+ * of such names, in a 19 MB file, ran the host past 768 MB.
+ */
+const MAX_MAT_NAME_BYTES = 63;
+
+/** The most dimensions an array may have to be read; its sizes are kept and shown in its note. */
+const MAX_MAT_DIMS = 32;
+
+/** A variable this editor does not read, and why (see parseElement): kept as it is. */
+class MatRefused extends Error {}
+
+/** An array's sizes for a note: the first few, and how many there are. */
+function sizeText(dims: number[]): string {
+  return dims.length <= 4 ? dims.join("×") : `${dims.slice(0, 4).join("×")}×… (${dims.length} dimensions)`;
+}
+
 /** Parse a miMATRIX payload that starts at `start`. */
 function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array, shown: Shown): MatVariable {
   let off = start;
@@ -246,10 +265,12 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
   off = flagsTag.nextOffset;
 
   const dimsTag = readTag(view, off, le);
+  if (dimsTag.nbytes / 4 > MAX_MAT_DIMS) throw new MatRefused(`A variable has more than ${MAX_MAT_DIMS} dimensions`);
   const dims = readInt32s(view, dimsTag.dataOffset, dimsTag.nbytes / 4, le);
   off = dimsTag.nextOffset;
 
   const nameTag = readTag(view, off, le);
+  if (nameTag.nbytes > MAX_MAT_NAME_BYTES) throw new MatRefused(`A variable's name is longer than ${countText(MAX_MAT_NAME_BYTES)} bytes`);
   let name = "";
   for (let i = 0; i < nameTag.nbytes; i++) name += String.fromCharCode(view.getUint8(nameTag.dataOffset + i));
   off = nameTag.nextOffset;
@@ -260,11 +281,11 @@ function parseMatrix(view: DataView, start: number, le: boolean, raw: Uint8Array
   const v: MatVariable = { name, className, dims, data: [], editable: false, raw, visible: true, flags, nzmax };
 
   if (dims.some((d) => d < 0)) {
-    v.note = `${className} array with a size below 0 (${dims.join("×")}), shown read-only`;
+    v.note = `${className} array with a size below 0 (${sizeText(dims)}), shown read-only`;
     return v;
   }
   if (dims.length !== 2) {
-    v.note = `${dims.join("×")} ${className} array (N-D), shown read-only`;
+    v.note = `${sizeText(dims)} ${className} array (N-D), shown read-only`;
     return v;
   }
   if (isComplex) {
@@ -463,15 +484,15 @@ function parseElement(tag: Tag, bytes: Uint8Array, view: DataView, le: boolean, 
     if (innerTag.type !== miMATRIX) return hidden(raw);
     try {
       return parseMatrix(inner, innerTag.dataOffset, le, raw, shown);
-    } catch {
-      return unreadable(raw, "A variable could not be parsed");
+    } catch (err) {
+      return unreadable(raw, err instanceof MatRefused ? err.message : "A variable could not be parsed");
     }
   }
   if (tag.type === miMATRIX) {
     try {
       return parseMatrix(view, tag.dataOffset, le, raw, shown);
-    } catch {
-      return unreadable(raw, "A variable could not be parsed");
+    } catch (err) {
+      return unreadable(raw, err instanceof MatRefused ? err.message : "A variable could not be parsed");
     }
   }
   return hidden(raw);
