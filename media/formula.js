@@ -360,8 +360,9 @@
   // In circular references through ranges, a range's walk meets a cell being worked out (#CIRC!),
   // and what it read cannot be kept for the next call (see fast): each call walks again. The cells
   // such walks read, over one engine (one pass over the workbook), are counted, each read once: the
-  // reads of an outermost walk (with the walks inside it) that met such a cell. Past CYCLEREADS, a
-  // walk that meets a cell being worked out stops there, and its formula shows the stored result.
+  // reads of an outermost walk (with the walks inside it) that met such a cell. Past CYCLEREADS, such
+  // a walk stops at its next read, a walk stops where it meets a cell being worked out, and one whose
+  // ranges hold a cell being worked out stops before it reads; its formula shows the stored result.
   // Unlike MAXREADS this depends on the order the cells are asked for in.
   const CYCLEREADS = 10000000;
   const DEEPTREE = {};
@@ -537,7 +538,7 @@
     // Cells read (cellValue calls), and those read by walks that met a cell being worked out (see CYCLEREADS).
     // widest: the most cells one formula's ranges held so far (see stats).
     // outerR0: nread when the outermost walk under way began (see memoized).
-    let nread = 0, cycleReads = 0, widest = 0, outerR0 = 0;
+    let nread = 0, cycleReads = 0, widest = 0, outerR0 = 0, outerC0 = 0;
     // opts.maxReads, opts.cycleReads: other limits, for tests.
     const maxReads = opts.maxReads || MAXREADS, cycleMax = opts.cycleReads || CYCLEREADS;
     // The formulas not worked out as too large (cellKey).
@@ -644,6 +645,8 @@
 
     function cellValue(si, r, c) {
       nread++;
+      // Past the cycle budget, a walk that met a cell being worked out stops at its next read.
+      if (walking > 0 && cycleReads + (nread - outerR0) > cycleMax && circs !== outerC0) throw TOOLARGE;
       const key = cellKey(si, r, c);
       // A cached value is never undefined (see below), so one lookup tells.
       const hit = cache.get(key);
@@ -850,10 +853,13 @@
           try { key = callKey(name, a, si, early); } catch (e) { if (e instanceof XlErr) key = null; else throw e; }
           if (key !== null) { const m = memo.get(key); if (m !== undefined) { hits.memo++; if (m.err !== null) throw m.err; return m.v; } }
         }
+        // Past the cycle budget, a walk whose ranges hold a cell being worked out stops before it reads:
+        // it would meet that cell (see CYCLEREADS).
+        if (cycleReads > cycleMax && busy.size > 0 && rangesHoldBusy(a, si)) throw TOOLARGE;
         const c0 = circs, l = lvl, r0 = nread;
         const keep = () => key !== null && circs === c0 && (takenAt[l] === null || takenAt[l] === undefined) && memo.size < MEMOS;
         let v;
-        if (walking === 0) outerR0 = r0;
+        if (walking === 0) { outerR0 = r0; outerC0 = c0; }
         walking++;
         try { v = f(a, si); } catch (e) {
           walking--;
@@ -866,6 +872,21 @@
         else if (keep()) memo.set(key, { v, err: null });
         return v;
       };
+    }
+    // Whether a range argument of a call (a reference to more than one cell) holds a cell being
+    // worked out or held (see top).
+    function rangesHoldBusy(a, si) {
+      for (const n of a) {
+        if (n.k !== 'ref' || n.single || cellLikeName(n)) continue;
+        const ti = sheetIndex(n.sheet, si);
+        if (ti < 0) continue;
+        const r2 = n.r2 === -1 ? Math.max(0, usedRows(ti) - 1) : n.r2;
+        for (const set of [busy, held]) for (const key of set) {
+          const c = key % 16384, rest = (key - c) / 16384, r = rest % 1048576, ks = (rest - r) / 1048576;
+          if (ks === ti && r >= n.r1 && r <= r2 && c >= n.c1 && c <= n.c2) return true;
+        }
+      }
+      return false;
     }
     // Calls of the functions that walk ranges (see memoized) under way.
     let walking = 0;

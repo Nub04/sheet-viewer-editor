@@ -44,7 +44,7 @@ test("the limit is 20,000,000 cells, the most a workbook holds: a formula readin
   assert.equal(e.value(0, 0, 1001), 100000);
 });
 
-test("in circular references through ranges, a walk that meets a cell being worked out past the budget stops and shows the stored result; every other cell is as without the budget", () => {
+test("in circular references through ranges, a walk that goes past the budget stops and shows the stored result; every other cell is as without the budget", () => {
   // Each row counts a column that holds itself: every walk meets its own cell (#CIRC!), so none is
   // kept, and each reads the column again.
   const n = 400;
@@ -62,14 +62,14 @@ test("in circular references through ranges, a walk that meets a cell being work
       assert.equal(e.isStored(0, r, 0), true);
     } else assert.equal(got, want, `row ${r + 1}: as without the budget`);
   }
-  assert.equal(e.tooLarge(0, 0, 0), false, "the first walks are inside the budget");
   assert.ok(large > n / 2, `${large} rows past the budget`);
-  assert.ok(e.stats().cycleReads > 4000, JSON.stringify(e.stats()));
+  // The walk that goes past it stops at its next read: the count ends just past the budget.
+  assert.ok(e.stats().cycleReads > 4000 && e.stats().cycleReads < 4000 + 100, JSON.stringify(e.stats()));
 });
 
-test("the cycle budget bounds the time: 10,000 rows each counting their own column", () => {
-  // Without the budget this sheet ran out of a 768 MB heap (measured); with it, about 1.6 seconds.
-  const n = 10000;
+test("the cycle budget bounds the time: 100,000 rows each counting their own column", () => {
+  // Without the budget 10,000 such rows ran out of a 768 MB heap (measured); with it, 100,000 take about a second.
+  const n = 100000;
   const cells = Array.from({ length: n }, () => [`=COUNT(A$1:A$${n})`]);
   const e = Formula.createEngine([{ name: "S", cells }], { fallback: () => 5 });
   const t = Date.now();
@@ -77,4 +77,5 @@ test("the cycle budget bounds the time: 10,000 rows each counting their own colu
   assert.ok(Date.now() - t < 5000, `${Date.now() - t} ms`);
   assert.equal(e.tooLarge(0, n - 1, 0), true);
   assert.equal(e.value(0, n - 1, 0), 5);
+  assert.ok(e.stats().cycleReads < 10000000 + 1000, JSON.stringify(e.stats()));
 });
