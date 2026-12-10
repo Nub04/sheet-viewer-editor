@@ -371,6 +371,11 @@
   // sheets, 1,048,576 rows and 16,384 columns: 50 bits, exact in a double). A number is made and
   // compared faster than a text such as "0:12:3", which each read built before.
   const cellKey = (si, r, c) => (si * 1048576 + r) * 16384 + c;
+  // V8's message for a stack that ran out (Node, and the webview's Chromium).
+  const STACK_OUT = 'Maximum call stack size exceeded';
+  // A stack that ran out: as a RangeError, or as the SyntaxError V8 gives when it runs out while it
+  // compiles a regular expression.
+  const stackOut = (e) => (e instanceof RangeError && e.message === STACK_OUT) || (e instanceof SyntaxError && typeof e.message === 'string' && e.message.endsWith(': Stack overflow'));
   // Thrown, all the way out, by a cell that would go past MAXDEPTH: the cell is in where.
   class TooDeep {}
 
@@ -386,7 +391,8 @@
     const TOODEEP = new TooDeep();
     // opts.maxDepth: another MAXDEPTH, for tests (a small one sets cells aside every few calls).
     const maxDepth = opts.maxDepth || MAXDEPTH;
-    const where = { si: 0, r: 0, c: 0, w: 0, path: null };
+    // overflow: set when the stack ran out in the cell (see cellValue): only top() works it out again.
+    const where = { si: 0, r: 0, c: 0, w: 0, path: null, overflow: false };
 
     // Walks that survive a restart (see top() and setAside()). A cell set aside by TOODEEP is worked out again from
     // the start once the cell deeper in its chain is done; without these, each walk of a range it had
@@ -419,6 +425,14 @@
     const ended = (st) => { if (st.err) throw st.err; return st.value; };
     const end = (key, v) => { note(key, { done: true, value: v }); return v; };
     const stop = (key, st, e) => { if (e === TOODEEP) note(key, st); else if (e instanceof XlErr) note(key, { done: true, err: e }); };
+    // A RangeError reached the cell at at0 in busy (of level `level`, depth `d`) from a cell inside
+    // it that may have run out of stack in its own way out, before it was no longer busy: what any
+    // cell inside it left is undone.
+    function unwound(at0, level, d) {
+      if (busy.size > at0 + 1) { let i = 0; for (const k of busy) if (i++ > at0) busy.delete(k); }
+      for (let i = level + 1; i <= lvl; i++) { takenAt[i] = null; const a = keptAt[i]; if (a !== undefined) a.fill(undefined); keptLen[i] = 0; }
+      lvl = level; depth = d;
+    }
     // TOODEEP has come back to a cell in the first half of the depth, the cell at at0 in where.path
     // (still busy). The cells between it and the deep cell (where) were left; as top() does, they are
     // held (as busy as before, so a cycle through them is found the same way) while the deep cell is
@@ -429,7 +443,7 @@
     // again, when a deep cell cannot even start here: the TOODEEP goes on out.
     const halfDepth = maxDepth / 2;
     function setAside(at0) {
-      if (depth + where.w > maxDepth) return false;
+      if (where.overflow || depth + where.w > maxDepth) return false;
       // As in top(): parts[k] holds the cells left when cell k of aside (si, r, c) stopped; the first
       // part is this cell's own.
       const aside = [], parts = [];
@@ -440,7 +454,7 @@
         for (;;) {
           try { cellValue(si, r, c); } catch (e) {
             if (e === TOODEEP) {
-              if (depth + where.w <= maxDepth) { aside.push(si, r, c); hold(); si = where.si; r = where.r; c = where.c; continue; }
+              if (!where.overflow && depth + where.w <= maxDepth) { aside.push(si, r, c); hold(); si = where.si; r = where.r; c = where.c; continue; }
               // Out to a cell higher up, with every cell left on the way in its chain.
               const path = where.path, out = path.slice(0, at0 + 1);
               for (const part of parts) for (const k of part) out.push(k);
@@ -574,18 +588,29 @@
       if (busy.has(key) || (held.size > 0 && held.has(key))) return E(CIRC);
       let ast = asts.get(rw);
       if (!ast) {
-        try { ast = parse(rw.slice(1)); const w = levelsOf(ast); if (w > LIGHT) heavy.set(ast, w); } catch (e) { if (e instanceof ParseError) ast = { k: 'unsup' }; else throw e; }
-        asts.set(rw, ast);
+        let kept = true;
+        try { ast = parse(rw.slice(1)); const w = levelsOf(ast); if (w > LIGHT) heavy.set(ast, w); } catch (e) {
+          if (e instanceof ParseError) ast = { k: 'unsup' };
+          else if (!stackOut(e)) throw e;
+          // The stack ran out while the formula was read: below other cells, it is read again from
+          // the top (see the same in the catch below); asked for itself, it cannot be worked out
+          // here, and is read again the next time (with more stack, it may be).
+          else if (busy.size > 0) {
+            where.si = si; where.r = r; where.c = c; where.w = LIGHT; where.path = Array.from(busy); where.overflow = true;
+            throw TOODEEP;
+          } else { ast = { k: 'unsup' }; kept = false; }
+        }
+        if (kept) asts.set(rw, ast);
       }
       const w = heavy.size > 0 ? heavy.get(ast) || LIGHT : LIGHT;
       if (busy.size > 0 && depth + w > maxDepth) {
-        where.si = si; where.r = r; where.c = c; where.w = w; where.path = Array.from(busy);
+        where.si = si; where.r = r; where.c = c; where.w = w; where.path = Array.from(busy); where.overflow = false;
         throw TOODEEP;
       }
       const d0 = depth, at0 = busy.size;
       busy.add(key);
       depth += w;
-      lvl++;
+      const level = ++lvl;
       if (resume.size > 0) { const m = resume.get(key); if (m !== undefined) resume.delete(key); takenAt[lvl] = m === undefined ? null : m; }
       else takenAt[lvl] = null;
       keptLen[lvl] = 0;
@@ -597,9 +622,18 @@
           if (v && v.rng) v = scalar(v);
         } catch (e) {
           if (e instanceof XlErr) v = e;
-          // A RangeError is a limit of JavaScript's, not of the formula: the engine cannot work it out,
-          // and the cell shows the file's result. The stack cannot run out (MAXDEPTH, MAXNEST, MAXTREE).
-          else if (e instanceof Unsupported || e instanceof RangeError) unsupported = true;
+          // The stack ran out (a stack smaller than MAXDEPTH, MAXNEST and MAXTREE allow for) in a cell
+          // read by others: it is set aside as for TOODEEP and worked out again from the top, with the
+          // whole stack, then the cells above it again (see top()).
+          else if (stackOut(e) && (unwound(at0, level, d0 + w), at0 > 0)) {
+            keepAll(key); { const n = keptLen[lvl]; if (n > 0) { const a = keptAt[lvl]; for (let i = 0; i < n; i++) a[i] = undefined; keptLen[lvl] = 0; } takenAt[lvl] = null; lvl--; busy.delete(key); depth -= w; }
+            where.si = si; where.r = r; where.c = c; where.w = w; where.path = Array.from(busy); where.overflow = true;
+            throw TOODEEP;
+          }
+          // Another RangeError, or the stack run out with the whole stack (the cell asked for): a limit
+          // of JavaScript's, not of the formula: the engine cannot work it out, and the cell shows the
+          // file's result.
+          else if (e instanceof Unsupported || e instanceof RangeError || stackOut(e)) unsupported = true;
           // A cell in the first half of the depth works out the deep cell itself and goes again.
           else if (e === TOODEEP && d0 <= halfDepth && setAside(at0)) continue;
           else { if (e === TOODEEP) keepAll(key); { const n = keptLen[lvl]; if (n > 0) { const a = keptAt[lvl]; for (let i = 0; i < n; i++) a[i] = undefined; keptLen[lvl] = 0; } takenAt[lvl] = null; lvl--; busy.delete(key); depth -= w; } throw e; }

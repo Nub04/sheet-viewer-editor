@@ -305,15 +305,17 @@ test("a formula whose tree is deeper than the engine works out shows its stored 
   assert.deepEqual([Formula.display(e.value(0, 0, 0)), e.isStored(0, 0, 0), typeof e.value(0, 0, 1), e.isStored(0, 0, 1)], ["9", true, "number", false]);
 });
 
-test("a stack that runs out anyway (80 KB, a twelfth of VS Code's) never makes #REF!: the cell shows its stored result", () => {
+test("a stack that runs out anyway (80 KB, a twelfth of VS Code's) is set aside as a deep chain is: every value exact, none stored", () => {
   const n = 3000;
   const cells = Array.from({ length: n }, (_, r) => [r === 0 ? "1" : `=IFERROR(A${r},0)+1`]);
   const stored = {};
   for (let r = 1; r < n; r++) stored[`=IFERROR(A${r},0)+1`] = -1;
-  const rows = [...Array(n).keys()].reverse();
-  const { shown, marks } = inChild({ sheets: [{ name: "S", cells }], stored, read: rows.map((r) => [0, r, 0]) }, 60, ["--stack-size=80"]);
-  assert.equal(shown.filter((t) => t === "#REF!").length, 0);
-  assert.ok(marks.some(Boolean), "some cell ran out of stack and shows its stored result");
+  // From the bottom, and from the top.
+  for (const rows of [[...Array(n).keys()].reverse(), [...Array(n).keys()]]) {
+    const { shown, marks } = inChild({ sheets: [{ name: "S", cells }], stored, read: rows.map((r) => [0, r, 0]) }, 60, ["--stack-size=80"]);
+    assert.deepEqual(shown, rows.map((r) => String(r + 1)));
+    assert.ok(!marks.some(Boolean), "no cell shows its stored result");
+  }
 });
 
 test("a chain set aside for depth keeps a cell the engine cannot work out as it was: its stored result, marked", () => {
