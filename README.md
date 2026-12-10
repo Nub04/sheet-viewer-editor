@@ -233,7 +233,9 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   to work out every formula again when it opens the file, as one saved in place
   already did. Such a stored result may be out of date once a cell it reads
   has changed. When a save writes one like that, it says so once, with how
-  many and the first cell. Saving to `.xls`, `.xlsb`, `.csv` or `.tsv` says so
+  many and the first cell. The check follows chains of formulas of any length
+  and looks at each range once; past 20,000,000 steps it stops, and the note
+  gives the number of results it did not check, without naming them. Saving to `.xls`, `.xlsb`, `.csv` or `.tsv` says so
   for every stored result it writes, since those files keep no formula that
   could be worked out again.
   A formula's text result longer than 32,767 characters is `#VALUE!`, as in
@@ -250,8 +252,8 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   POI test data covers 53,186 cells.
   Formulas that read each other in a circle through ranges share a budget of
   10,000,000 cell reads each time the grid works the workbook out. Once it is
-  spent, a formula whose range reads more in such a circle shows its stored
-  result in the same way. The Apache POI test data uses at most 7 such reads
+  spent, a formula in such a circle whose range reads more shows its stored
+  result in the same way. A formula in no circle is always worked out. The Apache POI test data uses at most 7 such reads
   in a workbook.
 - **CSV / TSV:** every field is kept as the exact text in the file, so leading
   zeros, long IDs, `1.50`, and dates are never converted. A file saved without
