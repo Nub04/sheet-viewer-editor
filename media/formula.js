@@ -430,7 +430,8 @@
     // Per level of cells being worked out (lvl, the number in busy): the states taken back for that
     // cell, and the states and results of its walks so far, as [key, state] pairs (see keepAll).
     let lvl = 0;
-    const takenAt = [], keptAt = [], keptLen = [];
+    // circAt[l]: circs when the cell at level l began (see the cycle budget in cellValue).
+    const takenAt = [], keptAt = [], keptLen = [], circAt = [];
     // A walk's state for this cell and `key` (a function's arguments or a tree node: one per call
     // site, and the cell's key apart), taken back if the cell was stopped before, or undefined.
     const take = (key) => { const m = takenAt[lvl]; if (m === null || m === undefined) return undefined; const st = m.get(key); if (st !== undefined) m.delete(key); return st; };
@@ -645,8 +646,10 @@
 
     function cellValue(si, r, c) {
       nread++;
-      // Past the cycle budget, a walk that met a cell being worked out stops at its next read.
-      if (walking > 0 && cycleReads + (nread - outerR0) > cycleMax && circs !== outerC0) throw TOOLARGE;
+      // Past the cycle budget, a walk that met a cell being worked out stops at its next read, when
+      // the cell reading met one in its own work: then it is in a circle. A cell in none, worked out
+      // inside such a walk, reads on, so its value is the same whatever is asked first.
+      if (walking > 0 && cycleReads + (nread - outerR0) > cycleMax && circs !== outerC0 && circs !== circAt[lvl]) throw TOOLARGE;
       const key = cellKey(si, r, c);
       // A cached value is never undefined (see below), so one lookup tells.
       const hit = cache.get(key);
@@ -704,6 +707,7 @@
       busy.add(key);
       depth += w;
       const level = ++lvl;
+      circAt[lvl] = circs;
       if (resume.size > 0) { const m = resume.get(key); if (m !== undefined) resume.delete(key); takenAt[lvl] = m === undefined ? null : m; }
       else takenAt[lvl] = null;
       keptLen[lvl] = 0;

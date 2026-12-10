@@ -80,6 +80,20 @@ test("the cycle budget bounds the time: 100,000 rows each counting their own col
   assert.ok(e.stats().cycleReads < 10000000 + 1000, JSON.stringify(e.stats()));
 });
 
+test("past the cycle budget, a cell in no circle worked out inside a circle's walk gets its own value, whatever is asked first", () => {
+  // B1 counts C1:C3; C1 and C2 read each other; C3 reads no circle but many cells (20 COUNTIFs over 2,000 cells).
+  const terms = Array.from({ length: 20 }, (_, k) => `COUNTIF(D$1:D$2000,">${k}")`).join("+");
+  const cells = Array.from({ length: 2000 }, (_, i) => ["", "", "", String((i % 100) + 1)]);
+  cells[0][1] = "=COUNT(C1:C3)"; cells[0][2] = "=C2"; cells[1][2] = "=C1"; cells[2][2] = "=" + terms;
+  const want = Array.from({ length: 20 }, (_, k) => 2000 - 20 * k).reduce((x, y) => x + y, 0);
+  for (const order of [[[0, 1], [2, 2]], [[2, 2], [0, 1]]]) {
+    const e = Formula.createEngine([{ name: "S", cells }], { cycleReads: 1000, fallback: () => 0 });
+    for (const [r, c] of order) e.value(0, r, c);
+    assert.equal(e.value(0, 2, 2), want, `C3 after ${JSON.stringify(order)}`);
+    assert.equal(e.tooLarge(0, 2, 2), false);
+  }
+});
+
 test("past the cycle budget, a long chain of formulas over ranges is still worked out in time", () => {
   // Sheet S spends the budget; sheet C: C!A_i = SUM(C!$B$1:$B$40, C!A_{i+1}), 20,000 rows.
   const S = Array.from({ length: 400 }, () => ["=COUNT(A$1:A$400)"]);
