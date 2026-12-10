@@ -248,10 +248,11 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   result from the file; too large to work out here", or `#NAME?` when the
   file stores none. The largest formula in the 797 spreadsheets of the Apache
   POI test data covers 53,186 cells.
-  Formulas that read each other in a circle share a budget of 10,000,000
-  cell reads each time the grid works the workbook out. Once it is spent, a
-  formula that would read more in that circle shows its stored result in the
-  same way. The Apache POI test data uses at most 7 such reads in a workbook.
+  Formulas that read each other in a circle through ranges share a budget of
+  10,000,000 cell reads each time the grid works the workbook out. Once it is
+  spent, a formula whose range reads more in such a circle shows its stored
+  result in the same way. The Apache POI test data uses at most 7 such reads
+  in a workbook.
 - **CSV / TSV:** every field is kept as the exact text in the file, so leading
   zeros, long IDs, `1.50`, and dates are never converted. A file saved without
   edits is byte-for-byte the same, including its BOM, line endings, and quoting.
