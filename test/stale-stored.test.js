@@ -76,6 +76,24 @@ test("Save As .xlsm after only A3 changed: B3 alone", () => {
   assert.match(r.staleWarning, /saved 1 formula result\(s\) .*: S!B3\./);
 });
 
+test("Save in place (.xlsx patch) after A1 changed: the formulas left as they were, whose stored results read it, are named", () => {
+  const m = opened(book(ROWS));
+  m.sheets[0].cells[0][0] = "100";
+  const r = wb.serializeModel(m);
+  assert.deepEqual(r.cellNotes.stale.keys, ["S!B1", "S!B2"]);
+  assert.match(r.staleWarning, /saved 2 formula result\(s\) .*: S!B1 and 1 more\. Such a result may be out of date/);
+  // The patch leaves those cells as the file had them.
+  const ws = XLSX.read(r.bytes, { type: "array" }).Sheets.S;
+  assert.deepEqual([ws.B1.v, ws.B2.v, ws.B3.v], [7, 8, 9]);
+});
+
+test("Save in place (.xlsx patch) after a cell no stored result reads changed: no note", () => {
+  const m = opened(book(ROWS));
+  m.sheets[0].cells[1][0] = "20";
+  const r = wb.serializeModel(m);
+  assert.equal(r.staleWarning, undefined);
+});
+
 test("a cell that only the formula's own text names, past the cells shown, still counts once filled in", () => {
   const m = opened(book(`<row r="1">${f("B1", "FOOBAR(A9)", 7)}</row>`));
   while (m.sheets[0].cells.length < 9) m.sheets[0].cells.push([]);

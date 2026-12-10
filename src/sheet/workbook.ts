@@ -2376,7 +2376,20 @@ function patchPackage(model: Model, source: XlsxSource, invalid: string[], trunc
   if (updates.length === 0) return source.bytes;
 
   if (source.layoutError !== undefined) throw new XlsxPatchError(source.layoutError);
-  for (const [si, r, c] of staleStored(model, engine(), storedOut)) staleCells.push(`${model.sheets[si].name}!${XLSX.utils.encode_cell({ r, c })}`);
+  // A formula cell the patch leaves as it was keeps the result the file stores, which may be out of
+  // date as well: those that read a changed cell, and show their stored result here, are named too.
+  // They are found from the formulas' text first, so only those are worked out.
+  const left: [number, number, number][] = [];
+  model.sheets.forEach((sheet, si) => {
+    for (const key in sheet.fc ?? {}) {
+      const [r, c] = cellAt(key);
+      const text = sheet.cells[r]?.[c];
+      if (Formula.isFormula(text) && text === (source.snapshot[si]?.[r]?.[c] ?? "")) left.push([si, r, c]);
+    }
+  });
+  const stale = [...staleStored(model, engine(), storedOut), ...staleStored(model, engine(), left).filter(([si, r, c]) => engine().isStored(si, r, c))];
+  stale.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+  for (const [si, r, c] of stale) staleCells.push(`${model.sheets[si].name}!${XLSX.utils.encode_cell({ r, c })}`);
   return patchXlsx({
     bytes: source.bytes,
     workbookPart: source.workbookPart,
@@ -2457,6 +2470,8 @@ function staleStored(model: Model, engine: FormulaEngine, written: [number, numb
     for (const [ti, r1, c1, r2, c2] of refs) {
       const ch = changesOf(ti);
       if (ch.all) out = true;
+      looks -= ch.cells.length / 2;
+      if (looks < 0) out = true;
       for (let k = 0; k < ch.cells.length && !out; k += 2) if (ch.cells[k] >= r1 && ch.cells[k] <= r2 && ch.cells[k + 1] >= c1 && ch.cells[k + 1] <= c2) out = true;
       const rows = model.sheets[ti]?.cells ?? [];
       for (let rr = r1; rr <= r2 && rr < rows.length && !out; rr++) {
