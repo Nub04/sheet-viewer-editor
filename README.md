@@ -53,7 +53,9 @@ so opening a font does not load the PowerPoint renderer.
   PowerPoint opens the copy read-only, with no window, and with macros turned
   off (the deck is not opened unless PowerPoint reports them off). It opens it
   through automation, not in Protected View, and the copy, written afresh to
-  the Windows temp folder, carries no mark of where the file came from.
+  the Windows temp folder, carries no mark of where the file came from. So
+  Protected View, which sandboxes files downloaded from the internet, does not
+  apply even to a deck you downloaded.
 - **EPUB** (`.epub`): a reader with a table of contents, working links between
   chapters, text size, and light, sepia, and dark pages. Scripts inside a book
   never run.
@@ -333,7 +335,10 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     compressed `.mat` element that unpacks past 512 MB is listed as unreadable.
     All the variables of a `.mat` file together show at most 20,000,000 cells
     and 2,097,152 rows, as all the sheets of a workbook do; a variable past
-    them is shown read-only and saved as it was.
+    them is shown read-only and saved as it was. The compressed elements of a
+    file together unpack to at most 1,024 MB; the ones past that are listed as
+    unreadable. A variable whose name is longer than 63 bytes, or that has
+    more than 32 sizes, is listed as unreadable too.
     Both are kept unchanged when you save.
   - A shared formula longer than Excel's 8,192 characters is not expanded for
     the cells that share it; they show the formula text the `xlsx` library reads.
@@ -429,7 +434,10 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     to 80 characters, with control and direction characters shown as "?", as
     are the zero-width space and the tag characters some emoji flags use). A
     `.7z` or `.rar` file found larger than 512 MB as it is read, though listed
-    smaller, is skipped the same way.
+    smaller, is skipped the same way. Open refuses a file of an archive listed
+    larger than 512 MB, and stops reading one of a `.7z` or `.rar` found larger
+    as it is read. The list of a `.7z` or `.rar` may take at most 128 MB of
+    7-Zip's or bsdtar's output, about 750,000 entries with short names.
     Extract reads a `.zip` in batches of up to 64 MB of files (a file larger
     than that is a batch of its own), and the 1,024 MB applies to each batch,
     not to the whole archive, so an archive of any total size extracts in
