@@ -921,3 +921,51 @@ test("a variable of more than 32 dimensions is not read, and a note shows only t
   const neg = sized("neg", [1, 1, 1, 1, 1, -1]);
   assert.match(parseMat(file(neg)).variables[0].note, /size below 0 \(1×1×1×1×… \(6 dimensions\)\)/);
 });
+
+test("the compressed elements of one file unpack to at most 1,024 MB together; the rest are kept unread", () => {
+  // 17 elements of 1 x 8,388,608 zeros: 64 MB and a few bytes each, 1,088 MB in all, in about 1 MB of zlib.
+  const one = compressed(zeros("z", 1, 8_388_608));
+  const vars = parseMat(file(...Array(17).fill(one))).variables;
+  const refused = vars.map((v, i) => [i, v.name === "(unreadable)"]).filter(([, u]) => u).map(([i]) => i);
+  assert.deepEqual(refused, [15, 16]);
+  assert.match(vars[15].note, /unpack to more than 1,024 MB together/);
+  assert.match(vars[16].note, /unpack to more than 1,024 MB together/);
+  assert.ok(same(vars[16].raw, one));
+});
+
+/** A compressed 1 x n double variable of zeros, deflated a chunk at a time (n * 8 bytes are never held). */
+async function compressedZeros(name, n) {
+  const head = zeros(name, 1, 0);
+  // zeros(name, 1, 0) has an empty miDOUBLE element at its end; grow it and the miMATRIX to n doubles.
+  const bytes = n * 8;
+  const out = Buffer.from(head);
+  out.writeUInt32LE(out.readUInt32LE(4) + bytes, 4);
+  out.writeInt32LE(n, 8 + 16 + 8 + 4);
+  out.writeUInt32LE(bytes, out.length - 4);
+  const z = zlib.createDeflate();
+  const parts = [];
+  z.on("data", (d) => parts.push(d));
+  const done = new Promise((resolve) => z.on("end", resolve));
+  z.write(out);
+  const chunk = Buffer.alloc(8 * 1024 * 1024);
+  for (let left = bytes; left > 0; left -= chunk.length) {
+    if (!z.write(left >= chunk.length ? chunk : chunk.subarray(0, left))) await new Promise((r) => z.once("drain", r));
+  }
+  z.end();
+  await done;
+  const body = Buffer.concat(parts);
+  const el = new Uint8Array(8 + body.length);
+  new DataView(el.buffer).setUint32(0, mi.COMPRESSED, true);
+  new DataView(el.buffer).setUint32(4, body.length, true);
+  el.set(body, 8);
+  return el;
+}
+
+test("a compressed element past 512 MB is charged 512 MB: the elements after it are still read", async () => {
+  const big = await compressedZeros("big", 512 * 1024 * 1024 / 8 + 1);
+  const small = compressed(matrix("s", "double", [[1, 2]]));
+  const vars = parseMat(file(big, small, small)).variables;
+  assert.equal(vars[0].name, "(unreadable)");
+  assert.match(vars[0].note, /more than 512 MB/);
+  assert.deepEqual(vars.slice(1).map((v) => [v.name, v.editable]), [["s", true], ["s", true]]);
+});

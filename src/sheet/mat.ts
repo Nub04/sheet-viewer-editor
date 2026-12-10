@@ -3,7 +3,7 @@
 // other variable (cell, struct, object, sparse, complex, N-D) is kept as its
 // original bytes, so it survives a save untouched.
 import { inflateSync } from "zlib";
-import { MAX_MAT_ELEMENT_BYTES, MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_ROWS, countText } from "./limits";
+import { MAX_MAT_ELEMENT_BYTES, MAX_MAT_FILE_INFLATE_BYTES, MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_ROWS, countText } from "./limits";
 import { shownText } from "../shown";
 
 // Data types (miTYPE)
@@ -411,6 +411,7 @@ export function parseMat(bytes: Uint8Array): MatFile {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const variables: MatVariable[] = [];
   const shown: Shown = { cells: 0, rows: 0 };
+  const inflate: InflateBudget = { left: MAX_MAT_FILE_INFLATE_BYTES };
   let off = 128;
   while (off + 8 <= bytes.length) {
     let tag: Tag;
@@ -422,7 +423,7 @@ export function parseMat(bytes: Uint8Array): MatFile {
     // Compressed elements are not padded to 8 bytes.
     const end = tag.type === miCOMPRESSED ? tag.dataOffset + tag.nbytes : tag.nextOffset;
     const raw = bytes.slice(off, Math.min(end, bytes.length));
-    variables.push(parseElement(tag, bytes, view, littleEndian, raw, shown));
+    variables.push(parseElement(tag, bytes, view, littleEndian, raw, shown, inflate));
     if (end <= off) break;
     off = end;
   }
@@ -436,17 +437,39 @@ class ElementTooLarge extends Error {
   }
 }
 
+/** What the compressed elements of a file may still unpack to (see MAX_MAT_FILE_INFLATE_BYTES). */
+interface InflateBudget {
+  left: number;
+}
+
+class FileInflateSpent extends Error {
+  constructor() {
+    super(`The compressed elements of this file unpack to more than ${countText(MAX_MAT_FILE_INFLATE_BYTES / 1024 / 1024)} MB together`);
+  }
+}
+
 /**
  * A compressed element's bytes, refused past MAX_MAT_ELEMENT_BYTES: a few KB of zlib can
- * unpack to gigabytes, and without a limit all of it was held at once.
+ * unpack to gigabytes, and without a limit all of it was held at once. With `budget` (a read),
+ * refused too past what the file's elements may still unpack to. A refused element is charged
+ * what was unpacked before it stopped: one past 512 MB charges 512 MB, and one past what was left
+ * spends the rest, so the next ones are refused without unpacking.
  */
-function inflateElement(compressed: Uint8Array): Uint8Array {
+function inflateElement(compressed: Uint8Array, budget?: InflateBudget): Uint8Array {
+  const cap = budget ? Math.min(MAX_MAT_ELEMENT_BYTES, budget.left) : MAX_MAT_ELEMENT_BYTES;
+  if (cap <= 0) throw new FileInflateSpent();
+  let out: Uint8Array;
   try {
-    return inflateSync(compressed, { maxOutputLength: MAX_MAT_ELEMENT_BYTES });
+    out = inflateSync(compressed, { maxOutputLength: cap });
   } catch (err) {
-    if ((err as { code?: unknown })?.code === "ERR_BUFFER_TOO_LARGE") throw new ElementTooLarge();
+    if ((err as { code?: unknown })?.code === "ERR_BUFFER_TOO_LARGE") {
+      if (budget) budget.left -= cap;
+      throw cap < MAX_MAT_ELEMENT_BYTES ? new FileInflateSpent() : new ElementTooLarge();
+    }
     throw err;
   }
+  if (budget) budget.left -= out.length;
+  return out;
 }
 
 function unreadable(raw: Uint8Array, why: string): MatVariable {
@@ -466,13 +489,13 @@ function hidden(raw: Uint8Array): MatVariable {
   return { name: "", className: "", dims: [], data: [], editable: false, raw, visible: false };
 }
 
-function parseElement(tag: Tag, bytes: Uint8Array, view: DataView, le: boolean, raw: Uint8Array, shown: Shown): MatVariable {
+function parseElement(tag: Tag, bytes: Uint8Array, view: DataView, le: boolean, raw: Uint8Array, shown: Shown, budget: InflateBudget): MatVariable {
   if (tag.type === miCOMPRESSED) {
     let inflated: Uint8Array;
     try {
-      inflated = inflateElement(bytes.subarray(tag.dataOffset, tag.dataOffset + tag.nbytes));
+      inflated = inflateElement(bytes.subarray(tag.dataOffset, tag.dataOffset + tag.nbytes), budget);
     } catch (err) {
-      return unreadable(raw, err instanceof ElementTooLarge ? err.message : "A compressed element could not be decompressed");
+      return unreadable(raw, err instanceof ElementTooLarge || err instanceof FileInflateSpent ? err.message : "A compressed element could not be decompressed");
     }
     const inner = new DataView(inflated.buffer, inflated.byteOffset, inflated.byteLength);
     let innerTag: Tag;

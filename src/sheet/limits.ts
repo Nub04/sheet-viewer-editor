@@ -88,6 +88,14 @@ export const MAX_PART_NAME = 4096;
 export const MAX_MAT_ELEMENT_BYTES = 512 * 1024 * 1024;
 
 /**
+ * Most bytes all the compressed elements of one .mat file may unpack to together. Without it a
+ * file of many elements, each under MAX_MAT_ELEMENT_BYTES, unpacked all of them, so the time
+ * grew with the file's length; past it the rest of the file's compressed elements are not read,
+ * and are kept as they are.
+ */
+export const MAX_MAT_FILE_INFLATE_BYTES = 1024 * 1024 * 1024;
+
+/**
  * The heap limit, in MB, of the child process that reads a workbook with SheetJS (.xlsx,
  * .xlsm, .xlsb, .xls, .ods, and the package of an .xlsx/.xlsm backup). Its ceiling is a
  * quarter of the machine's memory, at least READ_HEAP_MIN_MB and at most READ_HEAP_MAX_MB.
