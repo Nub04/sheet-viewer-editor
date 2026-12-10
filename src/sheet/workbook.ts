@@ -50,6 +50,19 @@ interface FormulaEngine {
   value(sheet: number, row: number, col: number): unknown;
   /** True when the cell shows the result the file stores, as it could not be worked out here. */
   isStored(sheet: number, row: number, col: number): boolean;
+  /**
+   * isStored within a budget: null, the cell not known, once the engine has read more than
+   * `endReads` cells in all (stats().reads) or the clock is past `endMs` (Date.now()).
+   */
+  storedWithin(sheet: number, row: number, col: number, endReads: number, endMs: number): boolean | null;
+  /**
+   * From the formula's text alone: false when the formula, reading no formula cell, is worked out
+   * here whatever the cells it reads hold; true when it may show its stored result for a reason its
+   * text tells.
+   */
+  staticStored(sheet: number, row: number, col: number): boolean;
+  /** How often each speed-up answered, and the cells read so far (reads). */
+  stats(): { reads: number };
   /** True when that is because the formula reads too many cells (or #NAME?, with none stored). */
   tooLarge(sheet: number, row: number, col: number): boolean;
   /**
@@ -2388,9 +2401,8 @@ function patchPackage(model: Model, source: XlsxSource, invalid: string[], trunc
 
   if (source.layoutError !== undefined) throw new XlsxPatchError(source.layoutError);
   // A formula cell the patch leaves as it was keeps the result the file stores, which may be out of
-  // date as well: those that show their stored result here, and read a changed cell, are named too.
-  // Those that show it are found first, which works every such formula out; only they are then
-  // followed, so formulas worked out here take none of the check's steps.
+  // date as well: those that show their stored result here, and read a changed cell, are named too
+  // (see staleLeft).
   const left: [number, number, number][] = [];
   model.sheets.forEach((sheet, si) => {
     for (const key in sheet.fc ?? {}) {
@@ -2399,8 +2411,7 @@ function patchPackage(model: Model, source: XlsxSource, invalid: string[], trunc
       if (Formula.isFormula(text) && text === (source.snapshot[si]?.[r]?.[c] ?? "")) left.push([si, r, c]);
     }
   });
-  const shown = ([si, r, c]: [number, number, number]) => engine().isStored(si, r, c);
-  const found = staleStored(model, engine(), [...storedOut, ...left.filter(shown)]);
+  const found = staleLeft(model, engine(), storedOut, left);
   const stale = found.stale.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
   staleCells.push(...staleKeys(model, stale, found.unchecked.length));
   return patchXlsx({
@@ -2424,6 +2435,105 @@ function openedCellsOf(model: Model): string[][][] | undefined {
 
 /** Steps a staleness check may take, at most, for one save (see staleStored). */
 const STALE_LOOKS = 20_000_000;
+
+/**
+ * The cells an in-place save may read, at most, and the time it may take, to find out which formulas
+ * it leaves as they were show their stored result (see staleLeft). About half a second here for the
+ * slowest common reads (a wildcard criterion over 4,000,000 cells, 9 million cells a second).
+ */
+const SAVE_CHECK_READS = 4_000_000;
+const SAVE_CHECK_MS = 500;
+
+/**
+ * The stale formulas of an in-place save (see staleStored): of `written` (formulas the save writes,
+ * each known to show its stored result) and `left` (formulas it leaves as they were, each with a
+ * stored result in the file), those that show the stored result and read a changed cell.
+ *
+ * A formula that reads no formula cell, and whose text the engine works out (staticStored false),
+ * never shows its stored result: it is not worked out to find that out. The others are followed
+ * (staleStored, which works nothing out), and only those that read a changed cell are then worked
+ * out, within SAVE_CHECK_READS cells and SAVE_CHECK_MS in all; when the walk runs out of a tenth of
+ * its steps, the formulas found within that budget not to show their stored result are left out and
+ * it walks again with all of them. Past the budget, those not yet known are `unchecked`, neither named nor counted as checked,
+ * as are the ones the walk did not answer. Exported for tests, which give a smaller budget.
+ */
+export function staleLeft(
+  model: Model,
+  engine: FormulaEngine,
+  written: [number, number, number][],
+  left: [number, number, number][],
+  reads = SAVE_CHECK_READS,
+  ms = SAVE_CHECK_MS,
+): { stale: [number, number, number][]; unchecked: [number, number, number][] } {
+  const mayShow = mayShowStored(model, engine);
+  // Worked out within the budget, which starts at the first cell worked out: true or false, or null
+  // once it is spent (and from then on).
+  let endReads = -1;
+  let endMs = 0;
+  const answers = new Map<string, boolean | null>(written.map(([si, r, c]) => [`${si}:${r}:${c}`, true]));
+  let spent = false;
+  const shows = ([si, r, c]: [number, number, number]): boolean | null => {
+    const key = `${si}:${r}:${c}`;
+    let v = answers.get(key);
+    if (v !== undefined) return v;
+    if (endReads < 0) {
+      endReads = engine.stats().reads + reads;
+      endMs = Date.now() + ms;
+    }
+    v = spent ? null : engine.storedWithin(si, r, c, endReads, endMs);
+    if (v === null) spent = true;
+    answers.set(key, v);
+    return v;
+  };
+  const maybe = left.filter(mayShow);
+  // A first walk of a tenth of the steps. When it runs out (many formulas that read formulas, most of
+  // them worked out here), those found within the budget not to show their stored result are left
+  // out, and it walks again with all the steps.
+  let found = staleStored(model, engine, [...written, ...maybe], STALE_LOOKS / 10);
+  if (found.unchecked.length > 0) found = staleStored(model, engine, [...written, ...maybe.filter((cell) => shows(cell) !== false)]);
+  const stale: [number, number, number][] = [];
+  const unchecked: [number, number, number][] = [];
+  for (const cell of found.stale) {
+    const v = shows(cell);
+    if (v === true) stale.push(cell);
+    else if (v === null) unchecked.push(cell);
+  }
+  for (const cell of found.unchecked) if (shows(cell) !== false) unchecked.push(cell);
+  return { stale, unchecked };
+}
+
+/**
+ * Whether a formula cell may show its stored result, from the text of the formulas alone: false
+ * when the formula reads no formula cell and the engine works out its text (staticStored false);
+ * true otherwise. Exported for tests: a cell that shows its stored result is always one of these.
+ */
+export function mayShowStored(model: Model, engine: FormulaEngine): (cell: [number, number, number]) => boolean {
+  // The formula cells of each sheet, by column.
+  const formulaCells: CellIndex[] = [];
+  const formulasIn = (si: number): CellIndex => {
+    let ix = formulaCells[si];
+    if (ix) return ix;
+    ix = cellIndex();
+    const rows = model.sheets[si]?.cells ?? [];
+    for (let r = 0; r < rows.length; r++) for (let c = 0; c < rows[r].length; c++) if (Formula.isFormula(rows[r][c])) addCell(ix, r, c);
+    return (formulaCells[si] = sortIndex(ix));
+  };
+  const readsFormula = (refs: [number, number, number, number, number][]) =>
+    refs.some(([ti, r1, c1, r2, c2]) => {
+      const ix = formulasIn(ti);
+      for (let k = lowerBound(ix.cols, c1); k < ix.cols.length && ix.cols[k] <= c2; k++) {
+        const rows = ix.rows.get(ix.cols[k])!;
+        const i = lowerBound(rows, r1);
+        if (i < rows.length && rows[i] <= r2) return true;
+      }
+      return false;
+    });
+  return ([si, r, c]) => {
+    if (engine.staticStored(si, r, c)) return true;
+    const refs = engine.refsOf(si, r, c);
+    return refs === null || readsFormula(refs);
+  };
+}
 
 /** Cells of a sheet by column: each column's rows, in order, and the columns, in order. */
 interface CellIndex {

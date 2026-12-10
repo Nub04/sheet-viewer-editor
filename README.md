@@ -217,7 +217,9 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   reference (`=Rate*A1`, `=SUM(Table1[Amount])`), one with a function it does
   not have, or one it cannot read. Nor can it work out `ROW()` or `COLUMN()`
   with no reference, or `ROW` and `COLUMN` of anything but a reference (such
-  as `ROW(INDIRECT("A5"))`). Such a cell shows the result the file
+  as `ROW(INDIRECT("A5"))`), or an array formula: a range of more than one
+  cell where one value belongs, such as `=SUMPRODUCT((B1:B3>1)*1)` or
+  `=B1:B3*2`. Such a cell shows the result the file
   stores, in italics, with the tooltip "Stored result from the file; not
   recalculated here". It keeps that result when the cells it reads change,
   until you edit its formula. A function that catches errors, such as
@@ -235,7 +237,13 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   has changed. When a save writes one like that, it says so once, with how
   many and the first cell. The check follows chains of formulas of any length
   and looks at each range once; past 20,000,000 steps it stops, and the note
-  gives the number of results it did not check, without naming them. Saving to `.xls`, `.xlsb`, `.csv` or `.tsv` says so
+  gives the number of results it did not check, without naming them. A save
+  in place of an `.xlsx` or `.xlsm` checks the formulas it leaves as they
+  were too. It works none of them out for that when the formula reads no
+  formula cell and the grid can work out its text, as such a formula never
+  shows a stored result; the others that read a changed cell are worked out
+  within 4,000,000 cell reads and half a second in all, and the note counts
+  those it did not get to. Saving to `.xls`, `.xlsb`, `.csv` or `.tsv` says so
   for every stored result it writes, since those files keep no formula that
   could be worked out again.
   A formula's text result longer than 32,767 characters is `#VALUE!`, as in

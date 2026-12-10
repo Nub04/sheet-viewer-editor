@@ -349,6 +349,11 @@
   // Node and in the webview; with the parser's share (MAXNEST) and a formula's own tree (MAXTREE), a
   // quarter. A cell that would go past MAXDEPTH is worked out first, from the top (see top() below).
   const MAXDEPTH = 600, MAXTREE = 400, FIXED = 2, FNLEVELS = 3;
+  // storedWithin's budget ran out: neither an error value nor a limit of the formula's, so no
+  // handler on the way out keeps it as a cell's result.
+  const SPENT = Object.freeze({ spent: true });
+  // Reads between two looks at the clock in storedWithin.
+  const CLOCKSTEP = 4096;
   // Most formulas are small, and count as LIGHT; a larger one has its own count (createEngine's heavy).
   const LIGHT = 8;
   // The speed-ups (see createEngine's fast): ranges of fewer cells than SMALL take the walk. What
@@ -559,6 +564,14 @@
     // widest: the most cells one formula's ranges held so far (see stats).
     // outerR0: nread when the outermost walk under way began (see memoized).
     let nread = 0, cycleReads = 0, widest = 0, outerR0 = 0, outerC0 = 0;
+    // A budget for storedWithin: past readEnd reads, or past the clock's `until` (looked at every
+    // CLOCKSTEP reads), the work stops with SPENT. readCap is the next read to look at: Infinity
+    // outside storedWithin, so a read costs one comparison.
+    let readCap = Infinity, readEnd = Infinity, until = Infinity;
+    function overCap() {
+      if (nread > readEnd || Date.now() > until) throw SPENT;
+      readCap = Math.min(readEnd, nread + CLOCKSTEP);
+    }
     // opts.maxReads, opts.cycleReads: other limits, for tests.
     const maxReads = opts.maxReads || MAXREADS, cycleMax = opts.cycleReads || CYCLEREADS;
     // The formulas not worked out as too large (cellKey).
@@ -665,6 +678,7 @@
 
     function cellValue(si, r, c) {
       nread++;
+      if (nread > readCap) overCap();
       // Past the cycle budget, a walk that met a cell being worked out stops at its next read, when
       // the cell reading is in a circle (see lowMet). A cell in none, worked out inside such a walk,
       // reads on.
@@ -1619,6 +1633,27 @@
     // These walk ranges too, and are not kept (their results can be long texts): counted for CYCLEREADS only.
     for (const name of ['AVERAGEIF', 'TEXTJOIN', 'CONCATENATE', 'CONCAT', 'AND', 'OR', 'XOR']) if (!(name in early)) FN[name] = memoized(name, FN[name], false, () => false, (i) => name !== 'TEXTJOIN' || i >= 2);
 
+    // Whether argument i (of n) of the function `name` may be a range of more than one cell (see
+    // staticStored), `ranged` telling the same of the call's own place: IF, CHOOSE, IFERROR and IFNA
+    // give back such an argument as it is.
+    const RANGED = new Set(['SUM', 'PRODUCT', 'AVERAGE', 'MIN', 'MAX', 'MEDIAN', 'STDEV', 'STDEV.S', 'STDEV.P', 'STDEVP', 'VAR', 'VAR.S', 'VAR.P', 'VARP', 'COUNT', 'COUNTA', 'COUNTBLANK', 'SUMPRODUCT', 'AND', 'OR', 'XOR', 'CONCATENATE', 'CONCAT']);
+    const FIRSTRANGED = new Set(['LARGE', 'SMALL', 'ROWS', 'COLUMNS', 'INDEX', 'ISBLANK', 'ROW', 'COLUMN']);
+    function onlyRange(name, i) {
+      if (name === 'SUMPRODUCT') return true;
+      if (name === 'INDEX' || name === 'ROWS' || name === 'COLUMNS') return i === 0;
+      return name in early && early[name][1](i) === 'r';
+    }
+    function rangeArg(name, i, n, ranged) {
+      if (RANGED.has(name)) return true;
+      if (FIRSTRANGED.has(name)) return i === 0;
+      if (name === 'TEXTJOIN') return i >= 2;
+      if (name in early) return early[name][1](i) === 'r';
+      if (name === 'IF') return i > 0 && ranged;
+      if (name === 'CHOOSE') return i > 0 && ranged;
+      if (name === 'IFERROR' || name === 'IFNA') return i === 1 && ranged;
+      return false;
+    }
+
     // A cell asked for from outside. When a cell deep in its chain would go past MAXDEPTH, the work
     // stops there (TOODEEP) and that cell is worked out first, from here, with the cells above it held
     // busy, as they are while it is worked out inside them; then the work starts again, and finds it
@@ -1662,8 +1697,62 @@
       display: (si, r, c) => display(top(si, r, c)),
       // True when the cell shows the result the file stores, as it could not be worked out here.
       isStored: (si, r, c) => { top(si, r, c); return stored.size > 0 && stored.has(cellKey(si, r, c)); },
+      // isStored, within a budget: null, with the cell not known, once the engine has read more than
+      // `endReads` cells in all (see stats().reads) or the clock (Date.now()) is past `endMs`. Then the
+      // work stopped part way: the cells it finished are kept, the others are worked out again when asked.
+      storedWithin: (si, r, c, endReads, endMs) => {
+        if (nread >= endReads || Date.now() > endMs) return null;
+        readEnd = endReads; until = endMs; readCap = Math.min(endReads, nread + CLOCKSTEP);
+        try { top(si, r, c); } catch (e) { if (e === SPENT) return null; throw e; } finally { readCap = readEnd = until = Infinity; }
+        return stored.size > 0 && stored.has(cellKey(si, r, c));
+      },
+      // From the formula's text alone, without working anything out: false when the formula, reading
+      // no formula cell, is worked out here, whatever the cells it reads hold. True when it may show
+      // its stored result for a reason its text tells: text that cannot be read, a name, a function the
+      // engine does not have, a range where one value belongs (see scalar and rangeOf), ROW or COLUMN
+      // of anything but a reference, TEXT with a format that is not a short literal, more than MAXREADS
+      // cells, or a workbook that shows only stored results. A formula that reads a formula cell may
+      // show it for that cell (a circle, a chain, a cell that cannot be worked out): the caller looks.
+      staticStored: (si, r, c) => {
+        const rw = rawAt(si, r, c);
+        if (!isFormula(rw) || opts.formulas === false) return false;
+        if (opts.storedOnly) return true;
+        let ast = asts.get(rw);
+        if (!ast) {
+          let w;
+          try { ast = parse(rw.slice(1)); w = levelsOf(ast); } catch (e) { return true; }
+          if (w > LIGHT) heavy.set(ast, w);
+          asts.set(rw, ast);
+          noteRanges(ast);
+        }
+        const rg = rangesOf.get(ast);
+        if (rg !== undefined && readsOf(rg, si) > maxReads) return true;
+        // Each node with whether a range of more than one cell may stand there.
+        const todo = [ast, false];
+        while (todo.length > 0) {
+          const ranged = todo.pop(), n = todo.pop();
+          switch (n.k) {
+            case 'name': case 'unsup': return true;
+            case 'ref': if (cellLikeName(n) || (!n.single && !ranged)) return true; break;
+            case 'fn': {
+              const name = n.name;
+              if (!FN[name]) return true;
+              if ((name === 'ROW' || name === 'COLUMN') && (n.args.length === 0 || n.args[0].k !== 'ref')) return true;
+              if (name === 'TEXT' && (n.args.length !== 2 || n.args[1].k !== 'lit' || typeof n.args[1].v !== 'string' || n.args[1].v.length > 100)) return true;
+              for (let i = 0; i < n.args.length; i++) {
+                // Where only a range is taken (see rangeOf), anything but a reference may not be one.
+                if (n.args[i].k !== 'ref' && onlyRange(name, i)) return true;
+                todo.push(n.args[i], rangeArg(name, i, n.args.length, ranged));
+              }
+              break;
+            }
+            default: if (n.a) todo.push(n.a, false); if (n.b) todo.push(n.b, false);
+          }
+        }
+        return false;
+      },
       // How often each speed-up answered (for tests).
-      stats: () => ({ ...hits, slots, memos: memo.size, cycleReads, widest }),
+      stats: () => ({ ...hits, slots, memos: memo.size, cycleReads, widest, reads: nread }),
       // The cells the formula in a cell reads, as written ([sheet, r1, c1, r2, c2], each range to its
       // sheet's used area; another formula's reads are not followed): [] for a cell without one, null
       // when they cannot be told from its text (a name, INDIRECT or OFFSET, text that cannot be read).
