@@ -352,8 +352,9 @@
   // prefixes and indexes hold SLOTS places at most (about 16 MB of values, and their maps); the memo
   // keeps MEMOS calls at most.
   const SMALL = 32, SLOTS = 2000000, MEMOS = 100000;
-  // A formula whose ranges hold more than MAXREADS cells, each range counted to the last row and
-  // column of its sheet that hold anything, is not worked out: the most cells a workbook holds
+  // A formula whose ranges hold more than MAXREADS cells, each range cut to its sheet's used area
+  // (see usedRows: the sheet's rows and its longest row as the model holds them, empty cells inside
+  // them counted), is not worked out: the most cells a workbook holds
   // (MAX_WORKBOOK_CELLS in limits.ts), so a formula may read a whole workbook once, and none may read
   // more. A function of the formula's text and the workbook only, the same in every order.
   const MAXREADS = 20000000;
@@ -756,8 +757,8 @@
     }
 
     const usedRows = (si) => (sheets[si] ? sheets[si].cells.length : 0);
-    // The used area of a sheet: its rows, and the length of its longest row. A cell past either holds
-    // nothing, reads as empty and is never worked out, so a walk over a range visits only the part
+    // The used area of a sheet: its rows, and the length of its longest row, as the model holds them
+    // (cells inside may be empty). A cell past either holds nothing, reads as empty and is never worked out, so a walk over a range visits only the part
     // inside it, and counts the rest. A range keeps its size (ROWS, COLUMNS, INDEX, COUNTBLANK, MATCH's
     // positions), and a walk the same order, so every result is what a walk of every cell gives.
     const widths = [];
