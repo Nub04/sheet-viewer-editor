@@ -30,8 +30,10 @@ function opened(bytes) {
 
 /**
  * n rows: B a number (or, computed, =A*2 over A), C the rank of B among them all, as Excel stores it.
+ * With wild, C counts B with a wildcard criterion instead (a number never matches one), which no
+ * index answers: each formula reads the whole column, as a rank did before the sorted index.
  */
-function ranks(n, computed = false) {
+function ranks(n, computed = false, wild = false) {
   const cells = {};
   const nums = Array.from({ length: n }, (_, r) => ((r + 1) * 7919) % 100003);
   const sorted = nums.slice().sort((a, b) => a - b);
@@ -47,7 +49,7 @@ function ranks(n, computed = false) {
       if (sorted[m] <= x) lo = m + 1;
       else hi = m;
     }
-    cells[`C${r}`] = { t: "n", v: n - lo, f: `COUNTIF(B$1:B$${n},">"&B${r})` };
+    cells[`C${r}`] = wild ? { t: "n", v: 0, f: `COUNTIF(B$1:B$${n},"*"&B${r})` } : { t: "n", v: n - lo, f: `COUNTIF(B$1:B$${n},">"&B${r})` };
   }
   return opened(xlsx(cells, `A1:E${n}`));
 }
@@ -114,8 +116,8 @@ test("over a computed column: an edit nothing reads works nothing out; one every
   const edited = ranks(1000, true);
   edited.sheets[0].cells[0][1] = "12345";
   assert.deepEqual(wb.staleLeft(edited, counted(edited).engine, [], leftOf(edited), undefined, 60000), { stale: [], unchecked: [] });
-  // With a budget of 20,000 cells, about 20 are worked out: the rest are counted, not named.
-  const small = ranks(1000, true);
+  // With a budget of 20,000 cells, about 20 wildcard counts are worked out: the rest are counted, not named.
+  const small = ranks(1000, true, true);
   small.sheets[0].cells[0][1] = "12345";
   const s = counted(small);
   const found = wb.staleLeft(small, s.engine, [], leftOf(small), 20000, 60000);
@@ -125,7 +127,7 @@ test("over a computed column: an edit nothing reads works nothing out; one every
   // Once spent, nothing more is worked out: one call says so.
   assert.equal(s.asked.storedWithin, 1000 - found.unchecked.length + 1);
   // Through the save (4,000,000 cells, about 1,330 of 3,000 ranks): the note counts the rest and says why.
-  const saved = ranks(3000, true);
+  const saved = ranks(3000, true, true);
   saved.sheets[0].cells[0][1] = "12345";
   const note = wb.serializeModel(saved).staleWarning ?? "";
   assert.match(note, /^Sheet Editor saved \d+ formula result\(s\) as the file stored them without checking whether they are out of date: it stops after 20,000,000 steps through the cells formulas read, and after working out 4,000,000 cells or for 500 ms/);
