@@ -31,7 +31,8 @@ export type CellContent =
   | { kind: "number"; value: number }
   | { kind: "boolean"; value: boolean }
   | { kind: "text"; value: string }
-  | { kind: "formula"; formula: string; result: FormulaResult };
+  /** result null: the formula only, with no value (one the save did not work out; Excel works it out on open). */
+  | { kind: "formula"; formula: string; result: FormulaResult | null };
 
 /** One cell to write. Row and column are zero-based, like the grid model. */
 export interface CellUpdate {
@@ -984,6 +985,11 @@ function cellElement(prefix: string, ref: string, keptAttrs: Attr[], content: Ce
       break;
     case "formula": {
       const result = content.result;
+      if (result === null) {
+        typeAttr = "";
+        body = `<${p}f>${escapeText(escapeFormulaText(storedFormula(content.formula)))}</${p}f>`;
+        break;
+      }
       const value =
         result.type === "n"
           ? { t: "", v: finiteNumber(result.value) }

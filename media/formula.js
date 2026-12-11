@@ -1142,7 +1142,7 @@
       for (let t = 0; t < pairs.length; t++) { keys[t] = pairs[t][0]; ats[t] = pairs[t][1]; rank[pairs[t][1]] = t; }
       words = Math.ceil(words);
       slots += words; S.words += words;
-      return (S.sorted[kind] = { keys, at: ats, rank, sums: new Map() });
+      return (S.sorted[kind] = { keys, at: ats, rank, sums: new Map(), S });
     }
     // The places st.lo to st.hi of the sorted index st.so stand for, in the walk's order.
     function stretch(st) {
@@ -1164,8 +1164,8 @@
       let P = so.sums.get(key);
       if (P === undefined) {
         const m = so.at.length, words = Math.ceil(m * 2.5) + 2;
-        if (slots + words > slotsMax) { so.sums.set(key, null); return null; }
-        slots += words;
+        if (slots + words > slotsMax || so.S.dead) { so.sums.set(key, null); return null; }
+        slots += words; so.S.words += words;
         P = { t: 0, vals: new Float64Array(m), num: new Uint8Array(m), size: 0, pre: null, cnt: null };
         so.sums.set(key, P);
       }
@@ -1188,7 +1188,7 @@
     // Snapshot S's maps would not fit (see matchesOf): S keeps nothing from now on; null.
     function letGo(S) {
       slots -= S.vals.length + S.words;
-      S.vals = NONE; S.text = null; S.num = null; S.dead = true; S.words = 0;
+      S.vals = NONE; S.text = null; S.num = null; S.sorted = null; S.dead = true; S.words = 0;
       return null;
     }
     // A walk in mode 1 is done: its snapshot is kept, if no read during it met a busy or held cell.

@@ -1920,8 +1920,9 @@ interface SaveValue {
 /**
  * The values a save that writes every formula's value writes, asked for cell by cell in the save's
  * order (sheets in order, each row by row). The formulas the user typed or edited are worked out
- * first, in that order, each in full (see MAXREADS); then the others within saveLimits.valueReads
- * reads, counted from the first of them. A formula already worked out (by then, in this engine)
+ * first, in that order, within saveLimits.valueReads reads (a typed formula may read many others);
+ * then the others within as many reads again, counted from the first of them. A typed formula past
+ * its budget has no stored result: it gives undefined, and is counted in past.count and past.none. A formula already worked out (by then, in this engine)
  * costs nothing. Past the budget a formula gives the result the file stored (stored: true), or
  * undefined for none; past.count and past.none count them. A formula counts as typed when the file
  * stored no result for its text and it is not as the file had it (when that is known).
@@ -1942,17 +1943,29 @@ function saveValues(model: Model, engine: () => FormulaEngine, cells?: (si: numb
       }),
     );
   });
-  for (const key of typed) {
-    const c = key % 16384;
-    const rest = (key - c) / 16384;
-    engine().value(Math.floor(rest / 1048576), rest % 1048576, c);
+  // The typed formulas, within a budget of their own: what they read can be many other formulas.
+  const typedPast = new Set<number>();
+  if (typed.size > 0) {
+    const typedEnd = engine().stats().reads + saveLimits.valueReads;
+    for (const key of typed) {
+      const c = key % 16384;
+      const rest = (key - c) / 16384;
+      if (engine().storedWithin(Math.floor(rest / 1048576), rest % 1048576, c, typedEnd, Infinity) === null) typedPast.add(key);
+    }
   }
   const stored = storedFallback(model);
   let end = -1;
   const past = { count: 0, none: 0 };
   const get = (si: number, r: number, c: number, raw: string): SaveValue | undefined => {
     const e = engine();
-    if (!typed.has(keyOfCell(si, r, c))) {
+    const key = keyOfCell(si, r, c);
+    if (typedPast.has(key)) {
+      // Typed past its budget: there is no stored result to write.
+      past.count++;
+      past.none++;
+      return undefined;
+    }
+    if (!typed.has(key)) {
       if (end < 0) end = e.stats().reads + saveLimits.valueReads;
       if (e.storedWithin(si, r, c, end, Infinity) === null) {
         past.count++;
@@ -2467,6 +2480,10 @@ function patchPackage(model: Model, source: XlsxSource, invalid: string[], trunc
   const engine = lazy(() => engineOf(model));
   const updates: CellUpdate[] = [];
   const storedOut: [number, number, number][] = [];
+  // The edited formulas are worked out within saveLimits.valueReads reads (one may read many other
+  // formulas); one past it is written as its formula only, which Excel works out when it opens the file.
+  let end = -1;
+  const past = { count: 0, none: 0 };
   const sheetCount = Math.max(model.sheets.length, source.snapshot.length);
   for (let si = 0; si < sheetCount; si++) {
     const before = source.snapshot[si] ?? [];
@@ -2482,6 +2499,15 @@ function patchPackage(model: Model, source: XlsxSource, invalid: string[], trunc
         const refused = refusedFormula(text, trusted);
         if (refused) invalid.push(ref());
         const kept = clampText(text, ref, truncated);
+        if (Formula.isFormula(kept) && !refused) {
+          if (end < 0) end = engine().stats().reads + saveLimits.valueReads;
+          if (engine().storedWithin(si, r, c, end, Infinity) === null) {
+            past.count++;
+            past.none++;
+            updates.push({ sheet: si, row: r, col: c, content: { kind: "formula", formula: kept.slice(1), result: null }, text: kept });
+            continue;
+          }
+        }
         const content = cellContent(kept, si, r, c, engine, refused);
         if (content.kind === "formula" && engine().isStored(si, r, c)) storedOut.push([si, r, c]);
         updates.push({ sheet: si, row: r, col: c, content, text: kept });
@@ -2504,7 +2530,7 @@ function patchPackage(model: Model, source: XlsxSource, invalid: string[], trunc
   });
   const found = staleLeft(model, engine(), storedOut, left);
   const stale = found.stale.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
-  staleCells.push(...staleKeys(model, stale, found.unchecked.length));
+  staleCells.push(...staleKeys(model, stale, found.unchecked.length), ...pastKey(past));
   return patchXlsx({
     bytes: source.bytes,
     workbookPart: source.workbookPart,
@@ -3019,11 +3045,17 @@ function staleNote(keys: string[], fileType: FileType): string | undefined {
   const notes: string[] = [];
   if (past > 0) {
     const kept = keepsFormulas(fileType);
+    const asStored = past - none;
+    const parts: string[] = [];
+    if (asStored > 0) parts.push(`saved ${asStored} formula result(s) as the file stored them`);
+    if (none > 0)
+      parts.push(
+        `saved ${none} formula(s) with no stored result ${fileType === "ods" ? "as the formula with an empty text result" : kept ? "as the formula with no result" : "as empty cells"}`,
+      );
     notes.push(
-      `Sheet Editor worked out the formulas for this save until it had read ${saveLimits.valueReads.toLocaleString("en-US")} cells, and saved the other ${past} ` +
-        `formula result(s) as the file stored them${none > 0 ? ` (${none} of them had none, and ${kept ? "were saved with the formula only" : "were saved empty"})` : ""}. ` +
+      `Sheet Editor stopped working out formulas for this save after ${saveLimits.valueReads.toLocaleString("en-US")} cell reads: it ${parts.join(", and ")}. ` +
         (kept
-          ? "Such a result may be out of date until a spreadsheet program works the formula out again."
+          ? "Such a formula's result may be out of date, or missing, until a spreadsheet program works it out again."
           : `A .${fileType} file keeps no formula, so each value stays as saved.`),
     );
   }

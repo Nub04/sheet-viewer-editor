@@ -248,18 +248,21 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   could be worked out again.
   A save that writes a value for every formula (a rebuild, Save As another
   workbook type, Save As `.csv` or `.tsv`) works out the formulas you typed
-  or edited first, then the others in sheet and row order until 20,000,000
-  cell reads in all. Past that, each is written with the result the file
-  stored (or, with none, as its formula only where the format keeps formulas,
-  else empty), and the save says how many. The budget counts reads, not time,
-  so the same file and edits always save the same bytes.
+  or edited first, within 20,000,000 cell reads, then the others in sheet and
+  row order within 20,000,000 more. Past that, each is written with the
+  result the file stored (or, with none, as its formula without a result
+  where the format keeps formulas, else empty), and the save says how many.
+  A save in place works out the formulas you typed within the same budget.
+  The budget counts reads, not time, so the same file and edits always save
+  the same bytes.
   Criteria in `COUNTIF`, `SUMIF`, `AVERAGEIF`, `COUNTIFS` and `SUMIFS` match
   as Excel does: a number matches numbers and text that reads as one, TRUE
   and FALSE match only TRUE and FALSE, text and wildcards match only text,
   and `<>` matches every value of another type. The grid holds an empty cell
   and a cell of empty text alike, so a criterion read from an empty cell, and
   `"="`, `"<>"` or `"*"` over a range that holds an empty cell, show the
-  stored result. A criterion that compares (`">"&B1`) against a number or a
+  stored result; a formula you type has none, so such a formula shows
+  `#NAME?`. A criterion that compares (`">"&B1`) against a number or a
   text is answered from one sort of the range, so a rank column of 50,000
   rows is worked out in about a second.
   A formula's text result longer than 32,767 characters is `#VALUE!`, as in

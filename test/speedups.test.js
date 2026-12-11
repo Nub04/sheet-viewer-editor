@@ -193,6 +193,19 @@ test("comparison criteria over mixed values: the sorted index gives what the wal
   assert.ok(compared > 6000 && sorted > 1000, `${compared} compared, ${sorted} from the index`);
 });
 
+test("a snapshot let go gives back the words of its sorted index and running totals too", () => {
+  const N = 100, cells = [];
+  for (let r = 0; r < N; r++) cells.push([String((r * 37) % 101), "", `=SUMIF(A$1:A$${N},"<"&A${r + 1},D$1:D$${N})`, String(r), `=COUNTIF(A$1:A$${N},A${r + 1})`]);
+  const e = Formula.createEngine([{ name: "S", cells }], { slots: 620 });
+  const w = Formula.createEngine([{ name: "S", cells }], { fast: false });
+  for (let r = 0; r < N; r++) assert.equal(e.value(0, r, 2), w.value(0, r, 2));
+  // The snapshot, its sorted index and the running totals of D: all of them held.
+  assert.ok(e.stats().sorted > 90 && e.stats().slots > 500, JSON.stringify(e.stats()));
+  // The equality index does not fit: the snapshot is let go, with all it held.
+  for (let r = 0; r < N; r++) assert.equal(e.value(0, r, 4), w.value(0, r, 4));
+  assert.equal(e.stats().slots, 0);
+});
+
 test("a rank column of 20,000 rows reads each cell a few times, not 20,000 times", () => {
   const N = 20000, cells = [];
   for (let r = 0; r < N; r++) cells.push([String(r % 50), String((r * 7919) % 100003), `=COUNTIF(B$1:B$${N},">"&B${r + 1})`, `=SUMIF(B$1:B$${N},"<"&B${r + 1},A$1:A$${N})`]);
