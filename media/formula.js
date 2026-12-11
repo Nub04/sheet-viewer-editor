@@ -1176,7 +1176,8 @@
           const q = so.at[P.t], i = Math.floor(q / w), v = peek(s.si, s.r1 + i, s.c1 + q - i * w);
           if (v === undefined) return null;
           if (typeof v !== 'number') continue;
-          if (!Number.isInteger(v) || (P.size += Math.abs(v)) > 9007199254740992) { so.sums.set(key, null); return null; }
+          if (!Number.isInteger(v) || Math.abs(v) > 9007199254740992 - P.size) { so.sums.set(key, null); return null; }
+          P.size += Math.abs(v);
           P.vals[P.t] = v; P.num[P.t] = 1;
         }
         const pre = new Float64Array(m + 1), cnt = new Int32Array(m + 1);

@@ -217,3 +217,18 @@ test("a rank column of 20,000 rows reads each cell a few times, not 20,000 times
   assert.ok(sorted > 2 * N - 10, `${sorted}`);
   assert.ok(Date.now() - t < 3000, `${Date.now() - t} ms`);
 });
+
+test("running totals are used only while every sum is exact: integers whose sizes add up past 2^53 are walked", () => {
+  for (const first of ["9007199254740992", "9007199254740991", "9007199254740990", "-9007199254740992", "4503599627370496", "1"]) {
+    const cells = [];
+    for (let r = 0; r < 40; r++) cells.push([String(r + 1), "", r === 0 ? first : "1", ""]);
+    cells[0][3] = '=SUMIF(A$1:A$40,">0",C$1:C$40)';
+    cells[1][3] = '=SUMIF(A$1:A$40,">-1",C$1:C$40)';
+    cells[2][3] = '=SUMIF(A$1:A$40,">1",C$1:C$40)';
+    cells[3][3] = '=AVERAGEIF(A$1:A$40,">1",C$1:C$40)';
+    cells[4][3] = '=SUMIF(A$1:A$40,"<=40",C$1:C$40)';
+    const walk = Formula.createEngine([{ name: "S", cells }], { fast: false });
+    const fast = Formula.createEngine([{ name: "S", cells }]);
+    for (let r = 0; r < 5; r++) assert.equal(Object.is(fast.value(0, r, 3), walk.value(0, r, 3)), true, `C1=${first} D${r + 1}: ${fast.value(0, r, 3)} vs ${walk.value(0, r, 3)}`);
+  }
+});
