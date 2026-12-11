@@ -1883,7 +1883,10 @@
       // isStored, within a budget: null, with the cell not known, once the engine has read more than
       // `endReads` cells in all (see stats().reads) or the clock (Date.now()) is past `endMs`. Then the
       // work stopped part way: the cells it finished are kept, the others are worked out again when asked.
+      // A cell already worked out is answered whatever the budget: it costs no read.
       storedWithin: (si, r, c, endReads, endMs) => {
+        const key = cellKey(si, r, c);
+        if (cache.has(key) && busy.size === 0) return stored.size > 0 && stored.has(key);
         if (nread >= endReads || Date.now() > endMs) return null;
         readEnd = endReads; until = endMs; readCap = Math.min(endReads, nread + CLOCKSTEP);
         try { top(si, r, c); } catch (e) { if (e === SPENT) return null; throw e; } finally { readCap = readEnd = until = Infinity; }

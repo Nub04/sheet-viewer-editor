@@ -1892,6 +1892,84 @@ function storedFallback(model: Model): Fallback {
 }
 
 /**
+ * Cells a save that writes every formula's value (a rebuild, Save As another type) may read to work
+ * out the formulas the user did not type, at most: past it, each of those is written with the result
+ * the file stored (see saveValues). Counted in reads, not time, in a fixed order, so the same file
+ * and edits always save the same bytes. 40,000,000: twice MAXREADS, so one formula of the largest
+ * size the engine works out always fits, and over 200 times the most any workbook of the Apache POI
+ * corpus reads in a full pass (174,334). About two seconds here at the slowest common reads (a
+ * wildcard criterion, 9 to 10 million cells a second). An object, so tests can give a smaller one.
+ */
+export const saveLimits = { valueReads: 40_000_000 };
+
+/** The key a note's list holds for formulas a save wrote past saveLimits (see staleNote): how many, and how many of those had no stored result. */
+const PAST = "\u0000past\u0000";
+
+/** What a save writes for one formula: its value, and whether it is the file's stored result. */
+interface SaveValue {
+  v: unknown;
+  stored: boolean;
+}
+
+/**
+ * The values a save that writes every formula's value writes, asked for cell by cell in the save's
+ * order (sheets in order, each row by row). The formulas the user typed or edited are worked out
+ * first, in that order, each in full (see MAXREADS); then the others within saveLimits.valueReads
+ * reads, counted from the first of them. A formula already worked out (by then, in this engine)
+ * costs nothing. Past the budget a formula gives the result the file stored (stored: true), or
+ * undefined for none; past.count and past.none count them. A formula counts as typed when the file
+ * stored no result for its text and it is not as the file had it (when that is known).
+ */
+function saveValues(model: Model, engine: () => FormulaEngine, cells?: (si: number) => boolean) {
+  const opened = model.openedLost ? undefined : openedCellsOf(model);
+  const typed = new Set<number>();
+  model.sheets.forEach((sheet, si) => {
+    if (cells && !cells(si)) return;
+    const before = opened?.[si] && !(sheet.moves?.length ?? 0) ? opened[si] : undefined;
+    sheet.cells.forEach((row, r) =>
+      row.forEach((raw, c) => {
+        if (!Formula.isFormula(raw)) return;
+        const hit = sheet.fc?.[`${r}:${c}`];
+        if (hit && hit[0] === raw) return;
+        if (before && (before[r]?.[c] ?? "") === raw) return;
+        typed.add(keyOfCell(si, r, c));
+      }),
+    );
+  });
+  for (const key of typed) {
+    const c = key % 16384;
+    const rest = (key - c) / 16384;
+    engine().value(Math.floor(rest / 1048576), rest % 1048576, c);
+  }
+  const stored = storedFallback(model);
+  let end = -1;
+  const past = { count: 0, none: 0 };
+  const get = (si: number, r: number, c: number, raw: string): SaveValue | undefined => {
+    const e = engine();
+    if (!typed.has(keyOfCell(si, r, c))) {
+      if (end < 0) end = e.stats().reads + saveLimits.valueReads;
+      if (e.storedWithin(si, r, c, end, Infinity) === null) {
+        past.count++;
+        const v = stored(si, r, c, raw);
+        if (v === undefined || v === null) {
+          past.none++;
+          return undefined;
+        }
+        // As the engine reads a stored result: an error as the file spells it is that error.
+        return { v: typeof v === "string" && Object.prototype.hasOwnProperty.call(Formula.ERRCODES, v) ? new Formula.XlErr(v) : v, stored: true };
+      }
+    }
+    return { v: e.value(si, r, c), stored: e.isStored(si, r, c) };
+  };
+  return { get, past };
+}
+
+/** The key that counts the formulas written past saveLimits, for staleNote. */
+function pastKey(past: { count: number; none: number }): string[] {
+  return past.count > 0 ? [`${PAST}${past.count}:${past.none}`] : [];
+}
+
+/**
  * Write each formula cell with its computed result (and the formula, where the format keeps it).
  * A formula Excel cannot read is left out, so its cell is saved as its text.
  */
@@ -1899,12 +1977,12 @@ function applyFormulas(
   ws: XLSX.WorkSheet,
   sheet: Sheet,
   si: number,
-  engine: FormulaEngine,
   fileType: FileType,
   invalid: string[],
   asText: Set<string> | null,
   errorResults: string[],
   storedOut: [number, number, number][],
+  values: ReturnType<typeof saveValues>["get"],
 ) {
   const keepsFormula = keepsFormulas(fileType);
   // Formulas read from the file are written back even where the syntax check would doubt them.
@@ -1918,8 +1996,16 @@ function applyFormulas(
         invalid.push(`${sheet.name}!${XLSX.utils.encode_cell({ r, c })}`);
         continue;
       }
-      const v = engine.value(si, r, c);
-      if (engine.isStored(si, r, c)) storedOut.push([si, r, c]);
+      const got = values(si, r, c, raw);
+      const isPackage = fileType === "xlsx" || fileType === "xlsm";
+      if (got === undefined) {
+        // Past the budget, with no stored result: the formula without one, where the format keeps formulas.
+        if (keepsFormula) (ws["!data"]![r] ??= [])[c] = { t: "s", f: isPackage ? escapeFormulaText(storedFormula(raw.slice(1))) : raw.slice(1) } as XLSX.CellObject;
+        else if (ws["!data"]![r]) delete ws["!data"]![r][c];
+        continue;
+      }
+      const v = got.v;
+      if (got.stored) storedOut.push([si, r, c]);
       let cell: XLSX.CellObject;
       if (v instanceof Formula.XlErr) {
         const code = Formula.ERRCODES[v.code];
@@ -1931,7 +2017,6 @@ function applyFormulas(
       } else if (typeof v === "number") cell = { t: "n", v };
       else if (typeof v === "boolean") cell = { t: "b", v };
       else cell = { t: "s", v: String(v) };
-      const isPackage = fileType === "xlsx" || fileType === "xlsm";
       if (isPackage && cell.t === "s") cell.v = escapeEncodedUnderscores(String(cell.v));
       if (keepsFormula) {
         // Excel's own spelling of the formula (with _xlfn. prefixes) is written to xlsx/xlsm only.
@@ -2918,9 +3003,24 @@ const UNCHECKED = "\u0000unchecked\u0000";
  * count of those not checked; see staleStored and staleKeys).
  */
 function staleNote(keys: string[], fileType: FileType): string | undefined {
-  const cells = keys.filter((k) => !k.startsWith(UNCHECKED));
+  const cells = keys.filter((k) => !k.startsWith(UNCHECKED) && !k.startsWith(PAST));
   const unchecked = keys.filter((k) => k.startsWith(UNCHECKED)).reduce((n, k) => n + Number(k.slice(UNCHECKED.length)), 0);
+  // Formulas written past saveLimits, and those of them with no stored result, over every save of the list.
+  const [past, none] = keys
+    .filter((k) => k.startsWith(PAST))
+    .map((k) => k.slice(PAST.length).split(":").map(Number))
+    .reduce(([a, b], [x, y]) => [a + x, b + y], [0, 0]);
   const notes: string[] = [];
+  if (past > 0) {
+    const kept = keepsFormulas(fileType);
+    notes.push(
+      `Sheet Editor worked out the formulas for this save until it had read ${saveLimits.valueReads.toLocaleString("en-US")} cells, and saved the other ${past} ` +
+        `formula result(s) as the file stored them${none > 0 ? ` (${none} of them had none, and ${kept ? "were saved with the formula only" : "were saved empty"})` : ""}. ` +
+        (kept
+          ? "Such a result may be out of date until a spreadsheet program works the formula out again."
+          : `A .${fileType} file keeps no formula, so each value stays as saved.`),
+    );
+  }
   if (cells.length > 0) {
     const first = `${refOf(cells[0])}${cells.length > 1 ? ` and ${cells.length - 1} more` : ""}`;
     notes.push(
@@ -3036,6 +3136,7 @@ function rewriteWorkbook(
   const used = new Set<string>();
   const engine = engineOf(model);
   const storedOut: [number, number, number][] = [];
+  const values = saveValues(model, () => engine);
   const packaged = model.fileType === "xlsx" || model.fileType === "xlsm";
   const fromText = !!model.delimited;
   model.sheets.forEach((sheet, si) => {
@@ -3075,7 +3176,7 @@ function rewriteWorkbook(
       },
     );
     const ws = XLSX.utils.aoa_to_sheet(rows, { dense: true });
-    applyFormulas(ws, sheet, si, engine, model.fileType, invalid, textNotFormulas(sheet), errorFormulas, storedOut);
+    applyFormulas(ws, sheet, si, model.fileType, invalid, textNotFormulas(sheet), errorFormulas, storedOut, values.get);
     // A formula's number result keeps the date format its cell had.
     eachKeptFormula(sheet, (r, c, format) => {
       const cell = ws["!data"]![r]?.[c];
@@ -3091,7 +3192,7 @@ function rewriteWorkbook(
   if (props.Names || props.WBProps) wb.Workbook = props;
   // The stored results written that may be out of date: in a format that keeps no formula, all of them.
   const found = keepsFormulas(model.fileType) ? staleStored(model, engine, storedOut) : { stale: storedOut, unchecked: [] };
-  staleCells.push(...staleKeys(model, found.stale, found.unchecked.length));
+  staleCells.push(...staleKeys(model, found.stale, found.unchecked.length), ...pastKey(values.past));
   const out = new Uint8Array(XLSX.write(wb, { type: "array", bookType: model.fileType as XLSX.BookType }));
   // The results written are the engine's, and the stored ones of formulas it cannot work out:
   // Excel works every formula out again when it opens the file, as after a patch.
@@ -3204,13 +3305,16 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
     const unstored: string[] = [];
     // The cells written with the result the file stored: a .csv/.tsv keeps no formula (see staleNote).
     const storedWritten: string[] = [];
+    const values = stored || !formulas ? undefined : saveValues(model, engine, (k) => k === si);
     const valueOf = (raw: string, ri: number, ci: number) => {
-      if (!stored) {
-        const v = engine().value(si, ri, ci);
-        if (engine().isStored(si, ri, ci)) storedWritten.push(`${chosen.name}!${XLSX.utils.encode_cell({ r: ri, c: ci })}`);
-        return v;
+      if (values) {
+        // Past the budget with no stored result: an empty cell.
+        const got = values.get(si, ri, ci, raw);
+        if (got === undefined) return null;
+        if (got.stored) storedWritten.push(`${chosen.name}!${XLSX.utils.encode_cell({ r: ri, c: ci })}`);
+        return got.v;
       }
-      const v = stored(si, ri, ci, raw);
+      const v = stored!(si, ri, ci, raw);
       if (v === undefined) unstored.push(XLSX.utils.encode_cell({ r: ri, c: ci }));
       else storedWritten.push(`${chosen.name}!${XLSX.utils.encode_cell({ r: ri, c: ci })}`);
       return v;
@@ -3218,6 +3322,7 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
     const cells = chosen.cells.map((row, ri) =>
       row.map((raw, ci) => (formulas && Formula.isFormula(raw) && !asText?.has(`${ri}:${ci}`) ? shown(valueOf(raw, ri, ci), ri, ci) : raw)),
     );
+    if (values) storedWritten.push(...pastKey(values.past));
     if (unstored.length > 0) {
       throw new Error(
         `Sheet Editor cannot save the ${noun} "${shownText(chosen.name, 80)}" as .${target}: another sheet of this workbook is too large and only part of it is shown, so formulas cannot be worked out here, ` +
