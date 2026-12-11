@@ -250,9 +250,10 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
   workbook type, Save As `.csv` or `.tsv`) works out the formulas you typed
   or edited first, within 20,000,000 cell reads, then the others in sheet and
   row order within 20,000,000 more. Past that, each is written with the
-  result the file stored (or, with none, as its formula without a result
-  where the format keeps formulas, else empty), and the save says how many.
-  A save in place works out the formulas you typed within the same budget.
+  result the file stored (or, with none, as its formula without a result,
+  or with an empty text result in `.ods`, where the format keeps formulas,
+  else empty), and the save says how many. A save in place of an `.xlsx` or
+  `.xlsm` works out the formulas you typed within the same budget.
   The budget counts reads, not time, so the same file and edits always save
   the same bytes.
   Criteria in `COUNTIF`, `SUMIF`, `AVERAGEIF`, `COUNTIFS` and `SUMIFS` match
