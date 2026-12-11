@@ -78,12 +78,13 @@ test("a call's key reads no cell the call would not: one cell where a range goes
   }
 });
 
-test("a number criterion counts TRUE as 1 and FALSE as 0, as the walk does, with the index too", () => {
+test("a number criterion does not count TRUE or FALSE, with the index as with the walk", () => {
   const cells = Array.from({ length: 40 }, (_, r) => [["1", "TRUE", "0", "FALSE", "x"][r % 5], `=COUNTIF(A$1:A$40,${r % 2})`]);
   const e = Formula.createEngine([{ name: "S", cells }]);
   const w = Formula.createEngine([{ name: "S", cells }], { fast: false });
   for (let r = 0; r < 40; r++) assert.equal(e.value(0, r, 1), w.value(0, r, 1));
-  assert.equal(e.value(0, 1, 1), 16);
+  assert.equal(e.value(0, 1, 1), 8);
+  assert.equal(e.value(0, 0, 1), 8);
 });
 
 test("an exact lookup over a column holding NaN finds what the walk finds", () => {
@@ -155,4 +156,51 @@ test("the memo counts its keys' characters toward its cap", () => {
   for (let r = 0; r < 200; r++) assert.equal(e.value(0, r, 1), 0);
   // A key of 200 characters or more takes 8 + 50 words: 2,000 hold 34 of them at most.
   assert.ok(e.stats().memos <= 34, JSON.stringify(e.stats()));
+});
+
+// The sorted index: COUNTIF, SUMIF, AVERAGEIF, COUNTIFS and SUMIFS with <, >, <=, >= (and COUNTIF
+// with <>) against a number or a text, answered from one sort of the range's values.
+test("comparison criteria over mixed values: the sorted index gives what the walk gives, in any order and with little room", () => {
+  const vals = ["1", "2", "-0", "0", "2.5", "1e300", "9007199254740993", "4503599627370496", "a", "B", "b", "ß", "zz", "", "TRUE", "FALSE", "#N/A", "7"];
+  const crits = ['">"&', '"<"&', '">="&', '"<="&', '"<>"&'];
+  let compared = 0, sorted = 0;
+  for (let s = 1; s <= 6; s++) {
+    const rnd = rng(s * 31337), ri = (k) => Math.floor(rnd() * k), pick = (a) => a[ri(a.length)];
+    const N = 80;
+    const cells = [];
+    for (let r = 0; r < N; r++) {
+      // A: mixed values; B: whole numbers (s odd), or not, or a formula; C to G: the formulas.
+      const b = s % 2 ? String(ri(9) - 4) : pick(["0.1", "0.2", "1e300", "-1e300", "3", "x"]);
+      const k = pick(crits), at = `A${1 + ri(N)}`;
+      cells.push([pick(vals), r % 7 === 0 ? `=A${r + 1}&""` : b, `=COUNTIF(A$1:A$${N},${k}${at})`, `=SUMIF(A$1:A$${N},${k}${at},B$1:B$${N})`,
+        `=AVERAGEIF(A$1:A$${N},${k}${at},B$1:B$${N})`, `=COUNTIFS(A$1:A$${N},${k}${at},B$1:B$${N},">0")`, `=SUMIFS(B$1:B$${N},A$1:A$${N},${k}${at})`]);
+    }
+    const all = [];
+    for (let r = 0; r < N; r++) for (let c = 0; c < 7; c++) all.push([r, c]);
+    for (const order of [all, all.slice().reverse()]) {
+      for (const slots of [undefined, 200]) {
+        const fast = Formula.createEngine([{ name: "S", cells }], { slots, maxDepth: s % 3 ? undefined : 9 });
+        const walk = Formula.createEngine([{ name: "S", cells }], { fast: false });
+        for (const [r, c] of order) {
+          const a = Formula.display(fast.value(0, r, c)) + (fast.isStored(0, r, c) ? "*" : "");
+          assert.equal(a, Formula.display(walk.value(0, r, c)) + (walk.isStored(0, r, c) ? "*" : ""), `seed ${s} ${r + 1}:${c} ${cells[r][c]}`);
+          compared++;
+        }
+        sorted += fast.stats().sorted;
+      }
+    }
+  }
+  assert.ok(compared > 6000 && sorted > 1000, `${compared} compared, ${sorted} from the index`);
+});
+
+test("a rank column of 20,000 rows reads each cell a few times, not 20,000 times", () => {
+  const N = 20000, cells = [];
+  for (let r = 0; r < N; r++) cells.push([String(r % 50), String((r * 7919) % 100003), `=COUNTIF(B$1:B$${N},">"&B${r + 1})`, `=SUMIF(B$1:B$${N},"<"&B${r + 1},A$1:A$${N})`]);
+  const e = Formula.createEngine([{ name: "S", cells }]);
+  const t = Date.now();
+  for (let r = 0; r < N; r++) { e.value(0, r, 2); e.value(0, r, 3); }
+  const { reads, sorted } = e.stats();
+  assert.ok(reads < 10 * N, `${reads} reads`);
+  assert.ok(sorted > 2 * N - 10, `${sorted}`);
+  assert.ok(Date.now() - t < 3000, `${Date.now() - t} ms`);
 });

@@ -78,13 +78,18 @@ test("wildcard criteria match as the regular expression did, over 4,000 generate
   const e = engineOver(rows);
   let differ = [];
   for (let r = 0; r < rows.length; r++) {
-    const want = oldCritPred(rows[r][1])(e.value(0, r, 0)) ? 1 : 0;
+    // Against text; a number, TRUE or FALSE, or an empty cell take the rules of criteria.test.js.
+    const v = e.value(0, r, 0);
+    if (typeof v !== "string") continue;
+    const want = oldCritPred(rows[r][1])(v) ? 1 : 0;
     if (e.value(0, r, 2) !== want) differ.push(JSON.stringify(rows[r].slice(0, 2)));
   }
   assert.deepEqual(differ, []);
   // The cases reach both answers often enough to mean something.
   const ones = rows.filter((_, r) => e.value(0, r, 2) === 1).length;
   assert.ok(ones > 1000 && ones < 3000, `${ones} of 4,000 match`);
+  const texts = rows.filter((_, r) => typeof e.value(0, r, 0) === "string").length;
+  assert.ok(texts > 2500, `${texts} texts`);
 });
 
 test("a criterion with many wildcards over a long text takes milliseconds", () => {
@@ -154,7 +159,8 @@ test("a walk that skips the cells past the used area gives what a walk of every 
     const r1 = int(8) + 1, c1 = int(6);
     return `${sheet ? sheet + "!" : ""}${col(c1)}${r1}:${col(c1 + m[3].charCodeAt(0) - m[1].charCodeAt(0))}${r1 + Number(m[4]) - Number(m[2])}`;
   };
-  const crit = () => any(['""', '"<>"', '"<>a"', '">1"', '"a*"', '"="', "0", "1", '"<>5"', "TRUE"]);
+  // Not "=" or "<>": those tell an empty cell from empty text, and a padded cell is either (see criteria.test.js).
+  const crit = () => any(['""', '"<>b"', '"<>a"', '">1"', '"a*"', '"=a"', "0", "1", '"<>5"', "TRUE"]);
   const sh = () => (rand() < 0.3 ? "T" : rand() < 0.5 ? "S" : "");
   const forms = [
     () => `=SUM(${range(sh())})`, () => `=COUNT(${range(sh())})`, () => `=COUNTA(${range(sh())})`,

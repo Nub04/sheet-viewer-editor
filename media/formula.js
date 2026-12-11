@@ -555,7 +555,7 @@
     // opts.slots, opts.memoWords: another SLOTS or MEMOWORDS, for tests.
     const slotsMax = opts.slots || SLOTS, memoMax = opts.memoWords || MEMOWORDS;
     let circs = 0;
-    const hits = { memo: 0, prefix: 0, group: 0, lookup: 0 };
+    const hits = { memo: 0, prefix: 0, group: 0, lookup: 0, sorted: 0 };
     const memo = new Map(), prefixes = new Map(), snaps = new Map(), looks = new Map(), seen = new Set();
     // The words the prefixes and indexes hold, all together (see SLOTS): past slotsMax, the walk.
     // memoWords: the memo's (see MEMOWORDS).
@@ -674,6 +674,21 @@
       }
       rg.si = si; rg.n = n;
       return n;
+    }
+
+    // A cell's value without reading it (no read counted, nothing worked out): a cell without a
+    // formula, or a formula's value in the cache; undefined for one not worked out yet, or that
+    // cannot be (whose read would be UNSUPPORTED).
+    function peek(si, r, c) {
+      const hit = cache.get(cellKey(si, r, c));
+      if (hit !== undefined) return hit instanceof Unworked ? undefined : hit;
+      const rw = rawAt(si, r, c);
+      if (isFormula(rw) && opts.formulas !== false) return undefined;
+      if (opts.kept && typeof rw === 'string' && rw !== '') {
+        const v = keptValue(si, r, c, rw);
+        if (v !== undefined) return v;
+      }
+      return coerceRaw(rw);
     }
 
     function cellValue(si, r, c) {
@@ -989,20 +1004,15 @@
     }
 
     // ---- the group index (COUNTIF, SUMIF, COUNTIFS, SUMIFS)
-    // A criterion that is a plain value: { text } (its folded text: the cells whose text, or shown
-    // value, is that text without case), or { num, loose } (the numbers, and texts that read as
-    // numbers, equal to it; loose: a number criterion, which TRUE and FALSE match as 1 and 0 too), as
-    // critPred reads it. null for every other criterion (operators, wildcards, ~, blanks, TRUE,
-    // FALSE, errors): those take the walk.
-    function plainCrit(c) {
-      if (typeof c === 'number') return c === c ? { text: undefined, num: c, loose: true } : null;
-      if (typeof c !== 'string' || c.length > 255) return null;
-      const m = /^(>=|<=|<>|>|<|=)?([\s\S]*)$/.exec(c);
-      if (m[1] !== undefined && m[1] !== '' && m[1] !== '=') return null;
-      const rest = m[2];
-      if (NUMLIT.test(rest.trim())) return { text: undefined, num: parseFloat(rest), loose: false };
-      if (rest === '' || /[*?~]/.test(rest)) return null;
-      return { text: foldedText(rest), num: 0, loose: false };
+    // A criterion (see critOf) that is a plain value: { text } (its folded text: the texts, and error
+    // values shown as text, that are that text without case), or { num } (the numbers, and texts that
+    // read as numbers, equal to it), as critTest reads it. null for every other criterion (operators,
+    // wildcards, ~, blanks, TRUE, FALSE): those take the walk, or the sorted index (see sortedOf).
+    function plainCrit(k) {
+      if (k.op !== '' && k.op !== '=') return null;
+      if (k.kind === NUMK) return k.n === k.n ? { text: undefined, num: k.n } : null;
+      if (k.kind !== TEXTK || k.rest === '' || /[*?~]/.test(k.rest)) return null;
+      return { text: foldedText(k.rest), num: 0 };
     }
     const NONE = [];
     // The places (i * w + j, in the walk's order) of snapshot S that criterion pc matches, or null (the walk).
@@ -1016,7 +1026,7 @@
           let n = 0;
           for (let q = 0; q < S.vals.length; q++) {
             const v = S.vals[q];
-            if (v === null || v === undefined) continue;
+            if (typeof v !== 'string' && !(v instanceof XlErr)) continue;
             const t = foldedText(typeof v === 'string' ? v : display(v));
             const list = m.get(t);
             if (list === undefined) { m.set(t, [q]); n += keyWords(9, t); } else { list.push(q); n++; }
@@ -1034,7 +1044,7 @@
           let x;
           if (typeof v === 'number') x = v;
           else if (typeof v === 'string' && NUMLIT.test(v.trim())) x = parseFloat(v);
-          else { if (typeof v === 'boolean') S.bools = true; continue; }
+          else continue;
           if (x !== x) continue;
           const list = m.get(x);
           if (list === undefined) { m.set(x, [q]); n += 9; } else { list.push(q); n++; }
@@ -1042,14 +1052,16 @@
         }
         S.num = m; S.words += n; slots += n;
       }
-      if (pc.loose && S.bools) return null;
       return S.num.get(pc.num) || NONE;
     }
     // At a walk's first start (st.mode undefined), over the range g read in rows x cols places, with
     // the first criterion crit: mode 2 (st.list: the places it matches, from the index) when g has
     // a snapshot of its values and crit is plain; else the walk, mode 1 (which keeps a snapshot of
     // g's values as it reads them: st.vals) when g was walked before, or mode 0.
-    function groupStart(st, g, rows, cols, crit) {
+    // With the sorted index (see sortedOf), mode 3: st.so, the index, and st.lo to st.hi, the
+    // stretch of it that a comparison matches; or, for COUNTIF (count), a criterion <> with a plain
+    // value: st.count, the places it matches.
+    function groupStart(st, g, rows, cols, p, count) {
       st.mode = 0;
       if (!fast) return;
       const [h, w] = boxOf(g, rows, cols);
@@ -1058,14 +1070,120 @@
       const S = snaps.get(key);
       if (S !== undefined) {
         if (S.dead) return;
-        const pc = plainCrit(crit);
-        const list = pc === null ? null : matchesOf(S, pc);
-        if (list !== null) { hits.group++; st.mode = 2; st.list = list; st.w = w; st.k = 0; }
+        const k = p.crit, pc = plainCrit(k);
+        if (pc !== null) {
+          const list = matchesOf(S, pc);
+          if (list !== null) { hits.group++; st.mode = 2; st.list = list; st.w = w; st.k = 0; }
+          return;
+        }
+        // A criterion that is UNSUPPORTED at an empty cell is answered only where the walk meets none.
+        if (!p.sure && (h !== rows || w !== cols || nullsOf(S) > 0)) return;
+        if (count && k.op === '<>' && k.kind !== BOOLK) {
+          const eq = plainCrit({ kind: k.kind, op: '=', n: k.n, rest: k.rest });
+          const list = eq === null ? null : matchesOf(S, eq);
+          if (list !== null) { hits.sorted++; st.mode = 3; st.count = h * w - list.length; }
+          return;
+        }
+        const cmp = k.op === '<' || k.op === '>' || k.op === '<=' || k.op === '>=';
+        if (!cmp || !(k.kind === NUMK || (k.kind === TEXTK && k.rest !== ''))) return;
+        const so = sortedOf(S, k.kind);
+        if (so === null) return;
+        const x = k.kind === NUMK ? k.n : k.low;
+        const lo = k.op === '<' || k.op === '<=' ? 0 : k.op === '>' ? below(so.keys, x, true) : below(so.keys, x, false);
+        const hi = k.op === '>' || k.op === '>=' ? so.keys.length : k.op === '<' ? below(so.keys, x, false) : below(so.keys, x, true);
+        hits.sorted++; st.mode = 3; st.so = so; st.lo = lo; st.hi = hi; st.count = hi - lo; st.w = w;
         return;
       }
       if (!seen.has(key)) { seen.add(key); return; }
       if (slots + h * w > slotsMax) return;
       st.mode = 1; st.vals = new Array(h * w).fill(null); st.h = h; st.w = w; st.key = key; st.c0 = circs;
+    }
+    // The empty cells of snapshot S.
+    function nullsOf(S) {
+      if (S.nulls === undefined) { let n = 0; for (const v of S.vals) if (v === null) n++; S.nulls = n; }
+      return S.nulls;
+    }
+    // How many of the sorted keys are below x (or, with orEqual, not above it).
+    function below(keys, x, orEqual) {
+      let lo = 0, hi = keys.length;
+      while (lo < hi) { const m = (lo + hi) >>> 1; if (orEqual ? keys[m] <= x : keys[m] < x) lo = m + 1; else hi = m; }
+      return lo;
+    }
+    // The sorted index of snapshot S for criteria of kind NUMK or TEXTK that compare (<, >, <=, >=),
+    // made at its first use: keys, the values such a criterion compares (NUMK: the numbers, and texts
+    // that read as one, as numbers; TEXTK: the texts, lower-cased, as critTest compares them), in
+    // order; at[t], the place of keys[t]; rank[q], the place in keys of place q (-1 for none). The
+    // places a comparison matches are a stretch of keys, found in two binary searches. Counted toward
+    // SLOTS (keys a word each, or a text's words; at and rank half a word each); one that does not
+    // fit is not made, and the walk answers. null: the walk.
+    function sortedOf(S, kind) {
+      if (S.sorted === undefined) S.sorted = [null, undefined, undefined, undefined];
+      let so = S.sorted[kind];
+      if (so !== undefined) return so;
+      const vals = S.vals, n = vals.length, at = [];
+      let words = n / 2;
+      for (let q = 0; q < n; q++) {
+        const v = vals[q];
+        if (kind === NUMK) {
+          let x = v; if (typeof x === 'string' && NUMLIT.test(x.trim())) x = parseFloat(x);
+          if (typeof x !== 'number' || x !== x) continue;
+          at.push(q); words += 1.5;
+        } else {
+          if (typeof v !== 'string') continue;
+          at.push(q); words += keyWords(1.5, v);
+        }
+        if (slots + words > slotsMax) return (S.sorted[kind] = null);
+      }
+      const key = (q) => { const v = vals[q]; return kind === NUMK ? (typeof v === 'number' ? v : parseFloat(v)) : v.toLowerCase(); };
+      const pairs = at.map((q) => [key(q), q]);
+      pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1]));
+      const keys = kind === NUMK ? new Float64Array(pairs.length) : new Array(pairs.length);
+      const ats = new Int32Array(pairs.length), rank = new Int32Array(n).fill(-1);
+      for (let t = 0; t < pairs.length; t++) { keys[t] = pairs[t][0]; ats[t] = pairs[t][1]; rank[pairs[t][1]] = t; }
+      words = Math.ceil(words);
+      slots += words; S.words += words;
+      return (S.sorted[kind] = { keys, at: ats, rank, sums: new Map() });
+    }
+    // The places st.lo to st.hi of the sorted index st.so stand for, in the walk's order.
+    function stretch(st) {
+      const so = st.so, lo = st.lo, hi = st.hi;
+      if ((hi - lo) * 8 < so.rank.length) return Array.from(so.at.subarray(lo, hi)).sort((a, b) => a - b);
+      const out = [];
+      for (let q = 0; q < so.rank.length; q++) { const t = so.rank[q]; if (t >= lo && t < hi) out.push(q); }
+      return out;
+    }
+    // The sum and count of the numbers of range s (read at each place of the index's snapshot, of
+    // width w) over the stretch st.lo to st.hi, without a read: { t, n }; or null (the walk's way).
+    // Kept for s's corner as running totals in the index's order, made when every value of s at the
+    // index's places is known without working anything out (see peek; until then, null, and the next
+    // call goes on from there). Exact only when each of these numbers is a whole number and their
+    // sizes add up to no more than 2^53: then every sum along the way is exact, in any order, and
+    // gives the walk's bits; otherwise never kept (null from then on).
+    function sumsOver(st, s, w) {
+      const so = st.so, key = s.si + ',' + s.r1 + ',' + s.c1;
+      let P = so.sums.get(key);
+      if (P === undefined) {
+        const m = so.at.length, words = Math.ceil(m * 2.5) + 2;
+        if (slots + words > slotsMax) { so.sums.set(key, null); return null; }
+        slots += words;
+        P = { t: 0, vals: new Float64Array(m), num: new Uint8Array(m), size: 0, pre: null, cnt: null };
+        so.sums.set(key, P);
+      }
+      if (P === null) return null;
+      if (P.pre === null) {
+        const m = so.at.length;
+        for (; P.t < m; P.t++) {
+          const q = so.at[P.t], i = Math.floor(q / w), v = peek(s.si, s.r1 + i, s.c1 + q - i * w);
+          if (v === undefined) return null;
+          if (typeof v !== 'number') continue;
+          if (!Number.isInteger(v) || (P.size += Math.abs(v)) > 9007199254740992) { so.sums.set(key, null); return null; }
+          P.vals[P.t] = v; P.num[P.t] = 1;
+        }
+        const pre = new Float64Array(m + 1), cnt = new Int32Array(m + 1);
+        for (let t = 0; t < m; t++) { pre[t + 1] = pre[t] + P.vals[t]; cnt[t + 1] = cnt[t] + P.num[t]; }
+        P.pre = pre; P.cnt = cnt; P.vals = null; P.num = null;
+      }
+      return { t: P.pre[st.hi] - P.pre[st.lo], n: P.cnt[st.hi] - P.cnt[st.lo] };
     }
     // Snapshot S's maps would not fit (see matchesOf): S keeps nothing from now on; null.
     function letGo(S) {
@@ -1249,25 +1367,63 @@
     const joined = (texts, d) => { let n = 0; for (const t of texts) n += t.length; fits(n + Math.max(0, texts.length - 1) * d.length); return texts.join(d); };
     const opt = (a, i, d) => (a.length > i && a[i].k !== 'empty' ? true : false);
 
-    function critPred(c) {
+    // A criterion, read once: { kind, op, n | b | rest, re }. kind NUM: a number (a number, or text
+    // that reads as one after its operator); BOOL: TRUE or FALSE (the value, or that text, any case);
+    // TEXT: any other text (rest: after the operator, re: it as a wildcard pattern). op: '' (none),
+    // '=', '<>', '<', '>', '<=' or '>='. As Excel does, from countifExamples.xls: types do not cross
+    // (a number criterion matches numbers and text that reads as one, TRUE/FALSE only TRUE/FALSE, text
+    // only text and error values), except that <> matches every value of another type. "" matches an
+    // empty cell and empty text, "=" an empty cell only, "<>" all but an empty cell; a comparison with
+    // nothing after it matches no empty text. An empty criterion cell is read by Excel as 0, empty text
+    // as "": the engine holds both as an empty cell, so that criterion is UNSUPPORTED.
+    const NUMK = 1, BOOLK = 2, TEXTK = 3;
+    function critOf(c) {
       c = scalar(c);
       // As in Excel, a criterion text longer than 255 characters is #VALUE!.
       if (typeof c === 'string' && c.length > 255) throw E(VALUE);
-      if (typeof c === 'number' || typeof c === 'boolean') return (v) => v !== null && typeof v !== 'string' ? v == c : (typeof v === 'string' && NUMLIT.test(v.trim()) ? parseFloat(v) == c : false);
-      const s = c === null ? '' : String(c);
-      const m = /^(>=|<=|<>|>|<|=)?([\s\S]*)$/.exec(s); const op = m[1] || '='; const rest = m[2];
-      if (NUMLIT.test(rest.trim())) {
-        const n = parseFloat(rest);
-        return (v) => {
-          let x = v; if (typeof x === 'string' && NUMLIT.test(x.trim())) x = parseFloat(x);
-          if (typeof x !== 'number') return op === '<>';
-          return op === '=' ? x === n : op === '<>' ? x !== n : op === '>' ? x > n : op === '<' ? x < n : op === '>=' ? x >= n : x <= n;
-        };
+      if (c === null) throw UNSUPPORTED;
+      if (typeof c === 'number') return { kind: NUMK, op: '=', n: c };
+      if (typeof c === 'boolean') return { kind: BOOLK, op: '=', b: c };
+      const s = String(c);
+      const m = /^(>=|<=|<>|>|<|=)?([\s\S]*)$/.exec(s); const op = m[1] || ''; const rest = m[2];
+      if (NUMLIT.test(rest.trim())) return { kind: NUMK, op: op || '=', n: parseFloat(rest) };
+      const u = rest.toUpperCase();
+      if (u === 'TRUE' || u === 'FALSE') return { kind: BOOLK, op: op || '=', b: u === 'TRUE' };
+      return { kind: TEXTK, op, rest, re: globOf(rest), low: rest.toLowerCase() };
+    }
+    const cmpOp = (op, x, y) => (op === '=' ? x === y : op === '<>' ? x !== y : op === '>' ? x > y : op === '<' ? x < y : op === '>=' ? x >= y : x <= y);
+    // Whether criterion k matches v, a cell's value, or BLANK for an empty cell.
+    const BLANK = {};
+    function critTest(k, v) {
+      const op = k.op;
+      if (k.kind === NUMK) {
+        let x = v; if (typeof x === 'string' && NUMLIT.test(x.trim())) x = parseFloat(x);
+        if (typeof x !== 'number') return op === '<>';
+        return cmpOp(op, x, k.n);
       }
-      const re = globOf(rest);
-      if (op === '=') return (v) => (rest === '' ? v === null || v === '' : typeof v === 'string' ? re.test(v) : v !== null && re.test(display(v)));
-      if (op === '<>') return (v) => (typeof v === 'string' ? !re.test(v) : v === null ? rest !== '' : !re.test(display(v)));
-      return (v) => typeof v === 'string' && (op === '>' ? v.toLowerCase() > rest.toLowerCase() : op === '<' ? v.toLowerCase() < rest.toLowerCase() : op === '>=' ? v.toLowerCase() >= rest.toLowerCase() : v.toLowerCase() <= rest.toLowerCase());
+      if (k.kind === BOOLK) return typeof v === 'boolean' ? cmpOp(op, v ? 1 : 0, k.b ? 1 : 0) : op === '<>';
+      if (k.rest === '') {
+        if (op === '') return v === BLANK || v === '';
+        if (op === '=') return v === BLANK;
+        if (op === '<>') return v !== BLANK;
+        if (typeof v !== 'string' || v === '') return false;
+      } else if (op === '' || op === '=' || op === '<>') {
+        const hit = typeof v === 'string' ? k.re.test(v) : v instanceof XlErr ? k.re.test(display(v)) : false;
+        return op === '<>' ? !hit : hit;
+      }
+      if (typeof v !== 'string') return false;
+      const x = v.toLowerCase();
+      return op === '>' ? x > k.low : op === '<' ? x < k.low : op === '>=' ? x >= k.low : x <= k.low;
+    }
+    // The test of criterion c on a cell's value: an empty cell (null) where the answer for an empty
+    // cell and for empty text differ is UNSUPPORTED. p.blank: the answer for a cell known to be empty
+    // (past the used area); p.crit: the criterion (see critOf).
+    function critPred(c) {
+      const k = critOf(c);
+      const blank = critTest(k, BLANK), empty = critTest(k, '');
+      const p = blank === empty ? (v) => (v === null ? blank : critTest(k, v)) : (v) => { if (v === null) throw UNSUPPORTED; return critTest(k, v); };
+      p.blank = blank; p.crit = k; p.sure = blank === empty;
+      return p;
     }
     // A criterion's text as a wildcard pattern: * any run, ? any one character (one UTF-16 code unit),
     // ~* and ~? those characters themselves; every other character is itself, compared without case
@@ -1341,20 +1497,22 @@
       COUNTIF: (a, si) => {
         need(a, 2, 2); const g = rangeOf(a[0], si); const crit = scalar(ev(a[1], si)); const p = critPred(crit);
         const st = begin(a, sumInit); if (st.done) return ended(st);
-        if (st.mode === undefined) groupStart(st, g, rowsOf(g), colsOf(g), crit);
+        if (st.mode === undefined) groupStart(st, g, rowsOf(g), colsOf(g), p, true);
         // The index's places all match; a plain criterion matches no empty cell.
         if (st.mode === 2) return end(a, st.list.length);
+        if (st.mode === 3) return end(a, p.blank ? st.count + unvisited(g) : st.count);
         try {
           walkAll([g], rowsOf(g), colsOf(g), (i, j, st) => { const v = at(g, i, j); if (st.mode === 1 && i < st.h && j < st.w) st.vals[i * st.w + j] = v; if (p(v)) st.n++; }, st);
           groupEnd(st);
-          return end(a, p(null) ? st.n + unvisited(g) : st.n);
+          return end(a, p.blank ? st.n + unvisited(g) : st.n);
         } catch (e) { stop(a, st, e); throw e; }
       },
       SUMIF: (a, si) => {
         need(a, 2, 3); const g = rangeOf(a[0], si); const crit = scalar(ev(a[1], si)); const p = critPred(crit); const s = a.length > 2 ? rangeOf(a[2], si) : g;
         const st = begin(a, sumInit); if (st.done) return ended(st);
-        if (st.mode === undefined) groupStart(st, g, rowsOf(g), colsOf(g), crit);
+        if (st.mode === undefined) groupStart(st, g, rowsOf(g), colsOf(g), p);
         try {
+          if (st.mode === 3) { const r = sumsOver(st, s, st.w); if (r !== null) return end(a, r.t); st.list = stretch(st); st.mode = 2; st.k = 0; }
           // The walk reads g at each place, and s where g matches; g's cells are in the cache: only s is read.
           if (st.mode === 2) for (const list = st.list, w = st.w; st.k < list.length; st.k++) { const q = list[st.k], i = Math.floor(q / w); const v = at(s, i, q - i * w); if (typeof v === 'number') st.t += v; }
           else {
@@ -1369,19 +1527,28 @@
         let st = begin(a, sumInit);
         if (st.done) st = ended(st);
         else try {
-          walkAll([g, s], rowsOf(g), colsOf(g), (i, j, st) => { if (p(at(g, i, j))) { const v = at(s, i, j); if (typeof v === 'number') { st.t += v; st.n++; } } }, st);
+          if (st.mode === undefined) groupStart(st, g, rowsOf(g), colsOf(g), p);
+          let r = null;
+          if (st.mode === 3) { r = sumsOver(st, s, st.w); if (r === null) { st.list = stretch(st); st.mode = 2; st.k = 0; } }
+          if (r !== null) { st.t = r.t; st.n = r.n; }
+          else if (st.mode === 2) for (const list = st.list, w = st.w; st.k < list.length; st.k++) { const q = list[st.k], i = Math.floor(q / w); const v = at(s, i, q - i * w); if (typeof v === 'number') { st.t += v; st.n++; } }
+          else {
+            walkAll([g, s], rowsOf(g), colsOf(g), (i, j, st) => { const x = at(g, i, j); if (st.mode === 1 && i < st.h && j < st.w) st.vals[i * st.w + j] = x; if (p(x)) { const v = at(s, i, j); if (typeof v === 'number') { st.t += v; st.n++; } } }, st);
+            groupEnd(st);
+          }
           end(a, st);
         } catch (e) { stop(a, st, e); throw e; }
         if (!st.n) throw E(DIV0); return st.t / st.n;
       },
       COUNTIFS: (a, si) => {
         need(a, 2); if (a.length % 2) throw E(VALUE);
-        const gs = [], ps = []; let crit;
-        for (let i = 0; i < a.length; i += 2) { gs.push(rangeOf(a[i], si)); const c = scalar(ev(a[i + 1], si)); if (i === 0) crit = c; ps.push(critPred(c)); }
+        const gs = [], ps = [];
+        for (let i = 0; i < a.length; i += 2) { gs.push(rangeOf(a[i], si)); ps.push(critPred(ev(a[i + 1], si))); }
         const rows = rowsOf(gs[0]), cols = colsOf(gs[0]);
         const st = begin(a, sumInit); if (st.done) return ended(st);
-        if (st.mode === undefined) groupStart(st, gs[0], rows, cols, crit);
+        if (st.mode === undefined) groupStart(st, gs[0], rows, cols, ps[0]);
         try {
+          if (st.mode === 3) { st.list = stretch(st); st.mode = 2; st.k = 0; }
           // As the walk, at the places where the first range matches (its cells are in the cache).
           if (st.mode === 2) {
             for (const list = st.list, w = st.w; st.k < list.length; st.k++) { const q = list[st.k], i = Math.floor(q / w), j = q - i * w; if (gs.every((g, k) => k === 0 || ps[k](at(g, i, j)))) st.n++; }
@@ -1389,16 +1556,17 @@
           }
           const seen = walkAll(gs, rows, cols, (i, j, st) => { const x = at(gs[0], i, j); if (st.mode === 1 && i < st.h && j < st.w) st.vals[i * st.w + j] = x; if (ps[0](x) && gs.every((g, k) => k === 0 || ps[k](at(g, i, j)))) st.n++; }, st);
           groupEnd(st);
-          return end(a, ps.every((p) => p(null)) ? st.n + rows * cols - seen : st.n);
+          return end(a, ps.every((p) => p.blank) ? st.n + rows * cols - seen : st.n);
         } catch (e) { stop(a, st, e); throw e; }
       },
       SUMIFS: (a, si) => {
         need(a, 3); if (!(a.length % 2)) throw E(VALUE);
-        const s = rangeOf(a[0], si); const gs = [], ps = []; let crit;
-        for (let i = 1; i < a.length; i += 2) { gs.push(rangeOf(a[i], si)); const c = scalar(ev(a[i + 1], si)); if (i === 1) crit = c; ps.push(critPred(c)); }
+        const s = rangeOf(a[0], si); const gs = [], ps = [];
+        for (let i = 1; i < a.length; i += 2) { gs.push(rangeOf(a[i], si)); ps.push(critPred(ev(a[i + 1], si))); }
         const st = begin(a, sumInit); if (st.done) return ended(st);
-        if (st.mode === undefined) groupStart(st, gs[0], rowsOf(s), colsOf(s), crit);
+        if (st.mode === undefined) groupStart(st, gs[0], rowsOf(s), colsOf(s), ps[0]);
         try {
+          if (st.mode === 3) { st.list = stretch(st); st.mode = 2; st.k = 0; }
           if (st.mode === 2) for (const list = st.list, w = st.w; st.k < list.length; st.k++) { const q = list[st.k], i = Math.floor(q / w), j = q - i * w; if (gs.every((g, k) => k === 0 || ps[k](at(g, i, j)))) { const v = at(s, i, j); if (typeof v === 'number') st.t += v; } }
           else {
             walkAll([s, ...gs], rowsOf(s), colsOf(s), (i, j, st) => { const x = at(gs[0], i, j); if (st.mode === 1 && i < st.h && j < st.w) st.vals[i * st.w + j] = x; if (ps[0](x) && gs.every((g, k) => k === 0 || ps[k](at(g, i, j)))) { const v = at(s, i, j); if (typeof v === 'number') st.t += v; } }, st);
@@ -1638,6 +1806,21 @@
     // give back such an argument as it is.
     const RANGED = new Set(['SUM', 'PRODUCT', 'AVERAGE', 'MIN', 'MAX', 'MEDIAN', 'STDEV', 'STDEV.S', 'STDEV.P', 'STDEVP', 'VAR', 'VAR.S', 'VAR.P', 'VARP', 'COUNT', 'COUNTA', 'COUNTBLANK', 'SUMPRODUCT', 'AND', 'OR', 'XOR', 'CONCATENATE', 'CONCAT']);
     const FIRSTRANGED = new Set(['LARGE', 'SMALL', 'ROWS', 'COLUMNS', 'INDEX', 'ISBLANK', 'ROW', 'COLUMN']);
+    // Whether the criterion n (argument i of a criteria function) can never be UNSUPPORTED (see
+    // critPred), from its text and the cells it names: a literal, a reference to a cell that holds no
+    // formula, or ">" & anything (a comparison never is). Errors are not stored results: those count too.
+    function critSure(n, si) {
+      let v;
+      if (n.k === 'lit') v = n.v;
+      else if (n.k === 'bin' && n.op === '&' && n.a.k === 'lit' && typeof n.a.v === 'string' && n.a.v[0] === '>') return true;
+      else if (n.k === 'ref' && n.single && !cellLikeName(n)) {
+        const ti = sheetIndex(n.sheet, si);
+        if (ti < 0) return true;
+        v = peek(ti, n.r1, n.c1);
+        if (v === undefined) return false;
+      } else return false;
+      try { return critPred(v).sure; } catch (e) { return e instanceof XlErr; }
+    }
     function onlyRange(name, i) {
       if (name === 'SUMPRODUCT') return true;
       if (name === 'INDEX' || name === 'ROWS' || name === 'COLUMNS') return i === 0;
@@ -1742,6 +1925,7 @@
               for (let i = 0; i < n.args.length; i++) {
                 // Where only a range is taken (see rangeOf), anything but a reference may not be one.
                 if (n.args[i].k !== 'ref' && onlyRange(name, i)) return true;
+                if (name in early && early[name][1](i) === 'c' && !critSure(n.args[i], si)) return true;
                 todo.push(n.args[i], rangeArg(name, i, n.args.length, ranged));
               }
               break;
