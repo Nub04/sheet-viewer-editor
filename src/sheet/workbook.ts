@@ -1898,7 +1898,7 @@ function storedFallback(model: Model): Fallback {
  * and edits always save the same bytes. 20,000,000: MAXREADS, so one formula of the largest size the
  * engine works out always fits, and over 100 times the most any workbook of the Apache POI corpus
  * reads in a full pass (174,334). Saves of 50,000 rows of a wildcard criterion, the slowest common
- * reads, took 4.3 to 5.1 s here with 40,000,000 and take 2.3 to 3.3 s with this. An object, so tests
+ * reads, took 4.3 to 5.1 s here with 40,000,000 and take 2.0 to 3.4 s with this. An object, so tests
  * can give a smaller one.
  */
 export const saveLimits = { valueReads: 20_000_000 };
