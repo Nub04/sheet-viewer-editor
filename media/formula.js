@@ -1686,6 +1686,9 @@
       INDEX: (a, si) => {
         need(a, 2, 3); const g = rangeOf(a[0], si); let r = num(ev(a[1], si)), c = a.length > 2 ? num(ev(a[2], si)) : 1;
         if (a.length === 2 && rowsOf(g) === 1) { c = r; r = 1; }
+        // As in Excel, a position is truncated (2.5 is the second), and a negative one is #VALUE!.
+        if (r < 0 || c < 0) throw E(VALUE);
+        r = Math.trunc(r); c = Math.trunc(c);
         if (r < 1 || c < 1 || r > rowsOf(g) || c > colsOf(g)) throw E(REF);
         const v = at(g, r - 1, c - 1); if (v instanceof XlErr) throw v; return v;
       },

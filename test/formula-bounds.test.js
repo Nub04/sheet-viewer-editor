@@ -387,3 +387,9 @@ test("a chain of formulas of nested functions is counted by its functions: exact
   const { shown } = inChild({ sheets: [{ name: "S", cells: Array.from({ length: n }, (_, r) => [r === 0 ? "1" : f(r)]) }], read: [[0, n - 1, 0]] }, 60, ["--stack-size=160"]);
   assert.deepEqual(shown, [String(n)]);
 });
+
+test("INDEX truncates a fractional position, and a negative one is #VALUE!", () => {
+  const cells = [["10", "=INDEX(A1:A5,2.5)", "=INDEX(A1:B5,3.9,1.2)", "=INDEX(A1:A5,-1)", "=INDEX(A1:A5,0.5)", "=INDEX(A1:A5,5.99)", "=INDEX(A6:E6,2.7)"], ["20"], ["30"], ["40"], ["50"], ["a", "b", "c"]];
+  const e = Formula.createEngine([{ name: "S", cells }]);
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map((c) => e.display(0, 0, c)), ["20", "30", "#VALUE!", "#REF!", "50", "b"]);
+});
