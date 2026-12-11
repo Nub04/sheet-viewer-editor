@@ -31,7 +31,7 @@ export type CellContent =
   | { kind: "number"; value: number }
   | { kind: "boolean"; value: boolean }
   | { kind: "text"; value: string }
-  /** result null: the formula only, with no value (one the save did not work out; Excel works it out on open). */
+  /** result null: the formula with an empty text result (one the save did not work out; Excel works it out on open). */
   | { kind: "formula"; formula: string; result: FormulaResult | null };
 
 /** One cell to write. Row and column are zero-based, like the grid model. */
@@ -813,6 +813,83 @@ export function sharedFormulaTexts(files: Map<string, Uint8Array>, parts: (strin
   });
 }
 
+/**
+ * The formula cells of the given sheet parts that hold no value (no <v>, or an empty one) and no type
+ * but a number: "row:col" (zero-based) to formula text. SheetJS drops such a cell when it reads (a
+ * "str" one it keeps). Excel writes none, but other tools do. A shared dependent (no text of its own)
+ * is left to sharedFormulaTexts.
+ */
+export function valuelessFormulaTexts(files: Map<string, Uint8Array>, parts: (string | null)[]): Map<string, string>[] {
+  return parts.map((part) => {
+    const out = new Map<string, string>();
+    const data = part === null ? undefined : files.get(part);
+    if (!data) return out;
+    try {
+      // Such a cell ends "</f></c>" or "<f .../></c>", or holds "<v></v>" or "<v/>": look at the bytes
+      // first, so most sheets are never turned into a string. A namespace prefix is read in full.
+      const maybe = ["f></c>", "/></c>", "<v></v>", "<v/>", ":sheetData"].some((t) => hasAscii(data, t));
+      if (!maybe) return out;
+      const xml = decodeXml(data, part!);
+      const cells = xml.includes("<!--") || xml.includes("<![CDATA[") ? valuelessByTree(xml) : valuelessByScan(xml);
+      for (const cell of cells) {
+        if (cell.text.length > 0 && cell.text.length <= MAX_FORMULA_CHARS) out.set(`${cell.row - 1}:${cell.col - 1}`, cell.text);
+      }
+    } catch {
+      out.clear();
+    }
+    return out;
+  });
+}
+
+const ANY_F_RE = /<((?:[\w.-]+:)?)f\b([^>]*?)(?:\/>|>([^<]*)<\/\1f\s*>)/g;
+
+/** Whether a cell of type `t` whose value element is `v` (or none) holds no value SheetJS reads. */
+function valueless(t: string | undefined, v: string | undefined): boolean {
+  return (t === undefined || t === "n") && (v === undefined || v.trim() === "");
+}
+
+function valuelessByScan(xml: string): { row: number; col: number; text: string }[] {
+  const out: { row: number; col: number; text: string }[] = [];
+  ANY_F_RE.lastIndex = 0;
+  for (let m = ANY_F_RE.exec(xml); m; m = ANY_F_RE.exec(xml)) {
+    if (m[3] === undefined) continue;
+    const attrs = parseAttributes(m[2]);
+    if (attrIn(attrs, "t") === "shared" && attrIn(attrs, "ref") === undefined) continue;
+    // The <c> that holds this <f> is the nearest cell start before it, and ends at the next "</c>".
+    const cellOpen = "<" + m[1] + "c";
+    let start = xml.lastIndexOf(cellOpen, m.index);
+    while (start >= 0 && !/[\s>/]/.test(xml[start + cellOpen.length])) start = xml.lastIndexOf(cellOpen, start - 1);
+    if (start < 0) continue;
+    const openEnd = tagEnd(xml, start);
+    const close = xml.indexOf("</" + m[1] + "c>", m.index);
+    if (close < 0) continue;
+    const cellAttrs = parseAttributes(xml.slice(start + cellOpen.length, openEnd));
+    const body = xml.slice(m.index + m[0].length, close);
+    const v = new RegExp(`<${m[1]}v\\b[^>]*?(?:/>|>([\\s\\S]*?)</${m[1]}v>)`).exec(body);
+    if (!valueless(attrIn(cellAttrs, "t"), v ? (v[1] ?? "") : undefined)) continue;
+    const ref = parseCellRef(attrIn(cellAttrs, "r"));
+    if (ref) out.push({ ...ref, text: decodeEntities(m[3]) });
+  }
+  return out;
+}
+
+function valuelessByTree(xml: string): { row: number; col: number; text: string }[] {
+  const out: { row: number; col: number; text: string }[] = [];
+  const sheetData = child(parseTree(xml).root, "sheetData");
+  for (const row of sheetData?.children ?? []) {
+    for (const cell of row.children) {
+      const f = child(cell, "f");
+      if (!f || f.closeStart === undefined) continue;
+      if (attrValue(f, "t") === "shared" && attrValue(f, "ref") === undefined) continue;
+      const v = child(cell, "v");
+      if (!valueless(attrValue(cell, "t"), v ? (v.closeStart === undefined ? "" : xml.slice(v.openEnd, v.closeStart)) : undefined)) continue;
+      const ref = parseCellRef(attrValue(cell, "r"));
+      if (ref) out.push({ ...ref, text: decodeEntities(xml.slice(f.openEnd, f.closeStart)) });
+    }
+  }
+  return out;
+}
+
 interface SharedCell {
   row: number;
   col: number;
@@ -986,8 +1063,10 @@ function cellElement(prefix: string, ref: string, keptAttrs: Attr[], content: Ce
     case "formula": {
       const result = content.result;
       if (result === null) {
-        typeAttr = "";
-        body = `<${p}f>${escapeText(escapeFormulaText(storedFormula(content.formula)))}</${p}f>`;
+        // An empty text result: a cell with no <v>, or an untyped empty one, is dropped by SheetJS
+        // (and was by this reader before valuelessFormulaTexts); one typed "str" opens as its formula.
+        typeAttr = ' t="str"';
+        body = `<${p}f>${escapeText(escapeFormulaText(storedFormula(content.formula)))}</${p}f><${p}v></${p}v>`;
         break;
       }
       const value =

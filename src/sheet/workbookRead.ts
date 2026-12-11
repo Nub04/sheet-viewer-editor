@@ -5,7 +5,7 @@
 import * as XLSX from "xlsx";
 import { zipSync, Zippable } from "fflate";
 import { unzipSync } from "../zipGuard";
-import { SheetLayout, carriageReturnTexts, readParts, readSheetLayout, sharedFormulaTexts } from "./xlsxPatch";
+import { SheetLayout, carriageReturnTexts, readParts, readSheetLayout, sharedFormulaTexts, valuelessFormulaTexts } from "./xlsxPatch";
 import {
   DateTexts,
   DefinedName,
@@ -295,6 +295,20 @@ function read(bytes: Uint8Array, fileType: LibraryFileType, bounds: ReadBounds):
   const sstBreaks = Array.isArray(sst) && sst.some((x) => typeof x?.t === "string" && x.t.includes("\n"));
   const parts = layout ? readParts(bytes, [...layout.sheetParts, sstBreaks ? layout.sharedStringsPart : undefined]) : new Map<string, Uint8Array>();
   const sharedTexts = layout ? sharedFormulaTexts(parts, layout.sheetParts) : [];
+  // A formula cell with no value SheetJS dropped: its formula, with no stored result.
+  if (layout) {
+    valuelessFormulaTexts(parts, layout.sheetParts).forEach((found, si) => {
+      if (found.size === 0) return;
+      const ws = wb.Sheets[wb.SheetNames[si]];
+      const data = ws ? denseRows(ws) : [];
+      const into = (sharedTexts[si] ??= new Map());
+      for (const [key, text] of found) {
+        const [r, c] = key.split(":").map(Number);
+        const cell = data[r]?.[c];
+        if ((cell?.f == null || cell.f === "") && !into.has(key)) into.set(key, text);
+      }
+    });
+  }
   // SheetJS reads a CR LF in cell text as LF; the cells that had one get their text from the XML.
   const sstTexts = Array.isArray(sst) ? sst.map((x) => (typeof x?.t === "string" ? x.t : "")) : undefined;
   const lineBreaks = layout ? carriageReturnTexts(parts, layout, sstTexts) : null;

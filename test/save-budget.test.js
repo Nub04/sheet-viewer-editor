@@ -116,14 +116,14 @@ function cellXml(bytes, ref) {
   return new RegExp(`<c r="${ref}"[^>]*?(/>|>.*?</c>)`).exec(xml)?.[0];
 }
 
-test("a typed formula that reads more than the budget is saved as its formula only, in place and rebuilt, and counted", () => {
+test("a typed formula that reads more than the budget is saved as its formula with an empty text result, in place and rebuilt, and counted", () => {
   withBudget(2000, () => {
     // E1 reads every count, and each count reads the whole column: far more than 2,000 cells.
     const m = model();
     m.sheets[0].cells[0][4] = `=SUM(C1:C${N})`;
     const inPlace = wb.serializeModel(m);
-    assert.equal(cellXml(inPlace.bytes, "E1"), `<c r="E1"><f>SUM(C1:C${N})</f></c>`);
-    assert.match(inPlace.staleWarning ?? "", /after 2,000 cell reads: it saved 1 formula\(s\) with no stored result as the formula with no result\./);
+    assert.equal(cellXml(inPlace.bytes, "E1"), `<c r="E1" t="str"><f>SUM(C1:C${N})</f><v></v></c>`);
+    assert.match(inPlace.staleWarning ?? "", /after 2,000 cell reads: it saved 1 formula\(s\) with no stored result as the formula with an empty text result\./);
     const rebuilt = wb.serializeModel(wb.retarget(m, "ods"));
     assert.match(rebuilt.staleWarning ?? "", /saved \d+ formula result\(s\) as the file stored them, and saved 2 formula\(s\) with no stored result/);
     // Within the budget, it is worked out as before.

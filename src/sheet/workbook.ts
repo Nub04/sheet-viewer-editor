@@ -2018,8 +2018,8 @@ function applyFormulas(
       const got = values(si, r, c, raw);
       const isPackage = fileType === "xlsx" || fileType === "xlsm";
       if (got === undefined) {
-        // Past the budget, with no stored result: the formula without one, where the format keeps formulas.
-        if (keepsFormula) (ws["!data"]![r] ??= [])[c] = { t: "s", f: isPackage ? escapeFormulaText(storedFormula(raw.slice(1))) : raw.slice(1) } as XLSX.CellObject;
+        // Past the budget, with no stored result: the formula with an empty text result, where the format keeps formulas.
+        if (keepsFormula) (ws["!data"]![r] ??= [])[c] = { t: "s", v: "", f: isPackage ? escapeFormulaText(storedFormula(raw.slice(1))) : raw.slice(1) } as XLSX.CellObject;
         else if (ws["!data"]![r]) delete ws["!data"]![r][c];
         continue;
       }
@@ -3050,7 +3050,7 @@ function staleNote(keys: string[], fileType: FileType): string | undefined {
     if (asStored > 0) parts.push(`saved ${asStored} formula result(s) as the file stored them`);
     if (none > 0)
       parts.push(
-        `saved ${none} formula(s) with no stored result ${fileType === "ods" ? "as the formula with an empty text result" : kept ? "as the formula with no result" : "as empty cells"}`,
+        `saved ${none} formula(s) with no stored result ${kept ? "as the formula with an empty text result" : "as empty cells"}`,
       );
     notes.push(
       `Sheet Editor stopped working out formulas for this save after ${saveLimits.valueReads.toLocaleString("en-US")} cell reads: it ${parts.join(", and ")}. ` +
