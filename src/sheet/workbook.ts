@@ -1895,20 +1895,25 @@ function storedFallback(model: Model): Fallback {
  * Cells a save that writes every formula's value (a rebuild, Save As another type) may read to work
  * out the formulas the user did not type, at most: past it, each of those is written with the result
  * the file stored (see saveValues). Counted in reads, not time, in a fixed order, so the same file
- * and edits always save the same bytes. 40,000,000: twice MAXREADS, so one formula of the largest
- * size the engine works out always fits, and over 200 times the most any workbook of the Apache POI
- * corpus reads in a full pass (174,334). About two seconds here at the slowest common reads (a
- * wildcard criterion, 9 to 10 million cells a second). An object, so tests can give a smaller one.
+ * and edits always save the same bytes. 20,000,000: MAXREADS, so one formula of the largest size the
+ * engine works out always fits, and over 100 times the most any workbook of the Apache POI corpus
+ * reads in a full pass (174,334). The slowest common reads (a wildcard criterion) took 4.3 to 5.1 s
+ * for 40,000,000 here, so this keeps such a save to about 2.5 s. An object, so tests can give a smaller one.
  */
-export const saveLimits = { valueReads: 40_000_000 };
+export const saveLimits = { valueReads: 20_000_000 };
 
 /** The key a note's list holds for formulas a save wrote past saveLimits (see staleNote): how many, and how many of those had no stored result. */
 const PAST = "\u0000past\u0000";
 
-/** What a save writes for one formula: its value, and whether it is the file's stored result. */
+/**
+ * What a save writes for one formula: its value, whether it is the file's stored result, and whether
+ * it was written so as past the budget (counted by the budget's own note, not as a formula the engine
+ * cannot work out).
+ */
 interface SaveValue {
   v: unknown;
   stored: boolean;
+  past?: boolean;
 }
 
 /**
@@ -1956,7 +1961,7 @@ function saveValues(model: Model, engine: () => FormulaEngine, cells?: (si: numb
           return undefined;
         }
         // As the engine reads a stored result: an error as the file spells it is that error.
-        return { v: typeof v === "string" && Object.prototype.hasOwnProperty.call(Formula.ERRCODES, v) ? new Formula.XlErr(v) : v, stored: true };
+        return { v: typeof v === "string" && Object.prototype.hasOwnProperty.call(Formula.ERRCODES, v) ? new Formula.XlErr(v) : v, stored: true, past: true };
       }
     }
     return { v: e.value(si, r, c), stored: e.isStored(si, r, c) };
@@ -2005,7 +2010,7 @@ function applyFormulas(
         continue;
       }
       const v = got.v;
-      if (got.stored) storedOut.push([si, r, c]);
+      if (got.stored && !got.past) storedOut.push([si, r, c]);
       let cell: XLSX.CellObject;
       if (v instanceof Formula.XlErr) {
         const code = Formula.ERRCODES[v.code];
@@ -3311,7 +3316,7 @@ export function retarget(model: Model, target: string, sheet = 0): Model {
         // Past the budget with no stored result: an empty cell.
         const got = values.get(si, ri, ci, raw);
         if (got === undefined) return null;
-        if (got.stored) storedWritten.push(`${chosen.name}!${XLSX.utils.encode_cell({ r: ri, c: ci })}`);
+        if (got.stored && !got.past) storedWritten.push(`${chosen.name}!${XLSX.utils.encode_cell({ r: ri, c: ci })}`);
         return got.v;
       }
       const v = stored!(si, ri, ci, raw);

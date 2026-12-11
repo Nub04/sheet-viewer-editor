@@ -67,6 +67,8 @@ test("Save As .ods past the budget: the stored results, counted in the note, the
     // Worked out in order: the first ones, then stored results only.
     assert.ok(c.slice(0, worked).every((v) => v !== 999) && c.slice(worked).every((v) => v === 999));
     assert.match(note, new RegExp(`read 20,000 cells, and saved the other ${N - worked + 1} formula result\\(s\\) as the file stored them \\(1 of them had none, and were saved with the formula only\\)`));
+    // Not named as formulas the grid cannot work out: it can, past the budget.
+    assert.doesNotMatch(note, /cannot work those formulas out/);
     // The last D has no stored result: its formula, with an empty result.
     assert.match(d[1], /COUNTIF/);
     assert.equal(d[0], "");
