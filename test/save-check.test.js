@@ -263,15 +263,19 @@ test("each reason a formula shows its stored result is one the prefilter tells, 
     "=SUM(IFERROR(A1:A3,1))",
     "=CHOOSE(1,A1:A3)",
     "=INDEX(A1:A3,1)+A1:A2",
+    "=INDEX(A1:A3,0)",
+    "=SUM(INDEX(A1:B3,1,0))",
+    "=INDEX(A1:B3,2)",
+    "=INDEX(A1:A3,B1)",
     '=COUNTIF(A1:A3,A1:A2)',
     "=LARGE(A1:A3,A1:A2)",
   ];
   const cells = [["1", "2", ...forms], ["2"], ["3"]];
   assert.deepEqual(misses(modelOf([{ name: "S", cells }])), []);
-  // Each of them shows its stored result, but TEXT with a format from a cell, which the prefilter
-  // counts whatever the format is.
+  // Each of them shows its stored result, but TEXT with a format from a cell and INDEX at a position
+  // from a cell, which the prefilter counts whatever the cell holds.
   const e = wb.engineOf(modelOf([{ name: "S", cells }]));
-  assert.deepEqual(forms.filter((_, i) => !e.isStored(0, 0, i + 2)), ["=TEXT(A1,B1)"]);
+  assert.deepEqual(forms.filter((_, i) => !e.isStored(0, 0, i + 2)), ["=TEXT(A1,B1)", "=INDEX(A1:A3,B1)"]);
   // More than MAXREADS cells (20,000,000), each range to the used area: 25 columns of 1,048,576 rows.
   const tall = Array.from({ length: 1048576 }, (_, r) => (r === 0 ? ["1", "=SUM(" + Array(25).fill("A1:A1048576").join(",") + ")"] : ["1"]));
   const big = modelOf([{ name: "S", cells: tall }]);
@@ -292,6 +296,11 @@ test("random sheets: every formula that shows its stored result is one the prefi
   };
   const int = (n) => Math.floor(rand() * n);
   const any = (xs) => xs[int(xs.length)];
+  /** One of `xs`: a text as it is, a function called. */
+  const one = (xs) => {
+    const x = any(xs);
+    return typeof x === "function" ? x() : x;
+  };
   const bad = [];
   let stored = 0;
   for (let round = 0, rounds = Number(process.env.SAVE_CHECK_ROUNDS) || 150; round < rounds; round++) {
@@ -316,6 +325,7 @@ test("random sheets: every formula that shows its stored result is one the prefi
         () => `MATCH(${arg()},${any([rng, () => `(${rng()}=1)*1`])()},0)`,
         () => `VLOOKUP(${arg()},${rng()},1,FALSE)`,
         () => `INDEX(${any([rng, ref])()},1)`,
+        () => `INDEX(${any([rng, ref, () => `A${1 + int(rows)}:C${2 + int(rows)}`])()},${one(["0", "1", "2", "", "0.5", "1.5", ref])}${one(["", ",0", ",1", ",", ",2", () => "," + ref()])})`,
         () => `IF(${expr(d + 1)},${any([rng, ref, arg])()},${expr(d + 1)})`,
         () => `IFERROR(${any([rng, ref, () => expr(d + 1)])()},${arg()})`,
         () => `CHOOSE(1,${any([rng, ref])()})`,

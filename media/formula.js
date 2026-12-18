@@ -1684,12 +1684,24 @@
       ROWS: (a, si) => { need(a, 1, 1); return rowsOf(rangeOf(a[0], si)); },
       COLUMNS: (a, si) => { need(a, 1, 1); return colsOf(rangeOf(a[0], si)); },
       INDEX: (a, si) => {
-        need(a, 2, 3); const g = rangeOf(a[0], si); let r = num(ev(a[1], si)), c = a.length > 2 ? num(ev(a[2], si)) : 1;
-        if (a.length === 2 && rowsOf(g) === 1) { c = r; r = 1; }
+        need(a, 2, 3); const g = rangeOf(a[0], si);
+        const pos = (n) => (n.k === 'empty' ? 0 : num(ev(n, si)));
+        const rows = rowsOf(g), cols = colsOf(g);
+        let r = pos(a[1]), c = a.length > 2 ? pos(a[2]) : 1;
+        if (a.length === 2 && rows === 1) { c = r; r = 1; }
+        // A row of a range of more than one column and row, with no column: a whole row, as below.
+        else if (a.length === 2 && cols > 1) throw UNSUPPORTED;
         // As in Excel, a position is truncated (2.5 is the second), and a negative one is #VALUE!.
         if (r < 0 || c < 0) throw E(VALUE);
         r = Math.trunc(r); c = Math.trunc(c);
-        if (r < 1 || c < 1 || r > rowsOf(g) || c > colsOf(g)) throw E(REF);
+        if (r > rows || c > cols) throw E(REF);
+        // 0 (or left out) is the whole column, row or range: one cell is its value; more (Excel gives
+        // them as an array, which SUM adds, or the cell of the formula's own row or column) is not
+        // worked out here, and the stored result shows.
+        if (r === 0 || c === 0) {
+          if ((r === 0 && rows > 1) || (c === 0 && cols > 1)) throw UNSUPPORTED;
+          r = r || 1; c = c || 1;
+        }
         const v = at(g, r - 1, c - 1); if (v instanceof XlErr) throw v; return v;
       },
       MATCH: (a, si) => {
@@ -1928,6 +1940,13 @@
               const name = n.name;
               if (!FN[name]) return true;
               if ((name === 'ROW' || name === 'COLUMN') && (n.args.length === 0 || n.args[0].k !== 'ref')) return true;
+              // INDEX at a position that may be 0 or left out (a whole row or column), or a row of a 2-D range.
+              if (name === 'INDEX') {
+                const sure = (x) => x !== undefined && ((x.k === 'lit' && typeof x.v === 'number' && x.v >= 1) || (x.k === 'fn' && x.name === 'MATCH'));
+                if (!sure(n.args[1]) || (n.args.length > 2 && !sure(n.args[2]))) return true;
+                const g = n.args[0];
+                if (n.args.length === 2 && (g.k !== 'ref' || (g.r2 !== g.r1 && g.c2 !== g.c1))) return true;
+              }
               if (name === 'TEXT' && (n.args.length !== 2 || n.args[1].k !== 'lit' || typeof n.args[1].v !== 'string' || n.args[1].v.length > 100)) return true;
               for (let i = 0; i < n.args.length; i++) {
                 // Where only a range is taken (see rangeOf), anything but a reference may not be one.

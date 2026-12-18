@@ -391,5 +391,18 @@ test("a chain of formulas of nested functions is counted by its functions: exact
 test("INDEX truncates a fractional position, and a negative one is #VALUE!", () => {
   const cells = [["10", "=INDEX(A1:A5,2.5)", "=INDEX(A1:B5,3.9,1.2)", "=INDEX(A1:A5,-1)", "=INDEX(A1:A5,0.5)", "=INDEX(A1:A5,5.99)", "=INDEX(A6:E6,2.7)"], ["20"], ["30"], ["40"], ["50"], ["a", "b", "c"]];
   const e = Formula.createEngine([{ name: "S", cells }]);
-  assert.deepEqual([1, 2, 3, 4, 5, 6].map((c) => e.display(0, 0, c)), ["20", "30", "#VALUE!", "#REF!", "50", "b"]);
+  // 0.5 is 0: the whole column, which one cell cannot show here (see the next test).
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map((c) => e.display(0, 0, c)), ["20", "30", "#VALUE!", "#NAME?", "50", "b"]);
+});
+
+test("INDEX at a position 0 or left out: one cell gives its value; a whole row or column, or a row of a 2-D range, shows the stored result", () => {
+  const cells = [
+    ["1", "2", "3", "=INDEX(A1:C1,,2)", "=INDEX(A1:C1,0,3)", "=INDEX(A1:A1,0,0)", "=SUM(INDEX(A1:C2,1,0))", "=SUM(INDEX(A1:C2,0,2))", "=INDEX(A1:C2,2)", "=INDEX(A1:A2,,1)", "=INDEX(A1:C2,3,0)"],
+    ["4", "5", "6"],
+  ];
+  const fc = {};
+  cells[0].forEach((t, c) => { if (Formula.isFormula(t)) fc["0:" + c] = [t, 9208]; });
+  const e = Formula.createEngine([{ name: "S", cells, fc }], { fallback: (si, r, c, rw) => (fc[r + ":" + c]?.[0] === rw ? fc[r + ":" + c][1] : undefined) });
+  const shown = [3, 4, 5, 6, 7, 8, 9, 10].map((c) => e.display(0, 0, c) + (e.isStored(0, 0, c) ? "*" : ""));
+  assert.deepEqual(shown, ["2", "3", "1", "9208*", "9208*", "9208*", "9208*", "#REF!"]);
 });
