@@ -1,0 +1,48 @@
+.epub-stage {
+  display: flex;
+  overflow: hidden;
+  background: #fff;
+}
+.epub-stage[data-theme="sepia"] {
+  background: #f4ecd8;
+}
+.epub-stage[data-theme="dark"] {
+  background: #1e1e1e;
+}
+.epub-frame {
+  flex: 1;
+  border: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+}
+.epub-toc {
+  flex: none;
+  width: 260px;
+  overflow-y: auto;
+  border-right: 1px solid var(--border);
+  background: var(--headbg);
+  padding: 8px 0;
+}
+.epub-meta {
+  padding: 4px 12px 10px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 6px;
+}
+.epub-title {
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+.toc-item {
+  padding: 4px 12px;
+  cursor: pointer;
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+.toc-item:hover {
+  background: var(--hover);
+}
+.toc-item.on {
+  background: var(--selected);
+  color: var(--selected-fg);
+}

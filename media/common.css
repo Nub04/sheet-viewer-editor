@@ -1,0 +1,168 @@
+:root {
+  --border: var(--vscode-panel-border, #3c3c3c);
+  --headbg: var(--vscode-editorWidget-background, #252526);
+  --muted: var(--vscode-descriptionForeground, #9d9d9d);
+  --accent: var(--vscode-focusBorder, #007fd4);
+  --hover: var(--vscode-list-hoverBackground, #2a2d2e);
+  --selected: var(--vscode-list-activeSelectionBackground, #094771);
+  --selected-fg: var(--vscode-list-activeSelectionForeground, #fff);
+}
+* {
+  box-sizing: border-box;
+}
+html,
+body {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: var(--vscode-font-family, sans-serif);
+  font-size: var(--vscode-font-size, 13px);
+  color: var(--vscode-foreground);
+  background: var(--vscode-editor-background);
+  overflow: hidden;
+}
+#app {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+}
+.toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 37px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--headbg);
+  white-space: nowrap;
+}
+.tb-title {
+  font-weight: 600;
+  opacity: 0.9;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 40%;
+}
+.tb-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.tb-spacer {
+  flex: 1;
+}
+.tb-btn,
+.tb-select {
+  background: var(--vscode-button-secondaryBackground, #3a3d41);
+  color: var(--vscode-button-secondaryForeground, #fff);
+  border: none;
+  border-radius: 3px;
+  padding: 3px 8px;
+  cursor: pointer;
+  font-size: 12px;
+  font-family: inherit;
+}
+.tb-btn:hover {
+  background: var(--vscode-button-secondaryHoverBackground, #45494e);
+}
+.tb-btn[disabled] {
+  opacity: 0.4;
+  cursor: default;
+}
+.tb-btn.on {
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #fff);
+}
+.tb-input {
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, var(--border));
+  border-radius: 3px;
+  padding: 3px 6px;
+  font-family: inherit;
+  font-size: 12px;
+}
+.tb-label {
+  opacity: 0.75;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  min-width: 3em;
+  text-align: center;
+}
+.content {
+  flex: 1;
+  overflow: auto;
+  position: relative;
+}
+.loading,
+.error {
+  padding: 24px;
+  opacity: 0.8;
+}
+.error {
+  color: var(--vscode-errorForeground, #f48771);
+  opacity: 1;
+  white-space: pre-wrap;
+}
+.muted {
+  color: var(--muted);
+}
+table.info {
+  border-collapse: collapse;
+  font-size: 12px;
+}
+table.info th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--muted);
+  padding: 3px 12px 3px 0;
+  vertical-align: top;
+  white-space: nowrap;
+}
+table.info td {
+  padding: 3px 0;
+  word-break: break-word;
+}
+.side {
+  flex: none;
+  width: 260px;
+  border-left: 1px solid var(--border);
+  background: var(--headbg);
+  overflow: auto;
+  padding: 10px 12px;
+}
+.side h3 {
+  margin: 4px 0 8px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  font-weight: 600;
+}
+.row {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+.checker {
+  background-color: #fff;
+  background-image:
+    linear-gradient(45deg, #ccc 25%, transparent 25%),
+    linear-gradient(-45deg, #ccc 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #ccc 75%),
+    linear-gradient(-45deg, transparent 75%, #ccc 75%);
+  background-size: 16px 16px;
+  background-position:
+    0 0,
+    0 8px,
+    8px -8px,
+    -8px 0;
+}
+.bg-dark {
+  background: #1e1e1e;
+}
+.bg-light {
+  background: #f3f3f3;
+}

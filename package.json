@@ -1,0 +1,259 @@
+{
+  "name": "sheet-viewer-editor",
+  "displayName": "Sheet Viewer & Editor",
+  "description": "Edit Excel, ODS, CSV/TSV and MATLAB .mat files in a spreadsheet grid with Excel-style formulas, and preview Word, PowerPoint, EPUB, TIFF/HEIC/PSD/ICNS images, fonts, XMind maps and archives right inside VS Code.",
+  "version": "0.5.6",
+  "publisher": "Nub04",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/Nub04/sheet-viewer-editor#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Nub04/sheet-viewer-editor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Nub04/sheet-viewer-editor/issues"
+  },
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Data Science",
+    "Visualization",
+    "Other"
+  ],
+  "keywords": [
+    "excel",
+    "xlsx",
+    "formulas",
+    "ods",
+    "csv",
+    "spreadsheet",
+    "matlab",
+    "mat",
+    "docx",
+    "pptx",
+    "epub",
+    "heic",
+    "tiff",
+    "psd",
+    "font",
+    "xmind",
+    "zip",
+    "7z"
+  ],
+  "activationEvents": [],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "customEditors": [
+      {
+        "viewType": "sheetEditor.grid",
+        "displayName": "Sheet Editor",
+        "selector": [
+          {
+            "filenamePattern": "*.xlsx"
+          },
+          {
+            "filenamePattern": "*.xlsm"
+          },
+          {
+            "filenamePattern": "*.xlsb"
+          },
+          {
+            "filenamePattern": "*.xls"
+          },
+          {
+            "filenamePattern": "*.ods"
+          },
+          {
+            "filenamePattern": "*.csv"
+          },
+          {
+            "filenamePattern": "*.tsv"
+          },
+          {
+            "filenamePattern": "*.mat"
+          }
+        ],
+        "priority": "default"
+      },
+      {
+        "viewType": "sheetEditor.preview",
+        "displayName": "Sheet Viewer Preview",
+        "selector": [
+          {
+            "filenamePattern": "*.docx"
+          },
+          {
+            "filenamePattern": "*.dotx"
+          },
+          {
+            "filenamePattern": "*.docm"
+          },
+          {
+            "filenamePattern": "*.dotm"
+          },
+          {
+            "filenamePattern": "*.pptx"
+          },
+          {
+            "filenamePattern": "*.pptm"
+          },
+          {
+            "filenamePattern": "*.epub"
+          },
+          {
+            "filenamePattern": "*.tif"
+          },
+          {
+            "filenamePattern": "*.tiff"
+          },
+          {
+            "filenamePattern": "*.heic"
+          },
+          {
+            "filenamePattern": "*.heif"
+          },
+          {
+            "filenamePattern": "*.psd"
+          },
+          {
+            "filenamePattern": "*.icns"
+          },
+          {
+            "filenamePattern": "*.ttf"
+          },
+          {
+            "filenamePattern": "*.otf"
+          },
+          {
+            "filenamePattern": "*.woff"
+          },
+          {
+            "filenamePattern": "*.woff2"
+          },
+          {
+            "filenamePattern": "*.xmind"
+          },
+          {
+            "filenamePattern": "*.zip"
+          },
+          {
+            "filenamePattern": "*.jar"
+          },
+          {
+            "filenamePattern": "*.vsix"
+          },
+          {
+            "filenamePattern": "*.apk"
+          },
+          {
+            "filenamePattern": "*.tar"
+          },
+          {
+            "filenamePattern": "*.tgz"
+          },
+          {
+            "filenamePattern": "*.tar.gz"
+          },
+          {
+            "filenamePattern": "*.7z"
+          },
+          {
+            "filenamePattern": "*.rar"
+          }
+        ],
+        "priority": "default"
+      }
+    ],
+    "commands": [
+      {
+        "command": "sheetEditor.openWith",
+        "title": "Open in Sheet Editor",
+        "category": "Sheet Editor"
+      },
+      {
+        "command": "sheetEditor.loadInMatlab",
+        "title": "Load into MATLAB workspace",
+        "category": "Sheet Editor"
+      },
+      {
+        "command": "sheetEditor.openInDataWrangler",
+        "title": "Open in Data Wrangler",
+        "category": "Sheet Editor",
+        "icon": "$(table)"
+      }
+    ],
+    "configuration": {
+      "title": "Sheet Viewer & Editor",
+      "properties": {
+        "sheetEditor.dataWrangler.showButton": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show an **Open in Data Wrangler** button on .csv, .tsv, .xls and .xlsx sheets when the Data Wrangler extension is installed. The command stays in the Command Palette either way."
+        }
+      }
+    },
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "sheetEditor.openWith",
+          "when": "resourceExtname =~ /\\.(xlsx|xlsm|xlsb|xls|ods|csv|tsv|mat)$/",
+          "group": "navigation"
+        },
+        {
+          "command": "sheetEditor.loadInMatlab",
+          "when": "resourceExtname =~ /\\.mat$/",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "sheetEditor.loadInMatlab",
+          "when": "sheetEditor.activeIsMat"
+        },
+        {
+          "command": "sheetEditor.openInDataWrangler",
+          "when": "activeCustomEditorId == sheetEditor.grid && resourceExtname =~ /^\\.(csv|tsv|xlsx|xls)$/i && sheetEditor.dataWranglerInstalled"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "sheetEditor.openInDataWrangler",
+          "when": "activeCustomEditorId == sheetEditor.grid && resourceExtname =~ /^\\.(csv|tsv|xlsx|xls)$/i && sheetEditor.dataWranglerInstalled && config.sheetEditor.dataWrangler.showButton",
+          "group": "navigation"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run build",
+    "build": "node esbuild.js --production",
+    "watch": "node esbuild.js --watch",
+    "typecheck": "tsc -p .",
+    "test": "node esbuild.js && node --test \"test/*.test.js\"",
+    "package": "vsce package --no-dependencies --allow-missing-repository",
+    "soak": "node --expose-gc scripts/soak.js"
+  },
+  "dependencies": {
+    "ag-psd": "34.2.4",
+    "docx-preview": "0.4.1",
+    "fflate": "0.8.3",
+    "jszip": "3.10.2",
+    "libheif-js": "1.23.7",
+    "utif": "3.1.0",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/vscode": "~1.75.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  },
+  "overrides": {
+    "minimatch": "^11.0.10"
+  }
+}

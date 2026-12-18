@@ -1,0 +1,113 @@
+.xmind-body {
+  padding: 0;
+}
+.xmind-map {
+  display: block;
+}
+.xmind-map .node rect {
+  fill: var(--vscode-editorWidget-background, #252526);
+  stroke-width: 1.4;
+}
+.xmind-map .node.d0 rect {
+  fill: var(--vscode-button-background, #0e639c);
+  stroke: none;
+}
+.xmind-map .node.d0 text {
+  fill: var(--vscode-button-foreground, #fff);
+  font-weight: 600;
+  font-size: 16px;
+}
+.xmind-map .node.d1 text {
+  font-weight: 500;
+  font-size: 13.5px;
+}
+.xmind-map .node text {
+  fill: var(--vscode-foreground);
+  font-size: 13px;
+  font-family: var(--vscode-font-family);
+}
+.xmind-map .node text.label {
+  font-size: 10.5px;
+  fill: var(--muted);
+}
+.xmind-map .node text.noteicon {
+  font-size: 13px;
+  fill: var(--muted);
+}
+.xmind-map .node.has-kids {
+  cursor: pointer;
+}
+.xmind-map .node.has-kids:hover rect {
+  filter: brightness(1.25);
+}
+.xmind-map .badge circle {
+  fill: var(--vscode-editor-background);
+  stroke-width: 1.4;
+}
+.xmind-map .badge text {
+  font-size: 10px;
+  fill: var(--vscode-foreground);
+}
+.xmind-tabs {
+  flex: none;
+  height: 30px;
+  display: flex;
+  gap: 2px;
+  padding: 0 6px;
+  border-top: 1px solid var(--border);
+  background: var(--headbg);
+  overflow-x: auto;
+}
+.xtab {
+  border: none;
+  background: transparent;
+  color: var(--vscode-foreground);
+  padding: 0 12px;
+  cursor: pointer;
+  opacity: 0.65;
+  border-top: 2px solid transparent;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.xtab.on {
+  opacity: 1;
+  background: var(--vscode-editor-background);
+  border-top-color: var(--accent);
+}
+.outline {
+  padding: 10px 0 30px;
+}
+.orow {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  padding: 3px 12px;
+}
+.orow.clickable {
+  cursor: pointer;
+}
+.orow:hover {
+  background: var(--hover);
+}
+.orow.d0 .otitle {
+  font-weight: 600;
+  font-size: 15px;
+}
+.orow.d1 .otitle {
+  font-weight: 500;
+}
+.twisty {
+  width: 12px;
+  flex: none;
+  color: var(--muted);
+}
+.olabels {
+  font-size: 11px;
+  color: var(--muted);
+}
+.onote {
+  font-size: 12px;
+  white-space: pre-wrap;
+  padding-top: 0;
+  padding-bottom: 4px;
+}
