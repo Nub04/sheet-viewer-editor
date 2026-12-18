@@ -419,6 +419,45 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     message that says it needs more memory than is free right now. On a machine
     with 4 GB the limit is 1,024 MB: a sheet of 1,000,000 rows of four columns
     is refused there, and one of 1,000,000 rows of one formula still opens.
+  - A save that writes an `.ods`, `.xls` or `.xlsb` file (one saved in place
+    and rebuilt, or Save As one of them) builds the workbook in the extension
+    host as before, and the `xlsx` library writes the file in a separate
+    process, one save at a time. `.xlsx`, `.xlsm`, `.csv` and `.tsv` are
+    written in the extension host as before. The bytes are the same as the
+    extension host wrote. That process may use 800 MB of memory, counted for
+    the whole process, and its writing thread a heap of 512 MB. Its time limit is
+    30 seconds and 0.5 ms for each cell (rows times columns of each sheet). A
+    save past either limit, or one whose process stops or answers with
+    something that is not such a file, fails with this message: "Sheet Editor
+    could not write this file: .xls needs more memory than this save may use
+    at this size (the reason). The file was not changed. Save as .xlsx or .csv
+    instead." The file is not touched, the sheet keeps its unsaved edits, and
+    its backup works as before. A save that would clearly pass the memory
+    limit is refused before the process starts: its estimate is 60 MB and,
+    for each cell, 0.003 MB for `.ods`, 0.009 MB for `.xls` and 0.011 MB for
+    `.xlsb`, so about 61,000 rows of four columns for `.ods`, 20,500 for
+    `.xls` and 16,800 for `.xlsb`. Closing the sheet, a second save of it,
+    and the extension stopping end the process. It gets no environment but
+    what Node needs, and an empty folder of its own that is removed after it.
+    Measured on one machine, rows of three numbers and a formula, peak memory
+    once the sheet was open:
+
+    | Save As | Extension host, before | Extension host, now | Writer process |
+    | --- | --- | --- | --- |
+    | `.ods`, 10,000 rows | 321 MB | 207 MB | 285 MB |
+    | `.ods`, 20,000 rows | 484 MB | 300 MB | 406 MB |
+    | `.ods`, 30,000 rows | 622 MB | 371 MB | 543 MB |
+    | `.xls`, 10,000 rows | 812 MB | 202 MB | 445 MB |
+    | `.xls`, 20,000 rows | not run | 295 MB | refused at 800 MB |
+    | `.xlsb`, 10,000 rows | not run | 210 MB | 551 MB |
+    | `.xlsb`, 15,000 rows | not run | 243 MB | 771 MB |
+
+    Before the save the extension host held 200 MB at 10,000 rows, 270 MB at
+    20,000 and 340 MB at 30,000. "Not run": the run before it pointed past
+    900 MB. Starting the process and sending the workbook made the save of
+    `.ods` take 0.2 to 0.4 seconds longer (0.33 to 0.54 seconds at 10,000
+    rows, 1.08 to 1.46 at 30,000); the save of `.xls` at 10,000 rows took
+    0.57 seconds, against 0.77 before.
   - The `xlsx` library can make far more of a file than the file holds: it
     copies a shared formula into every cell that shares it, and a small,
     well-compressed file can hold millions of cells. Such a file is not refused

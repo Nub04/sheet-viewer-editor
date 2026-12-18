@@ -21,6 +21,8 @@ import {
 import { DATE_PART, ELAPSED, PLACES, SECONDS, TIME_PART, dateText } from "./dateText";
 import { MAX_DEFINED_NAMES, MAX_MAT_VARIABLES, MAX_PART_NAME, MAX_SHEET_CELLS, MAX_WORKBOOK_CELLS, MAX_WORKBOOK_SHEETS, countText } from "./limits";
 import { ReadOptions, readInChild } from "./readProcess";
+import { CHILD_WRITE_TYPES, ChildBookType, WriteJob, WriteSheet } from "./writeProcess";
+export { writeInChild, stopAllWrites, writeState, setWriteHooks, setWriteDefaults, writeMessageError, writeEstimateMb, writeTimeMs, jobCells, WriteRefused, WriteCancelled, CHILD_WRITE_TYPES } from "./writeProcess";
 import { shownText } from "../shown";
 
 export {
@@ -276,6 +278,8 @@ export interface SerializeResult {
    */
   cellNotes?: { [name in CellNoteName]?: CellNote };
   bytes: Uint8Array;
+  /** Set (with `bytes` empty) when serializeModel was asked to leave the write to writeInChild: the job to send it. */
+  pending?: WriteJob;
   /** Set when the workbook was rewritten because its formatting could not be kept. */
   warning?: string;
   /** Set when some formulas were saved as plain text because Excel cannot read them. */
@@ -2232,7 +2236,33 @@ function rereadNote(bytes: Uint8Array, text: string, bom: boolean, model: Model,
   };
 }
 
-export function serializeModel(model: Model): SerializeResult {
+/**
+ * How serializeModel writes a workbook it rebuilds: "host" here, with SheetJS (tests, and the
+ * byte-for-byte check of the writer); "child" leaves .ods, .xls and .xlsb to writeInChild: the
+ * result's `pending` is the job, and its bytes are empty (see writeProcess.ts).
+ */
+export interface SerializeOptions {
+  writer?: "host" | "child";
+}
+
+export function serializeModel(model: Model, options: SerializeOptions = {}): SerializeResult {
+  let pending: WriteJob | undefined;
+  const write = (wb: XLSX.WorkBook, bookType: string): Uint8Array => {
+    if (options.writer === "child" && CHILD_WRITE_TYPES.has(bookType)) {
+      pending = {
+        bookType: bookType as ChildBookType,
+        sheets: wb.SheetNames.map((name) => ({ name, sheet: wb.Sheets[name] as unknown as WriteSheet })),
+        date1904: !!wb.Workbook?.WBProps?.date1904,
+      };
+      return new Uint8Array(0);
+    }
+    return new Uint8Array(XLSX.write(wb, { type: "array", bookType: bookType as XLSX.BookType }));
+  };
+  const result = serializeWith(model, write);
+  return pending ? { ...result, pending } : result;
+}
+
+function serializeWith(model: Model, write: (wb: XLSX.WorkBook, bookType: string) => Uint8Array): SerializeResult {
   refuseTruncated(model.sheets);
   refuseNamesCut(model);
   if (model.fileType === "mat" && model.mat) {
@@ -2328,10 +2358,10 @@ export function serializeModel(model: Model): SerializeResult {
         `so saving rebuilds it from its cell values. ${rewriteNote(model.fileType)}` +
         lost;
       staleCells.length = 0;
-      return { bytes: rewriteWorkbook(model, invalid, truncated, broken, textErrors, errorFormulas, retypedText, staleCells), warning, ...notes() };
+      return { bytes: rewriteWorkbook(model, invalid, truncated, broken, textErrors, errorFormulas, retypedText, staleCells, write), warning, ...notes() };
     }
   }
-  const bytes = rewriteWorkbook(model, invalid, truncated, broken, textErrors, errorFormulas, retypedText, staleCells);
+  const bytes = rewriteWorkbook(model, invalid, truncated, broken, textErrors, errorFormulas, retypedText, staleCells, write);
   lineBreaksLost();
   // A workbook always loses its formatting here; a file made from a CSV or .mat has none to lose.
   const warning = model.convertedFrom
@@ -3169,6 +3199,7 @@ function rewriteWorkbook(
   errorFormulas: string[] = [],
   retypedText: string[] = [],
   staleCells: string[] = [],
+  write: (wb: XLSX.WorkBook, bookType: string) => Uint8Array = (wb, bookType) => new Uint8Array(XLSX.write(wb, { type: "array", bookType: bookType as XLSX.BookType })),
 ): Uint8Array {
   const wb = XLSX.utils.book_new();
   const used = new Set<string>();
@@ -3231,7 +3262,7 @@ function rewriteWorkbook(
   // The stored results written that may be out of date: in a format that keeps no formula, all of them.
   const found = keepsFormulas(model.fileType) ? staleStored(model, engine, storedOut) : { stale: storedOut, unchecked: [] };
   staleCells.push(...staleKeys(model, found.stale, found.unchecked.length), ...pastKey(values.past));
-  const out = new Uint8Array(XLSX.write(wb, { type: "array", bookType: model.fileType as XLSX.BookType }));
+  const out = write(wb, model.fileType);
   // The results written are the engine's, and the stored ones of formulas it cannot work out:
   // Excel works every formula out again when it opens the file, as after a patch.
   return packaged ? withFullCalcOnLoad(out) : out;

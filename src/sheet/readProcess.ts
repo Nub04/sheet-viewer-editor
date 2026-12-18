@@ -52,7 +52,7 @@ export interface ReadOptions {
 /** The argument that tells the reader's bundle it was started as the reader (see workbookReader.ts). */
 export const READER_ARG = "--sheet-editor-reader";
 /** How long a child may take to exit after it answered before it is killed. */
-const EXIT_GRACE_MS = 2000;
+export const EXIT_GRACE_MS = 2000;
 /** How long past the host's time limit the child ends itself (see workbookReader.ts). */
 export const CHILD_DEADLINE_EXTRA_MS = 5000;
 /** How long after a kill the next read may start even if the killed child has not exited. */
@@ -290,30 +290,43 @@ export function replyParts(replyMb: number): (message: unknown) => ReaderAnswer 
 }
 
 function replyTaker(replyMb: number): (message: unknown) => ReaderAnswer | undefined {
+  const take = partsTaker<ReaderAnswer>(replyMb * MB + REPLY_HEADROOM, (whole) => readerAnswer({ reply: whole }, replyMb), unreadable);
+  return (message) => {
+    if (typeof message === "object" && message !== null && (message as { limit?: unknown }).limit === "heap") return { limit: "heap" };
+    return take(message);
+  };
+}
+
+/**
+ * Puts together an answer a child sends in parts (see workbookReader.ts and workbookWriter.ts):
+ * `{ replyBytes }`, its size, at most `most`, then the answer in order in `{ part }`s. The
+ * function this gives takes each message and gives `whole` of the answer once its last part is
+ * in, `refuse` of why when a message is not the next one, and undefined in between.
+ */
+export function partsTaker<T>(most: number, whole: (bytes: Uint8Array) => T, refuse: (why: string) => T): (message: unknown) => T | undefined {
   let reply: Uint8Array | undefined;
   let got = 0;
   return (message) => {
-    if (typeof message !== "object" || message === null) return unreadable("it is not an object");
-    if ((message as { limit?: unknown }).limit === "heap") return { limit: "heap" };
+    if (typeof message !== "object" || message === null) return refuse("it is not an object");
     const size = (message as { replyBytes?: unknown }).replyBytes;
     if (size !== undefined) {
-      if (reply) return unreadable("it gave its size twice");
-      if (typeof size !== "number" || !Number.isInteger(size) || size < 1) return unreadable("its size is not a count of bytes");
-      if (size > replyMb * MB + REPLY_HEADROOM) return unreadable(`it is ${countText(size)} bytes, more than the reply limit`);
+      if (reply) return refuse("it gave its size twice");
+      if (typeof size !== "number" || !Number.isInteger(size) || size < 1) return refuse("its size is not a count of bytes");
+      if (size > most) return refuse(`it is ${countText(size)} bytes, more than the reply limit`);
       // Not filled with zeros: it is read only once each of its bytes is written.
       reply = Buffer.allocUnsafeSlow(size);
       return undefined;
     }
     const part = (message as { part?: unknown }).part;
-    if (!(part instanceof Uint8Array)) return unreadable("it holds no part of an answer");
-    if (!reply) return unreadable("a part came before its size");
-    if (part.byteLength === 0 || got + part.byteLength > reply.byteLength) return unreadable("its parts do not come to its size");
+    if (!(part instanceof Uint8Array)) return refuse("it holds no part of an answer");
+    if (!reply) return refuse("a part came before its size");
+    if (part.byteLength === 0 || got + part.byteLength > reply.byteLength) return refuse("its parts do not come to its size");
     reply.set(part, got);
     got += part.byteLength;
     if (got < reply.byteLength) return undefined;
-    const whole = reply;
+    const done = reply;
     reply = undefined;
-    return readerAnswer({ reply: whole }, replyMb);
+    return whole(done);
   };
 }
 
@@ -596,7 +609,7 @@ function start(read: Read): void {
       serialization: "advanced",
       stdio: ["ignore", "ignore", "pipe", "ipc"],
       cwd: path.dirname(file),
-      env: readerEnv(),
+      env: childEnv(),
       windowsHide: true,
     });
   } catch (err) {
@@ -662,11 +675,11 @@ function start(read: Read): void {
 }
 
 /**
- * The child's environment: what Node needs, and nothing from the host's (no NODE_OPTIONS).
+ * The environment of a child (the reader's, and the writer's in writeProcess.ts): what Node needs, and nothing from the host's (no NODE_OPTIONS).
  * ELECTRON_RUN_AS_NODE makes VS Code's Electron run as Node; Windows needs SystemRoot; TZ
  * keeps the host's time zone if it set one.
  */
-function readerEnv(): NodeJS.ProcessEnv {
+export function childEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ELECTRON_RUN_AS_NODE: "1" };
   if (process.env.TZ !== undefined) env.TZ = process.env.TZ;
   if (process.platform === "win32" && process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;

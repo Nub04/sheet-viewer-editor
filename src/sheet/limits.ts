@@ -209,3 +209,28 @@ export function countText(n: number): string {
  * limit.) The messages still say 256 MB.
  */
 export const MAX_POST_CHARS = 256 * 1024 * 1024 - 1024;
+
+/**
+ * The writer of .ods, .xls and .xlsb files, in a child process (see writeProcess.ts). The most
+ * memory the whole child may use, in MB: it ends itself past this (see workbookWriter.ts).
+ */
+export const WRITE_MEMORY_MB = 800;
+/** The heap limit of the thread in the child that writes, in MB. */
+export const WRITE_HEAP_MB = 512;
+/**
+ * The estimate of the child's memory (see writeEstimateMb), in MB: what it needs before any
+ * cell, and for each cell of each format (rows times columns of each sheet's range). A save
+ * whose estimate passes WRITE_MEMORY_MB is refused before a child starts. Measured with rows of
+ * four columns (three numbers and a formula), the child's peak was about 120 + 0.0035 MB a cell
+ * for .ods, 94 + 0.0093 for .xls and 76 + 0.0116 for .xlsb; these are a little below, so a save
+ * is refused early only when it is clearly over.
+ */
+export const WRITE_BASE_MB = 60;
+export const WRITE_MB_PER_CELL: Readonly<
+  Record<"ods" | "xls" | "xlsb", number>
+> = { ods: 0.003, xls: 0.009, xlsb: 0.011 };
+/** The child's time limit: this, and WRITE_TIME_PER_CELL_MS for each cell (the slowest measured was 0.018 ms a cell). */
+export const WRITE_TIME_BASE_MS = 30_000;
+export const WRITE_TIME_PER_CELL_MS = 0.5;
+/** The most MB of a file the child may send back. */
+export const WRITE_REPLY_MB = 512;

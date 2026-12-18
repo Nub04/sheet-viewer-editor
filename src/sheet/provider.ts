@@ -51,6 +51,7 @@ function workbook(): typeof WorkbookModule {
 /** Ends every workbook read still running or waiting, and kills its child process (see readProcess.ts): the extension is stopping. */
 export function stopWorkbookReads(): void {
   workbookModule?.stopAllReads();
+  workbookModule?.stopAllWrites();
 }
 
 /** The extension is stopping: no more release checks for workbook.js. */
@@ -307,6 +308,8 @@ export class SheetDocument implements vscode.CustomDocument {
 
   /** Aborts the reads of this document (see readProcess.ts) when it is closed. */
   private readonly reads = new AbortController();
+  /** The write of this document's save running in a child (see writeProcess.ts): a second save, or closing, ends it. */
+  private writing: AbortController | undefined;
   private closed = false;
 
   static async create(uri: vscode.Uri, backupId: string | undefined, token?: vscode.CancellationToken): Promise<SheetDocument> {
@@ -505,7 +508,8 @@ export class SheetDocument implements vscode.CustomDocument {
     const model = wb.FILE_TYPES.has(type) ? wb.retarget(this.model, type, this.activeSheet) : this.model;
     // What this save writes is the model as of now; an edit made while a question is open is not in it.
     const writtenAt = this.currentEditId();
-    const result = wb.serializeModel(model);
+    // An .ods, .xls or .xlsb rebuild is written in a child process, once the questions below are answered.
+    const result = wb.serializeModel(model, { writer: "child" });
     // A save that loses formatting asks first; nothing is written if the user says no.
     const kind = model.convertedFrom ? `convert:${model.fileType}` : "rewrite";
     if (result.warning && !(await this.confirmRewrite(kind, `${result.warning} Save anyway?`, "Save anyway"))) {
@@ -535,13 +539,24 @@ export class SheetDocument implements vscode.CustomDocument {
     if (inPlace && !(await this.confirmOverwrite())) {
       throw new Error("Save cancelled: the file on disk was left unchanged.");
     }
-    await vscode.workspace.fs.writeFile(target, result.bytes);
+    let bytes = result.bytes;
+    if (result.pending) {
+      this.writing?.abort();
+      const writing = (this.writing = new AbortController());
+      if (this.closed) writing.abort();
+      try {
+        bytes = await wb.writeInChild(result.pending, { signal: writing.signal });
+      } finally {
+        if (this.writing === writing) this.writing = undefined;
+      }
+    }
+    await vscode.workspace.fs.writeFile(target, bytes);
     // Its own write is not a change on disk to reload.
     if (inPlace) {
       this.changes++;
       this.savedEditId = writtenAt;
       this.restoredEdits = false;
-      this.diskHash = hashOf(result.bytes);
+      this.diskHash = hashOf(bytes);
       this.keptHash = undefined;
     }
     // The file is now in that encoding, so later saves write it the same way.
@@ -666,6 +681,7 @@ export class SheetDocument implements vscode.CustomDocument {
     }
     this.closed = true;
     this.reads.abort();
+    this.writing?.abort();
     this._onDidChange.dispose();
     this._onModelChanged.dispose();
   }
