@@ -847,6 +847,26 @@ export const valuelessCounts = { chars: 0 };
 const ANY_F_RE = /<((?:[\w.-]+:)?)f\b([^>]*?)(?:\/>|>([^<]*)<\/\1f\s*>)/g;
 
 /** Whether a cell of type `t` whose value element is `v` (or none) holds no value SheetJS reads. */
+/**
+ * The text of an <f> element from its content `raw`: entities decoded, CDATA as it is. A
+ * character reference past Unicode (which SheetJS keeps as written) stays as written.
+ */
+function formulaText(raw: string): string {
+  const decode = (t: string) => t.replace(/&#(x[0-9a-fA-F]+|\d+);|&(?:amp|lt|gt|quot|apos);/g, (all, num: string | undefined) => {
+    if (num === undefined) return decodeEntities(all);
+    const code = num[0] === "x" ? parseInt(num.slice(1), 16) : parseInt(num, 10);
+    return code <= 0x10ffff ? String.fromCodePoint(code) : all;
+  });
+  if (!raw.includes("<![CDATA[")) return decode(raw);
+  let out = "";
+  let at = 0;
+  for (const m of raw.matchAll(/<!\[CDATA\[([\s\S]*?)\]\]>/g)) {
+    out += decode(raw.slice(at, m.index)) + m[1];
+    at = m.index! + m[0].length;
+  }
+  return out + decode(raw.slice(at));
+}
+
 function valueless(t: string | undefined, v: string | undefined): boolean {
   return (t === undefined || t === "n") && (v === undefined || v.trim() === "");
 }
@@ -901,7 +921,7 @@ function valuelessByScan(xml: string): { row: number; col: number; text: string 
     const v = new RegExp(`<${m[1]}v\\b[^>]*?(?:/>|>([\\s\\S]*?)</${m[1]}v>)`).exec(body);
     if (!valueless(attrIn(cellAttrs, "t"), v ? (v[1] ?? "") : undefined)) continue;
     const ref = parseCellRef(attrIn(cellAttrs, "r"));
-    if (ref) out.push({ ...ref, text: decodeEntities(m[3]) });
+    if (ref) out.push({ ...ref, text: formulaText(m[3]) });
   }
   return out;
 }
@@ -917,7 +937,7 @@ function valuelessByTree(xml: string): { row: number; col: number; text: string 
       const v = child(cell, "v");
       if (!valueless(attrValue(cell, "t"), v ? (v.closeStart === undefined ? "" : xml.slice(v.openEnd, v.closeStart)) : undefined)) continue;
       const ref = parseCellRef(attrValue(cell, "r"));
-      if (ref) out.push({ ...ref, text: decodeEntities(xml.slice(f.openEnd, f.closeStart)) });
+      if (ref) out.push({ ...ref, text: formulaText(xml.slice(f.openEnd, f.closeStart)) });
     }
   }
   return out;

@@ -132,3 +132,11 @@ test("the four formula-only cells of a sheet like bug60858.xlsx's are found", ()
   assert.deepEqual([...found.keys()], ["1:5", "1:6", "1:8", "1:11"]);
   assert.equal(found.get("1:8"), 'IF(V2=0,IF(Q2<>"LT"," ",IF(G2<=6," ",IF(AND(G2<=9,F2>=0.02)," ",IF(F2>=0.03," ","zu kurze Pausen"))))," ")');
 });
+
+test("a formula text with a character reference past Unicode keeps it as written, and CDATA is read as its text", () => {
+  const head = '<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">';
+  const bad = scanned(head + '<c r="A1"><f>"&#99999999;"</f></c><c r="B1"><f>1+2</f></c></row></sheetData></worksheet>').found;
+  assert.deepEqual([...bad], [["0:0", '"&#99999999;"'], ["0:1", "1+2"]]);
+  const cdata = scanned(head + '<c r="A1"><f><![CDATA[1+1&2]]></f></c><c r="B1"><f>"&amp;"&amp;<![CDATA[<x>]]></f></c></row></sheetData></worksheet>').found;
+  assert.deepEqual([...cdata], [["0:0", "1+1&2"], ["0:1", '"&"&<x>']]);
+});
