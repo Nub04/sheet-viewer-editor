@@ -1,7 +1,7 @@
 // The extension host's side of writing an .ods, .xls or .xlsb file with SheetJS in a child
 // process (workbookWriter.ts). SheetJS's writers for those formats hold many times the
 // workbook in memory while they write: in the extension host, a save as .xls of 10,000 rows of
-// four columns raised its peak from 205 to 812 MB, and as .xlsb it passed 1 GB. In a child of
+// four columns raised its peak from 205 to 812 MB, and in 0.5.5 one as .xlsb reached 994 MB. In a child of
 // its own, with a limit on its memory (WRITE_MEMORY_MB), a write that does not fit ends that
 // child alone, and the save fails with a note; the extension host goes on.
 //
