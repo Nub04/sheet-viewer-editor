@@ -10,7 +10,7 @@
 // in one piece. The child sends the file's bytes back in parts (see partsTaker), which the
 // host checks (their size and their first bytes) before the save writes them where it writes
 // every other file. The child gets no environment but what Node needs (see childEnv), a
-// private empty working folder, removed once it has exited, and no stdio but its error
+// private empty working folder, removed once it has exited (or later, see sweepStaleDirs), and no stdio but its error
 // output; it checks every part it is sent (see writeMessageError). Closing the editor, a second
 // save of the same document and the extension stopping kill it. One write runs at a time.
 import { ChildProcess, fork } from "child_process";
@@ -404,6 +404,54 @@ export function setWriteHooks(next: Partial<typeof hooks>): typeof hooks {
   return before;
 }
 
+/** How old an empty writer folder of an extension host that has ended must be before a write removes it. */
+const STALE_DIR_MS = 3600 * 1000;
+/** The folders swept already (see sweepStaleDirs). */
+const swept = new Set<string>();
+
+/**
+ * Removes, once for each folder writes are made in, the writer folders that an extension host
+ * left when it was ended in the middle of a write (its writer then ends itself, but no one
+ * removes its folder). Each folder names the host that made it; one is removed only when that
+ * host has ended, it is over an hour old, and it is empty. A folder of a live write, in this
+ * window or another, is never one of them.
+ */
+function sweepStaleDirs(root: string): void {
+  if (swept.has(root)) return;
+  swept.add(root);
+  let names: string[];
+  try {
+    names = fs.readdirSync(root);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const m = /^sheet-editor-writer-(\d+)-[A-Za-z0-9]{6}$/.exec(name);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    if (pid === process.pid || alive(pid)) continue;
+    const dir = path.join(root, name);
+    try {
+      const st = fs.lstatSync(dir);
+      if (!st.isDirectory() || Date.now() - st.mtimeMs < STALE_DIR_MS) continue;
+      // Not recursive: a folder with anything in it stays.
+      fs.rmdirSync(dir);
+    } catch {
+      /* another window removed it, or it is not empty */
+    }
+  }
+}
+
+/** Whether process `pid` runs (one this user may not signal runs too). */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 interface Running {
   child?: ChildProcess;
   dir?: string;
@@ -536,8 +584,9 @@ function writeNow(
     }
     const timeoutMs = options.timeoutMs ?? writeTimeMs(cells);
     try {
+      sweepStaleDirs(hooks.tmpdir());
       entry.dir = fs.mkdtempSync(
-        path.join(hooks.tmpdir(), "sheet-editor-writer-"),
+        path.join(hooks.tmpdir(), `sheet-editor-writer-${process.pid}-`),
       );
       child = fork(file, [WRITER_ARG], {
         // The thread that writes has the same limit (resourceLimits): V8 holds a thread to the process's too.

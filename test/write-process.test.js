@@ -485,3 +485,51 @@ test("the host's memory stays flat while the child writes", async () => {
     `the host grew ${child.toFixed(0)} MB with the child, ${host.toFixed(0)} MB writing itself`,
   );
 });
+
+test("the first write in a folder removes empty writer folders left by an extension host that ended over an hour ago, and no others", async () => {
+  const dir = fs.mkdtempSync(path.join(h.tmp, "stale-"));
+  // A process id that has ended.
+  const gone = require("child_process").spawnSync(process.execPath, [
+    "-e",
+    "",
+  ]).pid;
+  const hourAgo = (Date.now() - 2 * 3600 * 1000) / 1000;
+  const make = (name, { old = true, file = false } = {}) => {
+    const p = path.join(dir, name);
+    fs.mkdirSync(p);
+    if (file) fs.writeFileSync(path.join(p, "x"), "x");
+    if (old) fs.utimesSync(p, hourAgo, hourAgo);
+    return name;
+  };
+  const stale = make(`sheet-editor-writer-${gone}-aaaaaa`);
+  const live = make(`sheet-editor-writer-${process.pid}-bbbbbb`); // this host: still running
+  const recent = make(`sheet-editor-writer-${gone}-cccccc`, { old: false });
+  const full = make(`sheet-editor-writer-${gone}-dddddd`, { file: true });
+  const other = make("sheet-editor-writer-notapid");
+  const before = wb().setWriteHooks({ tmpdir: () => dir });
+  try {
+    const writing = wb().writeInChild(
+      wb().serializeModel(modelFor(5, "ods"), { writer: "child" }).pending,
+    );
+    let made;
+    for (let i = 0; i < 1000 && !made; i++) {
+      made = wb().writeState().dir;
+      if (!made) await new Promise((r) => setTimeout(r, 2));
+    }
+    // The folder a write makes names this extension host.
+    assert.match(
+      path.basename(made),
+      new RegExp(`^sheet-editor-writer-${process.pid}-`),
+    );
+    assert.ok((await writing).length > 0);
+    for (let i = 0; i < 1000 && wb().writeState().running; i++)
+      await new Promise((r) => setTimeout(r, 10));
+  } finally {
+    wb().setWriteHooks(before);
+  }
+  assert.deepEqual(
+    fs.readdirSync(dir).sort(),
+    [live, recent, full, other].sort(),
+  );
+  assert.ok(!fs.existsSync(path.join(dir, stale)));
+});
