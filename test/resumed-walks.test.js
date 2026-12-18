@@ -51,10 +51,11 @@ test("a SUM over the ends of 100-cell chains takes time in proportion to its row
   };
   time(300);
   // The best of three of each, taken in turn. Before, each stop walked the rows done again: twice
-  // the rows took about four times as long.
+  // the rows took about four times as long; in proportion is two, and the CI runners gave up to
+  // 2.65 (macOS), so the limit is 3.
   let one = Infinity, two = Infinity;
   for (let k = 0; k < 3; k++) { one = Math.min(one, time(1500)); two = Math.min(two, time(3000)); }
-  assert.ok(two / one < 2.6, `1,500 rows ${one.toFixed(0)} ms, 3,000 rows ${two.toFixed(0)} ms: ${(two / one).toFixed(2)} times`);
+  assert.ok(two / one < 3, `1,500 rows ${one.toFixed(0)} ms, 3,000 rows ${two.toFixed(0)} ms: ${(two / one).toFixed(2)} times`);
 });
 
 test("approximate MATCH over a 2-D range wider than the used area counts every position of each row", () => {
