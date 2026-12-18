@@ -29,6 +29,7 @@ import {
   WRITE_BASE_MB,
   WRITE_HEAP_MB,
   WRITE_MB_PER_CELL,
+  WRITE_MB_PER_EMPTY_CELL,
   WRITE_MEMORY_MB,
   WRITE_REPLY_MB,
   WRITE_TIME_BASE_MS,
@@ -117,17 +118,32 @@ export function sheetCells(sheet: WriteSheet): number {
   return Math.max(0, rows) * Math.max(0, cols);
 }
 
-/** The cells a job writes: rows times columns of each sheet's range. */
-export function jobCells(job: WriteJob): number {
-  return job.sheets.reduce((n, s) => n + sheetCells(s.sheet), 0);
+/** The cells of a job: `range`, rows times columns of each sheet's range; `filled`, those with a value (or a formula). */
+export function jobCells(job: WriteJob): { range: number; filled: number } {
+  let range = 0;
+  let cells = 0;
+  for (const { sheet } of job.sheets) {
+    range += sheetCells(sheet);
+    for (const row of sheet["!data"] ?? []) cells += filled(row);
+  }
+  return { range, filled: cells };
 }
 
-/** The memory in MB the writer is expected to need for `cells` cells of `bookType`: WRITE_BASE_MB, and WRITE_MB_PER_CELL for each (see limits.ts). */
+/**
+ * The memory in MB the writer is expected to need for `filled` cells with a value of `bookType`
+ * in ranges of `range` cells: WRITE_BASE_MB, WRITE_MB_PER_CELL for each with a value, and
+ * WRITE_MB_PER_EMPTY_CELL for each other cell of the ranges (see limits.ts).
+ */
 export function writeEstimateMb(
   bookType: ChildBookType,
-  cells: number,
+  filled: number,
+  range: number,
 ): number {
-  return WRITE_BASE_MB + cells * WRITE_MB_PER_CELL[bookType];
+  return (
+    WRITE_BASE_MB +
+    filled * WRITE_MB_PER_CELL[bookType] +
+    Math.max(0, range - filled) * WRITE_MB_PER_EMPTY_CELL[bookType]
+  );
 }
 
 /** The time limit of a write of `cells` cells in milliseconds: WRITE_TIME_BASE_MS, and WRITE_TIME_PER_CELL_MS for each. */
@@ -424,13 +440,14 @@ export function writeInChild(
   const options = { ...defaults, ...given };
   if (options.signal?.aborted) return Promise.reject(new WriteCancelled());
   const memoryMb = options.memoryMb ?? WRITE_MEMORY_MB;
-  const cells = jobCells(job);
-  const estimate = writeEstimateMb(job.bookType, cells);
+  const { range, filled: withValue } = jobCells(job);
+  const cells = Math.max(range, withValue);
+  const estimate = writeEstimateMb(job.bookType, withValue, range);
   if (!options.noEstimate && estimate > memoryMb) {
     return Promise.reject(
       new WriteRefused(
         job.bookType,
-        `its ${countText(cells)} cells would need about ${countText(Math.round(estimate))} MB, more than the ${countText(memoryMb)} MB a save may use`,
+        `its ${countText(withValue)} cells with a value (of ${countText(range)} in its ranges) would need about ${countText(Math.round(estimate))} MB, more than the ${countText(memoryMb)} MB a save may use`,
         "estimate",
       ),
     );

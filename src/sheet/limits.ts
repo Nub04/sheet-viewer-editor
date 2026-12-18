@@ -219,16 +219,21 @@ export const WRITE_MEMORY_MB = 800;
 export const WRITE_HEAP_MB = 512;
 /**
  * The estimate of the child's memory (see writeEstimateMb), in MB: what it needs before any
- * cell, and for each cell of each format (rows times columns of each sheet's range). A save
- * whose estimate passes WRITE_MEMORY_MB is refused before a child starts. Measured with rows of
- * four columns (three numbers and a formula), the child's peak was about 120 + 0.0035 MB a cell
- * for .ods, 94 + 0.0093 for .xls and 76 + 0.0116 for .xlsb; these are a little below, so a save
- * is refused early only when it is clearly over.
+ * cell, for each cell with a value, and for each empty cell of each sheet's range (rows times
+ * columns, less the cells with a value). A save whose estimate passes WRITE_MEMORY_MB is refused
+ * before a child starts. Measured: with rows of four columns (three numbers and a formula), the
+ * child's peak was about 120 + 0.0035 MB a cell for .ods, 94 + 0.0093 for .xls and 76 + 0.0116
+ * for .xlsb. An empty cell of the range added about 0.0006 MB for .ods (its writer writes every
+ * one), nothing measurable for .xls (400,000 and 990,000 empty cells), and about 0.0001 MB for
+ * .xlsb. These are a little below, so a save is refused early only when it is clearly over.
  */
 export const WRITE_BASE_MB = 60;
 export const WRITE_MB_PER_CELL: Readonly<
   Record<"ods" | "xls" | "xlsb", number>
 > = { ods: 0.003, xls: 0.009, xlsb: 0.011 };
+export const WRITE_MB_PER_EMPTY_CELL: Readonly<
+  Record<"ods" | "xls" | "xlsb", number>
+> = { ods: 0.0005, xls: 0, xlsb: 0.00008 };
 /** The child's time limit: this, and WRITE_TIME_PER_CELL_MS for each cell (the slowest measured was 0.018 ms a cell). */
 export const WRITE_TIME_BASE_MS = 30_000;
 export const WRITE_TIME_PER_CELL_MS = 0.5;

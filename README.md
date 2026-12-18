@@ -432,11 +432,17 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     could not write this file: .xls needs more memory than this save may use
     at this size (the reason). The file was not changed. Save as .xlsx or .csv
     instead." The file is not touched, the sheet keeps its unsaved edits, and
-    its backup works as before. A save that would clearly pass the memory
-    limit is refused before the process starts: its estimate is 60 MB and,
-    for each cell, 0.003 MB for `.ods`, 0.009 MB for `.xls` and 0.011 MB for
-    `.xlsb`, so about 61,000 rows of four columns for `.ods`, 20,500 for
-    `.xls` and 16,800 for `.xlsb`. Closing the sheet, a second save of it,
+    its backup works as before. A save whose estimate passes 800 MB is
+    refused before the process starts. The estimate is 60 MB, and for each
+    cell with a value 0.003 MB for `.ods`, 0.009 MB for `.xls` and 0.011 MB
+    for `.xlsb`, and for each empty cell of a sheet's range (rows times
+    columns) 0.0005 MB for `.ods`, nothing for `.xls` and 0.00008 MB for
+    `.xlsb`. Each figure is a little below what was measured, so only a save
+    that is clearly over is refused there; the 800 MB limit of the process
+    stops the others. With every cell filled that is about 61,600 rows of
+    four columns for `.ods`, 20,500 for `.xls` and 16,800 for `.xlsb`. An
+    `.ods` is also refused at about 1,480,000 empty cells in its ranges.
+    Closing the sheet, a second save of it,
     and the extension stopping end the process. It gets no environment but
     what Node needs, and an empty folder of its own that is removed after it.
     Measured on one machine, rows of three numbers and a formula, peak memory

@@ -327,30 +327,76 @@ test("the writer refuses parts the host does not send", () => {
 
 test("the estimate: a write that clearly would not fit is refused before a child starts", async () => {
   const W = wb();
-  // Measured MB for each cell, and the base (see limits.ts).
-  assert.equal(W.writeEstimateMb("ods", 0), W.writeEstimateMb("xls", 0));
+  // Measured MB for each cell with a value and each empty cell of a range, and the base (see limits.ts).
+  assert.equal(W.writeEstimateMb("ods", 0, 0), W.writeEstimateMb("xls", 0, 0));
   assert.ok(
-    W.writeEstimateMb("xlsb", 40_000) > W.writeEstimateMb("xls", 40_000) &&
-      W.writeEstimateMb("xls", 40_000) > W.writeEstimateMb("ods", 40_000),
+    W.writeEstimateMb("xlsb", 40_000, 40_000) >
+      W.writeEstimateMb("xls", 40_000, 40_000) &&
+      W.writeEstimateMb("xls", 40_000, 40_000) >
+        W.writeEstimateMb("ods", 40_000, 40_000),
   );
+  // An empty cell of a range costs far less than one with a value.
+  for (const t of ["ods", "xls", "xlsb"])
+    assert.ok(
+      W.writeEstimateMb(t, 1000, 400_000) <
+        W.writeEstimateMb(t, 400_000, 400_000) / 4,
+    );
   assert.equal(W.writeTimeMs(0) < W.writeTimeMs(100_000), true);
-  // 200,000 rows of five columns of .xlsb: far over.
+  // 25,000 rows of four numbers of .xlsb: 100,000 cells with a value, far over.
+  const data = Array.from({ length: 25_000 }, (_, r) =>
+    [1, 2, 3, 4].map((v) => ({ t: "n", v: r + v })),
+  );
   const job = {
     bookType: "xlsb",
-    sheets: [{ name: "S", sheet: { "!ref": "A1:E200000", "!data": [] } }],
+    sheets: [{ name: "S", sheet: { "!ref": "A1:D25000", "!data": data } }],
     date1904: false,
   };
-  assert.equal(W.jobCells(job), 1_000_000);
+  assert.deepEqual(W.jobCells(job), { range: 100_000, filled: 100_000 });
   const before = W.writeState();
   await assert.rejects(
     W.writeInChild(job),
     (e) =>
       e.reason === "estimate" &&
-      /1,000,000 cells would need about [\d,]+ MB, more than the [\d,]+ MB a save may use/.test(
+      /its 100,000 cells with a value \(of 100,000 in its ranges\) would need about [\d,]+ MB, more than the 800 MB a save may use/.test(
         e.message,
       ),
   );
   assert.deepEqual(W.writeState(), before);
+});
+
+test("a sparse wide sheet that fits is saved in each format, not refused for the size of its range", async () => {
+  // 2,000 numbers in A and one text at row 1, column 200: 400,000 cells in the range, 2,001 with a value.
+  const sparse = { A1: { t: "n", v: 1 }, GR1: { t: "s", v: "far" } };
+  for (let r = 2; r <= 2000; r++) sparse[`A${r}`] = { t: "n", v: r };
+  sparse["!ref"] = "A1:GR2000";
+  // 10,000 rows of one number and one text in column AA: 270,000 cells in the range.
+  const wide = { AA1: { t: "s", v: "x" } };
+  for (let r = 1; r <= 10_000; r++) wide[`A${r}`] = { t: "n", v: r };
+  wide["!ref"] = "A1:AA10000";
+  const cases = [
+    [sparse, ["ods", "xls", "xlsb"]],
+    [wide, ["xls", "xlsb"]],
+  ];
+  for (const [ws, types] of cases) {
+    const book = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(book, ws, "S");
+    const bytes = new Uint8Array(
+      XLSX.write(book, { type: "array", bookType: "xlsx" }),
+    );
+    for (const type of types) {
+      const W = wb();
+      const model = W.retarget(
+        W.receivedModel(W.sentModel(reader.readWorkbook(bytes, "xlsx")), bytes),
+        type,
+      );
+      const out = await W.writeInChild(
+        W.serializeModel(model, { writer: "child" }).pending,
+      );
+      const back = XLSX.read(out, { type: "array", dense: true });
+      assert.equal(back.Sheets.S["!data"][0][0].v, 1, type);
+    }
+  }
+  assert.deepEqual(await writerDirs(tmpRoot), []);
 });
 
 test("Save As .xls that fails: the note, the target unchanged, the sheet still unsaved and backed up; a second save or closing ends a running write", async () => {
