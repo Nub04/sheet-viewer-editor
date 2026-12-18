@@ -406,3 +406,10 @@ test("INDEX at a position 0 or left out: one cell gives its value; a whole row o
   const shown = [3, 4, 5, 6, 7, 8, 9, 10].map((c) => e.display(0, 0, c) + (e.isStored(0, 0, c) ? "*" : ""));
   assert.deepEqual(shown, ["2", "3", "1", "9208*", "9208*", "9208*", "9208*", "#REF!"]);
 });
+
+test("INDEX of a 2-D range with one position: negative is #VALUE! and past the range #REF!, as in the other forms", () => {
+  const cells = [["1", "2", "3", "=INDEX(A1:C3,-1)", "=INDEX(A1:C3,9)", "=INDEX(A1:C3,-0.5)"], ["4", "5", "6"], ["7", "8", "9"]];
+  const e = Formula.createEngine([{ name: "S", cells }]);
+  assert.deepEqual([3, 4, 5].map((c) => e.display(0, 0, c)), ["#VALUE!", "#REF!", "#VALUE!"]);
+  assert.deepEqual([3, 4, 5].map((c) => e.isStored(0, 0, c)), [false, false, false]);
+});

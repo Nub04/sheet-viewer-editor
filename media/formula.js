@@ -1689,12 +1689,12 @@
         const rows = rowsOf(g), cols = colsOf(g);
         let r = pos(a[1]), c = a.length > 2 ? pos(a[2]) : 1;
         if (a.length === 2 && rows === 1) { c = r; r = 1; }
-        // A row of a range of more than one column and row, with no column: a whole row, as below.
-        else if (a.length === 2 && cols > 1) throw UNSUPPORTED;
         // As in Excel, a position is truncated (2.5 is the second), and a negative one is #VALUE!.
         if (r < 0 || c < 0) throw E(VALUE);
         r = Math.trunc(r); c = Math.trunc(c);
         if (r > rows || c > cols) throw E(REF);
+        // A row of a range of more than one column and row, with no column: a whole row, as below.
+        if (a.length === 2 && rows > 1 && cols > 1) throw UNSUPPORTED;
         // 0 (or left out) is the whole column, row or range: one cell is its value; more (Excel gives
         // them as an array, which SUM adds, or the cell of the formula's own row or column) is not
         // worked out here, and the stored result shows.
