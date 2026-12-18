@@ -446,8 +446,9 @@ code --install-extension sheet-viewer-editor-0.5.6.vsix
     and the extension stopping end the process. It gets no environment but
     what Node needs, and an empty folder of its own in the system's temporary
     folder, removed when it ends. If VS Code itself is ended during a save, the
-    folder stays; the next save of a later session removes it once it is over
-    an hour old, still empty, and the VS Code that made it has ended.
+    folder stays; the first `.ods`, `.xls` or `.xlsb` save of a later session
+    removes it if it is then over an hour old, still empty, and the VS Code
+    that made it has ended.
     Measured on one machine, rows of three numbers and a formula, peak memory
     once the sheet was open:
 
