@@ -13,6 +13,7 @@ import { jsonChars } from "../postSize";
 
 // Tests load this file as a module to read a workbook in their own process and compare.
 export { readWorkbook, READ_BOUNDS, readCounts };
+export { valuelessFormulaTexts, valuelessCounts } from "./xlsxPatch";
 
 /**
  * The reader's answer for `bytes`, serialized: the model as sentModel packs it, the message of

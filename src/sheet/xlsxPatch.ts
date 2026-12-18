@@ -841,6 +841,9 @@ export function valuelessFormulaTexts(files: Map<string, Uint8Array>, parts: (st
   });
 }
 
+/** Characters the scan for formula cells with no value walked (tests count them). */
+export const valuelessCounts = { chars: 0 };
+
 const ANY_F_RE = /<((?:[\w.-]+:)?)f\b([^>]*?)(?:\/>|>([^<]*)<\/\1f\s*>)/g;
 
 /** Whether a cell of type `t` whose value element is `v` (or none) holds no value SheetJS reads. */
@@ -848,21 +851,51 @@ function valueless(t: string | undefined, v: string | undefined): boolean {
   return (t === undefined || t === "n") && (v === undefined || v.trim() === "");
 }
 
+/**
+ * The scan walks each character a few times at most: `from` is where the part not yet looked at
+ * starts. A cell start is looked for forward from there, and back from an <f> only when one lies
+ * between; after a cell, the scan goes on past its end; at a cell that does not close, it stops.
+ */
 function valuelessByScan(xml: string): { row: number; col: number; text: string }[] {
   const out: { row: number; col: number; text: string }[] = [];
+  let from = 0;
+  let ahead: number | undefined;
   ANY_F_RE.lastIndex = 0;
   for (let m = ANY_F_RE.exec(xml); m; m = ANY_F_RE.exec(xml)) {
+    const cellOpen = "<" + m[1] + "c";
+    // The <c> that holds this <f> is the nearest cell start before it, after `from`: with none
+    // there, this <f> is in no cell left to look at.
+    // Found once for the <f>s before it: a search goes on from where the last one stopped.
+    let next = ahead;
+    if (next === undefined || (next >= 0 && next < from)) {
+      next = xml.indexOf(cellOpen, from);
+      while (next >= 0 && !/[\s>/]/.test(xml[next + cellOpen.length])) next = xml.indexOf(cellOpen, next + 1);
+      valuelessCounts.chars += (next < 0 ? xml.length : next) - from;
+      ahead = next;
+    }
+    if (next < 0 || next > m.index) {
+      from = m.index;
+      continue;
+    }
+    let start = xml.lastIndexOf(cellOpen, m.index);
+    while (start > next && !/[\s>/]/.test(xml[start + cellOpen.length])) start = xml.lastIndexOf(cellOpen, start - 1);
+    valuelessCounts.chars += m.index - start;
+    const openEnd = tagEnd(xml, start);
+    const closeTag = "</" + m[1] + "c>";
+    // A cell that ends before this <f> (closed, or an empty one): the <f> is in none.
+    const close = xml[openEnd - 2] === "/" ? -2 : xml.indexOf(closeTag, openEnd);
+    valuelessCounts.chars += close === -2 ? 0 : (close < 0 ? xml.length : close) - openEnd;
+    if (close === -2 || (close >= 0 && close < m.index)) {
+      from = m.index;
+      continue;
+    }
+    // A cell that does not close: nothing after it is in a cell SheetJS reads either.
+    if (close < 0) break;
+    from = close + closeTag.length;
+    ANY_F_RE.lastIndex = from;
     if (m[3] === undefined) continue;
     const attrs = parseAttributes(m[2]);
     if (attrIn(attrs, "t") === "shared" && attrIn(attrs, "ref") === undefined) continue;
-    // The <c> that holds this <f> is the nearest cell start before it, and ends at the next "</c>".
-    const cellOpen = "<" + m[1] + "c";
-    let start = xml.lastIndexOf(cellOpen, m.index);
-    while (start >= 0 && !/[\s>/]/.test(xml[start + cellOpen.length])) start = xml.lastIndexOf(cellOpen, start - 1);
-    if (start < 0) continue;
-    const openEnd = tagEnd(xml, start);
-    const close = xml.indexOf("</" + m[1] + "c>", m.index);
-    if (close < 0) continue;
     const cellAttrs = parseAttributes(xml.slice(start + cellOpen.length, openEnd));
     const body = xml.slice(m.index + m[0].length, close);
     const v = new RegExp(`<${m[1]}v\\b[^>]*?(?:/>|>([\\s\\S]*?)</${m[1]}v>)`).exec(body);
